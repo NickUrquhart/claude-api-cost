@@ -55,27 +55,32 @@ is detected close to when it happens.
 
 ```bash
 brew tap nickurquhart/claude-usage-tracker git@github.com:NickUrquhart/Claude-Usage-Tracker.git
-brew install claude-usage-tracker
-brew services start claude-usage-tracker   # keeps the live report updated
+brew trust --formula nickurquhart/claude-usage-tracker/claude-usage-report
+brew install claude-usage-report
+brew services start claude-usage-report   # keeps the live report updated
 claude-usage open                           # open the report
 ```
 
 The repository is private, so Homebrew fetches it over SSH with your own GitHub key;
-no token is stored. Everything the tracker uses lives in three places, all managed for
-you:
+no token is stored. Homebrew only installs third-party formulae you have trusted,
+hence the `brew trust` line. The formula is called `claude-usage-report` so it can't
+be confused with the Homebrew cask of the unrelated "Claude Usage Tracker" menu-bar
+app.
+
+Everything the tracker uses lives in three places, all managed for you:
 
 | What | Where |
 |---|---|
-| The program | `$(brew --prefix)/opt/claude-usage-tracker` (Homebrew's folder) |
+| The program | `$(brew --prefix)/opt/claude-usage-report` (Homebrew's folder) |
 | Settings, usage data, report | `~/Library/Application Support/claude-usage-tracker` |
-| Background job | `~/Library/LaunchAgents/homebrew.mxcl.claude-usage-tracker.plist` (written and removed by `brew services`) |
+| Background job | `~/Library/LaunchAgents/homebrew.mxcl.claude-usage-report.plist` (written and removed by `brew services`) |
 
-Update with `brew upgrade claude-usage-tracker`. To remove everything:
+Update with `brew upgrade claude-usage-report`. To remove everything:
 
 ```bash
-brew services stop claude-usage-tracker
+brew services stop claude-usage-report
 claude-usage delete-data          # the data folder (asks first)
-brew uninstall claude-usage-tracker
+brew uninstall claude-usage-report
 brew untap nickurquhart/claude-usage-tracker
 ```
 
@@ -144,7 +149,7 @@ The data folder is:
 ## Live report
 
 ```bash
-brew services start claude-usage-tracker
+brew services start claude-usage-report
 claude-usage open
 ```
 
@@ -302,6 +307,6 @@ python -m pytest
 
 1. Bump `version` in `pyproject.toml` and `claude_usage_tracker/__init__.py`, commit,
    then tag and push: `git tag v0.3.0 && git push origin main v0.3.0`.
-2. In `Formula/claude-usage-tracker.rb`, set `tag` to the new tag and `revision` to
+2. In `Formula/claude-usage-report.rb`, set `tag` to the new tag and `revision` to
    its commit (`git rev-parse v0.3.0^{commit}`), then commit and push.
-3. `brew update && brew upgrade claude-usage-tracker`.
+3. `brew update && brew upgrade claude-usage-report`.

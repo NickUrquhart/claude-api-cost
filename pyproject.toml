@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-usage-tracker"
-version = "0.2.0"
+version = "0.2.1"
 description = "Track Claude token usage per billing cycle and cost it at Anthropic API prices (with dated price history)."
 readme = "README.md"
 requires-python = ">=3.10"

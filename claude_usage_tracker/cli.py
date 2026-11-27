@@ -250,7 +250,7 @@ def cmd_delete_data(args):
             return 1
     shutil.rmtree(ddir)
     print(f"Deleted {ddir}. If the background job is still running it will recreate it: "
-          "brew services stop claude-usage-tracker")
+          "brew services stop claude-usage-report")
     return 0
 
 
