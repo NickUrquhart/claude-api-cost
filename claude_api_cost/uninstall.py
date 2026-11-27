@@ -1,0 +1,120 @@
+"""Remove everything this tool put on the computer, in one go.
+
+`brew uninstall` on its own removes only the program: it leaves a running
+service's job file in ~/Library/LaunchAgents (so launchd keeps trying to run a
+deleted program), the data folder, Homebrew's cached download and install log,
+the trust entry and the tap. `claude-api-cost uninstall` removes all of them, in
+an order that keeps the background job from recreating anything.
+
+Claude Code's own files are only ever read by this tool and are never touched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+FORMULA = "claude-api-cost"
+REPORT_NAME = "report.html"
+ERROR_NAME = "last_error.txt"
+# Everything this tool ever writes in its data folder. Deletion refuses a folder that
+# holds anything else, so a mistyped --data-dir can't wipe unrelated files.
+OWN_FILES = {"config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
+             "usage.sqlite-wal", "usage.sqlite-shm", REPORT_NAME, f".{REPORT_NAME}.tmp", ERROR_NAME,
+             f".{ERROR_NAME}.tmp", "app"}
+
+
+def check_data_folder(ddir: Path) -> None:
+    foreign = sorted(p.name for p in ddir.iterdir() if p.name not in OWN_FILES)
+    if foreign:
+        raise ValueError(f"{ddir} holds files this tool did not create ({', '.join(foreign)}); nothing deleted")
+
+
+def remove_data_folder(ddir: Path) -> None:
+    check_data_folder(ddir)
+    shutil.rmtree(ddir)
+
+
+def _brew(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["brew", *args], capture_output=True, text=True, timeout=900,
+                          env={**os.environ, "HOMEBREW_NO_AUTO_UPDATE": "1"})
+
+
+def homebrew_install(here: Path | None = None) -> dict | None:
+    """{"prefix", "tap"} if this copy was installed by Homebrew, else None."""
+    parts = (here or Path(__file__).resolve()).parts
+    if "Cellar" not in parts or not shutil.which("brew"):
+        return None
+    i = parts.index("Cellar")
+    if len(parts) < i + 3 or parts[i + 1] != FORMULA:
+        return None
+    keg = Path(*parts[: i + 3])  # <prefix>/Cellar/claude-api-cost/<version>
+    try:
+        tap = json.loads((keg / "INSTALL_RECEIPT.json").read_text(encoding="utf-8"))["source"]["tap"]
+    except (OSError, ValueError, KeyError, TypeError):
+        tap = None
+    return {"prefix": Path(*parts[:i]), "tap": tap if isinstance(tap, str) and "/" in tap else None}
+
+
+def _homebrew_leftovers() -> list[Path]:
+    """Homebrew's cached download of this formula and its install logs."""
+    found = []
+    cache = _brew("--cache").stdout.strip()
+    if cache:
+        found += Path(cache).glob(f"{FORMULA}--*")
+    logs = os.environ.get("HOMEBREW_LOGS") or (
+        Path.home() / "Library" / "Logs" / "Homebrew" if sys.platform == "darwin"
+        else Path.home() / ".cache" / "Homebrew" / "Logs")
+    found += [p for p in [Path(logs) / FORMULA] if p.exists()]
+    return found
+
+
+def _remove_leftovers() -> None:
+    for p in _homebrew_leftovers():
+        shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
+
+
+def _brew_step(*args: str, ok_if: tuple[str, ...] = ()):
+    def run():
+        r = _brew(*args)
+        text = (r.stdout + r.stderr).strip()
+        if r.returncode != 0 and not any(s in text for s in ok_if):
+            raise RuntimeError(f"brew {' '.join(args)}: {text.splitlines()[-1] if text else r.returncode}")
+    return run
+
+
+def plan(ddir: Path, keep_data: bool = False, hb: dict | None = None) -> list[tuple[str, object]]:
+    """The removal steps, in order, as (description, action). Checks everything before returning."""
+    hb = homebrew_install() if hb is None else hb
+    steps: list[tuple[str, object]] = []
+    if hb:
+        steps.append(("the background service (brew services)",
+                      _brew_step("services", "stop", FORMULA, ok_if=("not started", "not loaded", "No services"))))
+    if not keep_data and ddir.exists():
+        check_data_folder(ddir)  # refuse up front, before anything is removed
+        steps.append((f"the data folder {ddir} (settings, usage data, price history, report)",
+                      lambda: remove_data_folder(ddir)))
+    if hb:
+        full = f"{hb['tap']}/{FORMULA}" if hb["tap"] else FORMULA
+        steps.append(("the program", _brew_step("uninstall", "--formula", full)))
+        steps.append(("Homebrew's cached download and install logs for it", _remove_leftovers))
+        if hb["tap"]:
+            steps.append((f"Homebrew's trust entry for it and the tap {hb['tap']}",
+                          lambda: (_brew_step("untrust", "--formula", full, ok_if=("Not trusted", "Unknown command"))(),
+                                   _brew_step("untap", hb["tap"])())))
+    return steps
+
+
+def run(steps) -> list[str]:
+    """Carry out the steps; returns the problems (empty if everything was removed)."""
+    problems = []
+    for desc, action in steps:
+        try:
+            action()
+        except Exception as exc:  # keep going: remove as much as possible, then report
+            problems.append(f"{desc}: {exc}")
+    return problems

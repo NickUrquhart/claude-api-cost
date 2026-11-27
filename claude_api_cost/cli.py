@@ -5,23 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import sys
 import time
 import traceback
 import webbrowser
 from pathlib import Path
 
-from . import __version__, chat_export, claude_code, config, cycles, dashboard, db, pricing, report
+from . import __version__, chat_export, claude_code, config, cycles, dashboard, db, pricing, report, uninstall
 from .timeutil import parse_ts, to_iso, utcnow
 
-REPORT_NAME = "report.html"
-ERROR_NAME = "last_error.txt"
-# Everything this tool ever writes in its data folder. delete-data refuses to touch a
-# folder holding anything else, so a mistyped --data-dir can't wipe unrelated files.
-OWN_FILES = {"config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
-             "usage.sqlite-wal", "usage.sqlite-shm", REPORT_NAME, f".{REPORT_NAME}.tmp", ERROR_NAME,
-             f".{ERROR_NAME}.tmp", "app"}
+REPORT_NAME = uninstall.REPORT_NAME
+ERROR_NAME = uninstall.ERROR_NAME
 
 
 def _ctx(args):
@@ -240,17 +234,45 @@ def cmd_delete_data(args):
     if not ddir.exists():
         print(f"Nothing to delete: {ddir} does not exist.")
         return 0
-    foreign = sorted(p.name for p in ddir.iterdir() if p.name not in OWN_FILES)
-    if foreign:
-        raise ValueError(f"{ddir} holds files this tool did not create ({', '.join(foreign)}); nothing deleted")
-    if not args.yes:
-        answer = input(f"Delete {ddir}: settings, usage data, price history and the report? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            print("Nothing deleted.")
+    uninstall.check_data_folder(ddir)
+    if not args.yes and not _confirm(f"Delete {ddir}: settings, usage data, price history and the report?"):
+        print("Nothing deleted.")
+        return 1
+    uninstall.remove_data_folder(ddir)
+    print(f"Deleted {ddir}. To remove the program too, use `claude-api-cost uninstall` instead.")
+    return 0
+
+
+def _confirm(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def cmd_uninstall(args):
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    hb = uninstall.homebrew_install()
+    steps = uninstall.plan(ddir, keep_data=args.keep_data, hb=hb or {})
+    if not steps and hb is None and not ddir.exists():
+        print("Nothing to remove here.")
+    if steps:
+        print("This removes:")
+        for desc, _action in steps:
+            print(f"  - {desc}")
+        print("Claude Code's own files are only read by this tool, never changed, and are left as they are.")
+        if not args.yes and not _confirm("Remove all of this?"):
+            print("Nothing removed.")
             return 1
-    shutil.rmtree(ddir)
-    print(f"Deleted {ddir}. If the background job is still running it will recreate it: "
-          "brew services stop claude-api-cost")
+        problems = uninstall.run(steps)
+        for p in problems:
+            print(f"Could not remove {p}", file=sys.stderr)
+        if problems:
+            return 1
+        print("Removed." + (" Nothing is left behind." if hb else ""))
+    if hb is None:
+        print("This copy wasn't installed with Homebrew; remove the program with: "
+              "python -m pip uninstall claude-api-cost")
     return 0
 
 
@@ -317,7 +339,11 @@ def main(argv=None) -> int:
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(fn=cmd_refresh)
     sub.add_parser("open", help="open the live report in your browser").set_defaults(fn=cmd_open)
-    s = sub.add_parser("delete-data", help="delete the data folder (settings, usage, prices, report)")
+    s = sub.add_parser("uninstall", help="remove everything: background service, data folder, program and tap")
+    s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    s.add_argument("--keep-data", action="store_true", help="keep the data folder (settings, usage, report)")
+    s.set_defaults(fn=cmd_uninstall)
+    s = sub.add_parser("delete-data", help="delete only the data folder, to start afresh")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.set_defaults(fn=cmd_delete_data)
     args = ap.parse_args(argv)

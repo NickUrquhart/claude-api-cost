@@ -409,3 +409,72 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--version"])
     assert __version__ in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ uninstall
+
+def _fake_brew(tmp_path, monkeypatch, fail=()):
+    from claude_api_cost import uninstall
+    calls = []
+    cache = tmp_path / "brew-cache"
+    (cache / "claude-api-cost--git").mkdir(parents=True)
+    (cache / "other-formula--git").mkdir()
+    logs = tmp_path / "brew-logs"
+    (logs / "claude-api-cost").mkdir(parents=True)
+    monkeypatch.setenv("HOMEBREW_LOGS", str(logs))
+
+    def brew(*args):
+        calls.append(args)
+        out = str(cache) if args == ("--cache",) else ""
+        err = "Service `claude-api-cost` is not started." if args[:2] == ("services", "stop") else ""
+        code = 1 if args[0] in fail or args[:2] == ("services", "stop") else 0
+        return type("R", (), {"returncode": code, "stdout": out, "stderr": err})()
+
+    monkeypatch.setattr(uninstall, "_brew", brew)
+    return calls, cache, logs
+
+
+def test_uninstall_removes_everything_in_order(tmp_path, monkeypatch):
+    from claude_api_cost import cli, uninstall
+    calls, cache, logs = _fake_brew(tmp_path, monkeypatch)
+    ddir = tmp_path / "data"
+    assert cli.main(["--data-dir", str(ddir), "init"]) == 0
+    hb = {"prefix": tmp_path, "tap": "someone/claude-api-cost"}
+    steps = uninstall.plan(ddir, hb=hb)
+    assert uninstall.run(steps) == []  # a service that isn't running is not a problem
+    assert not ddir.exists()
+    assert not (cache / "claude-api-cost--git").exists() and (cache / "other-formula--git").exists()
+    assert not (logs / "claude-api-cost").exists()
+    brew_actions = [c[0] if c[0] != "services" else "services stop" for c in calls if c != ("--cache",)]
+    assert brew_actions == ["services stop", "uninstall", "untrust", "untap"]
+    assert ("uninstall", "--formula", "someone/claude-api-cost/claude-api-cost") in calls
+
+
+def test_uninstall_refuses_before_touching_anything(tmp_path, monkeypatch):
+    from claude_api_cost import uninstall
+    calls, _cache, _logs = _fake_brew(tmp_path, monkeypatch)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "family-photos").mkdir()
+    with pytest.raises(ValueError):
+        uninstall.plan(ddir, hb={"prefix": tmp_path, "tap": "someone/claude-api-cost"})
+    assert calls == [] and (ddir / "family-photos").exists()
+
+
+def test_uninstall_reports_failures_and_keeps_going(tmp_path, monkeypatch):
+    from claude_api_cost import uninstall
+    _fake_brew(tmp_path, monkeypatch, fail=("uninstall",))
+    ddir = tmp_path / "data"
+    problems = uninstall.run(uninstall.plan(ddir, hb={"prefix": tmp_path, "tap": "someone/claude-api-cost"}))
+    assert len(problems) == 1 and problems[0].startswith("the program")
+
+
+def test_homebrew_install_detection(tmp_path, monkeypatch):
+    from claude_api_cost import uninstall
+    monkeypatch.setattr(uninstall.shutil, "which", lambda name: "/usr/bin/true")
+    keg = tmp_path / "Cellar" / "claude-api-cost" / "0.3.1"
+    (keg / "libexec" / "claude_api_cost").mkdir(parents=True)
+    (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"tap": "someone/claude-api-cost"}}))
+    found = uninstall.homebrew_install(keg / "libexec" / "claude_api_cost" / "uninstall.py")
+    assert found == {"prefix": tmp_path, "tap": "someone/claude-api-cost"}
+    assert uninstall.homebrew_install(tmp_path / "src" / "claude_api_cost" / "uninstall.py") is None

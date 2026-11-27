@@ -73,16 +73,23 @@ Everything the tool uses lives in three places, all managed for you:
 | Settings, usage data, report | `~/Library/Application Support/claude-api-cost` |
 | Background job | `~/Library/LaunchAgents/sh.brew.claude-api-cost.plist` (written and removed by `brew services`) |
 
-Update with `brew upgrade claude-api-cost`. To remove everything:
+Update with `brew upgrade claude-api-cost`.
+
+### Removing it
 
 ```bash
-brew services stop claude-api-cost
-claude-api-cost delete-data          # the data folder (asks first)
-brew uninstall claude-api-cost
-brew untap nickurquhart/claude-api-cost
+claude-api-cost uninstall
 ```
 
-`delete-data` only deletes a folder that contains nothing but the tool's own files.
+One command removes everything it put on your Mac, after listing it and asking once:
+the background service, the data folder, the program, Homebrew's cached download and
+install log for it, the trust entry and the tap. Use `--keep-data` to keep your
+settings and report. Claude Code's own files are only ever read and are left alone.
+
+Don't use `brew uninstall` on its own: Homebrew removes only the program, and leaves
+the background job (still trying to run every minute), your data, the tap and its
+cache behind. The data folder is only deleted if it holds nothing but the tool's own
+files; `claude-api-cost delete-data` deletes just that folder, to start afresh.
 
 ### Other systems, or from a checkout
 
