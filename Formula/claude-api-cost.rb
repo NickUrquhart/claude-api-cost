@@ -4,8 +4,8 @@ class ClaudeApiCost < Formula
   # Private repository: fetched over SSH with your own GitHub key; no token is stored.
   url "git@github.com:NickUrquhart/claude-api-cost.git",
       using:    :git,
-      tag:      "v0.3.0",
-      revision: "c20589a8a7ad28d73de642d83fe80b0f8f390b80"
+      tag:      "v0.3.1",
+      revision: "a104f139767449908dc3fc820c1e8425596483b8"
   head "git@github.com:NickUrquhart/claude-api-cost.git", using: :git, branch: "main"
 
   depends_on "python@3.15"
@@ -40,11 +40,9 @@ class ClaudeApiCost < Formula
       Settings, usage data and the report are kept in one folder:
         ~/Library/Application Support/claude-api-cost
 
-      To remove everything:
-        brew services stop claude-api-cost
-        claude-api-cost delete-data
-        brew uninstall claude-api-cost
-        brew untap nickurquhart/claude-api-cost
+      To remove everything (service, data, program and tap) in one go:
+        claude-api-cost uninstall
+      `brew uninstall` on its own leaves the background job and your data behind.
     EOS
   end
 
