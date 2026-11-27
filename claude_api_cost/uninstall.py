@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import menubar
+from . import background
 
 FORMULA = "claude-api-cost"
 REPORT_NAME = "report.html"
@@ -100,19 +100,11 @@ def plan(ddir: Path, keep_data: bool = False, hb: dict | None = None) -> list[tu
     """The removal steps, in order, as (description, action). Checks everything before returning."""
     hb = homebrew_install() if hb is None else hb
     steps: list[tuple[str, object]] = []
-    if hb:
-        steps.append(("the background service (brew services)",
-                      _brew_step("services", "stop", FORMULA, ok_if=("not started", "not loaded", "No services"))))
-    statusline_ours = False
-    try:
-        settings = menubar._settings_path()
-        statusline_ours = settings.exists() and menubar.is_ours(json.loads(settings.read_text()).get("statusLine"))
-    except (OSError, ValueError, AttributeError):
-        pass
-    if menubar.is_on() or statusline_ours:
-        steps.append(("the menu bar app, its login item and the Claude Code status line setting", menubar.turn_off))
-    if menubar.container_path().exists():
-        steps.append(("the menu bar app's sandbox folder", lambda: shutil.rmtree(menubar.container_path())))
+    if background.is_running() or background.statusline_is_ours():
+        steps.append(("the background jobs, the menu bar app and its login item, and the Claude Code status line "
+                      "setting", background.stop))
+    if background.container_path().exists():
+        steps.append(("the menu bar app's sandbox folder", lambda: shutil.rmtree(background.container_path())))
     if not keep_data and ddir.exists():
         check_data_folder(ddir)  # refuse up front, before anything is removed
         steps.append((f"the data folder {ddir} (settings, usage data, price history, report)",

@@ -1,4 +1,5 @@
 import json
+import sys
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,24 @@ import pytest
 from claude_api_cost import chat_export, claude_code, cycles, db, pricing, report
 
 SEED = json.loads((Path(pricing.__file__).parent / "price_seed.json").read_text())
+
+
+@pytest.fixture(autouse=True)
+def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
+    """No test may touch the real home folder, launchd, Homebrew or Claude Code settings."""
+    from claude_api_cost import background, uninstall
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    monkeypatch.delenv("CLAUDE_API_COST_HOME", raising=False)
+    monkeypatch.setattr(background, "_launchctl", lambda *a: type("R", (), {"returncode": 0, "stdout": "",
+                                                                            "stderr": ""})())
+
+    def no_real_brew(*args):
+        raise AssertionError(f"a test tried to run the real `brew {' '.join(args)}`")
+
+    monkeypatch.setattr(uninstall, "_brew", no_real_brew)
 
 
 def book():
@@ -446,8 +465,8 @@ def test_uninstall_removes_everything_in_order(tmp_path, monkeypatch):
     assert not ddir.exists()
     assert not (cache / "claude-api-cost--git").exists() and (cache / "other-formula--git").exists()
     assert not (logs / "claude-api-cost").exists()
-    brew_actions = [c[0] if c[0] != "services" else "services stop" for c in calls if c != ("--cache",)]
-    assert brew_actions == ["services stop", "uninstall", "untrust", "untap"]
+    brew_actions = [c[0] for c in calls if c != ("--cache",)]
+    assert brew_actions == ["uninstall", "untrust", "untap"]
     assert ("uninstall", "--formula", "someone/claude-api-cost/claude-api-cost") in calls
 
 
@@ -539,47 +558,126 @@ def test_refresh_writes_summary_for_menu_bar(tmp_path, monkeypatch):
     assert s["ratio"] == 2.0 and s["cycle"] == "1 – 30 Nov 2026"
 
 
-def test_menubar_on_off_and_statusline_setting(tmp_path, monkeypatch):
-    import plistlib
-    from claude_api_cost import menubar
-    calls = []
-    monkeypatch.setattr(menubar.sys, "platform", "darwin")
-    monkeypatch.setattr(menubar.Path, "home", staticmethod(lambda: tmp_path))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    monkeypatch.setattr(menubar, "_launchctl", lambda *a: calls.append(a) or type("R", (), {"returncode": 0})())
-    prefix = tmp_path / "brew"
-    exe = menubar.app_path(prefix) / "Contents" / "MacOS" / menubar.EXECUTABLE
-    exe.parent.mkdir(parents=True)
-    exe.write_text("")
-    settings = tmp_path / "claude" / "settings.json"
-    settings.parent.mkdir()
-    settings.write_text(json.dumps({"statusLine": {"type": "command", "command": "other.sh"}, "theme": "dark"}))
-    with pytest.raises(ValueError):
-        menubar.turn_on(prefix)  # someone else's status line: left alone unless asked
-    menubar.turn_on(prefix, replace_statusline=True)
-    job = plistlib.loads(menubar.plist_path().read_bytes())
-    assert job["ProgramArguments"] == [str(exe)] and job["KeepAlive"] == {"SuccessfulExit": False}
-    assert "/opt/claude-api-cost/libexec/" in job["ProgramArguments"][0]  # survives brew upgrade
-    data = json.loads(settings.read_text())
-    assert menubar.is_ours(data["statusLine"]) and data["theme"] == "dark"
-    assert calls[-1][0] == "bootstrap"
-    menubar.turn_off()
-    assert not menubar.plist_path().exists() and json.loads(settings.read_text()) == {"theme": "dark"}
-
-
-def test_uninstall_also_removes_menu_bar_pieces(tmp_path, monkeypatch):
-    from claude_api_cost import menubar, uninstall
-    monkeypatch.setattr(menubar.Path, "home", staticmethod(lambda: tmp_path))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    menubar.plist_path().parent.mkdir(parents=True)
-    menubar.plist_path().write_text("x")
-    menubar.container_path().mkdir(parents=True)
-    descs = [d for d, _ in uninstall.plan(tmp_path / "nodata", hb={})]
-    assert descs == ["the menu bar app, its login item and the Claude Code status line setting",
-                     "the menu bar app's sandbox folder"]
-
-
 def test_statusline_strips_escape_codes_from_model_name(tmp_path):
     from claude_api_cost import limits
     text = limits.status_text({"model": {"display_name": "Opus\x1b]0;pwned\x07"}}, tmp_path, colour=False)
     assert "\x1b" not in text and "\x07" not in text and text.startswith("Opus")
+
+
+# ------------------------------------------------------------------ background jobs and self-cleaning
+
+def _home(tmp_path, monkeypatch):
+    from claude_api_cost import background
+    calls = []
+    monkeypatch.setattr(background.sys, "platform", "darwin")
+    monkeypatch.setattr(background.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(background, "_launchctl", lambda *a: calls.append(a) or type("R", (), {"returncode": 0})())
+    prefix = tmp_path / "brew"
+    command, app = background.program_paths(prefix)
+    for f in (command, app):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("#!/bin/sh\n")
+        f.chmod(0o755)
+    (tmp_path / "claude").mkdir()
+    return background, calls, prefix
+
+
+def test_start_and_stop(tmp_path, monkeypatch):
+    import plistlib
+    background, calls, prefix = _home(tmp_path, monkeypatch)
+    settings = tmp_path / "claude" / "settings.json"
+    settings.write_text(json.dumps({"statusLine": {"type": "command", "command": "other.sh"}, "theme": "dark"}))
+    legacy = background.plist_path(background.LEGACY_BREW_LABEL)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("old")
+    ddir = tmp_path / "data"
+    with pytest.raises(ValueError):
+        background.start(prefix, ddir)  # someone else's status line: left alone unless asked
+    background.start(prefix, ddir, replace_statusline=True)
+    refresh = plistlib.loads(background.plist_path(background.REFRESH_LABEL).read_bytes())
+    menu = plistlib.loads(background.plist_path(background.MENUBAR_LABEL).read_bytes())
+    assert refresh["StartInterval"] == 60 and refresh["ProgramArguments"][:2] == ["/bin/sh", "-c"]
+    assert "/opt/claude-api-cost/bin/claude-api-cost" in refresh["ProgramArguments"][2]  # survives brew upgrade
+    assert menu["KeepAlive"] == {"SuccessfulExit": False}
+    assert not legacy.exists()
+    assert background.is_ours(json.loads(settings.read_text())["statusLine"])
+    background.stop()
+    assert not background.plist_path(background.REFRESH_LABEL).exists()
+    assert not background.plist_path(background.MENUBAR_LABEL).exists()
+    assert json.loads(settings.read_text()) == {"theme": "dark"}
+
+
+def _run_wrapper(background, tmp_path, check, ddir, label, grace):
+    import subprocess
+    log = tmp_path / "launchctl.log"
+    stub = tmp_path / "launchctl"
+    stub.write_text(f"#!/bin/sh\necho \"$@\" >> {log}\n")
+    stub.chmod(0o755)
+    script = background.wrapper([str(check), "refresh"], check, label, ddir,
+                                keep_alive=False, grace=grace, launchctl=str(stub))
+    r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=60)
+    return r, (log.read_text() if log.exists() else "")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS osascript")
+def test_wrapper_cleans_up_after_program_removed(tmp_path, monkeypatch):
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    command, app = background.program_paths(prefix)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    for f in ("config.json", "usage.sqlite", "report.html", "limits.json", ".limits.lock", ".report.html.42.tmp"):
+        (ddir / f).write_text("x")
+    settings = tmp_path / "claude" / "settings.json"
+    settings.write_text(json.dumps({"statusLine": {"type": "command", "command": f"{command} statusline"},
+                                    "theme": "dark", "model": "opus"}, indent=2))
+    settings.chmod(0o600)
+    for label in (background.REFRESH_LABEL, background.MENUBAR_LABEL):
+        background.plist_path(label).parent.mkdir(parents=True, exist_ok=True)
+        background.plist_path(label).write_text("x")
+    background.container_path().mkdir(parents=True)
+    command.unlink()  # `brew uninstall`
+
+    # Inside the grace period (an upgrade in progress, say): nothing is touched.
+    r, log = _run_wrapper(background, tmp_path, command, ddir, background.REFRESH_LABEL, grace=600)
+    assert r.returncode == 0 and ddir.exists() and background.marker_path().exists() and log == ""
+
+    # Past it: everything goes, the refresh job removing itself last.
+    r, log = _run_wrapper(background, tmp_path, command, ddir, background.REFRESH_LABEL, grace=0)
+    assert r.returncode == 0, r.stderr
+    assert not ddir.exists() and not background.container_path().exists()
+    assert not any(background.plist_path(l).exists() for l in (background.REFRESH_LABEL, background.MENUBAR_LABEL))
+    assert json.loads(settings.read_text()) == {"theme": "dark", "model": "opus"}
+    assert settings.stat().st_mode & 0o777 == 0o600
+    assert not background.marker_path().exists()
+    lines = log.strip().splitlines()
+    assert lines[0].endswith(background.MENUBAR_LABEL) and lines[-1].endswith(background.REFRESH_LABEL)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS osascript")
+def test_wrapper_runs_program_and_spares_foreign_data(tmp_path, monkeypatch):
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    command, _app = background.program_paths(prefix)
+    out = tmp_path / "ran"
+    command.write_text(f"#!/bin/sh\necho \"$@\" > {out}\n")
+    background.marker_path().parent.mkdir(parents=True)
+    background.marker_path().write_text("1")
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    r, _ = _run_wrapper(background, tmp_path, command, ddir, background.REFRESH_LABEL, grace=0)
+    assert out.read_text().strip() == "refresh" and not background.marker_path().exists()  # installed: just runs
+    (ddir / "..hidden-notes").write_text("x")
+    command.unlink()
+    r, _ = _run_wrapper(background, tmp_path, command, ddir, background.REFRESH_LABEL, grace=0)
+    assert (ddir / "..hidden-notes").exists()  # not only our files: the folder is left alone
+
+
+def test_uninstall_also_removes_background_pieces(tmp_path, monkeypatch):
+    from claude_api_cost import uninstall
+    background, _calls, _prefix = _home(tmp_path, monkeypatch)
+    background.plist_path(background.REFRESH_LABEL).parent.mkdir(parents=True)
+    background.plist_path(background.REFRESH_LABEL).write_text("x")
+    background.container_path().mkdir(parents=True)
+    descs = [d for d, _ in uninstall.plan(tmp_path / "nodata", hb={})]
+    assert descs == ["the background jobs, the menu bar app and its login item, and the Claude Code status line "
+                     "setting", "the menu bar app's sandbox folder"]

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-api-cost"
-version = "0.4.0"
+version = "0.5.0"
 description = "What your Claude usage would cost at Anthropic API list prices, per billing cycle, with a live report."
 readme = "README.md"
 requires-python = ">=3.10"
