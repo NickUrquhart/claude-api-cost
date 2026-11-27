@@ -1,11 +1,11 @@
-class ClaudeUsageTracker < Formula
+class ClaudeUsageReport < Formula
   desc "Claude usage per billing cycle at API list prices, with a live HTML report"
   homepage "https://github.com/NickUrquhart/Claude-Usage-Tracker"
   # Private repository: fetched over SSH with your own GitHub key; no token is stored.
   url "git@github.com:NickUrquhart/Claude-Usage-Tracker.git",
       using:    :git,
-      tag:      "v0.2.0",
-      revision: "5475a5d1cfa4f75b79d03571e78b863d16404827"
+      tag:      "v0.2.1",
+      revision: "1dd3c7421795e2979135e54c49dc15c3123d011c"
   head "git@github.com:NickUrquhart/Claude-Usage-Tracker.git", using: :git, branch: "main"
 
   depends_on "python@3.15"
@@ -34,16 +34,16 @@ class ClaudeUsageTracker < Formula
   def caveats
     <<~EOS
       Keep the live report updated in the background, then open it:
-        brew services start claude-usage-tracker
+        brew services start claude-usage-report
         claude-usage open
 
       Settings, usage data and the report are kept in one folder:
         ~/Library/Application Support/claude-usage-tracker
 
       To remove everything:
-        brew services stop claude-usage-tracker
+        brew services stop claude-usage-report
         claude-usage delete-data
-        brew uninstall claude-usage-tracker
+        brew uninstall claude-usage-report
         brew untap nickurquhart/claude-usage-tracker
     EOS
   end
