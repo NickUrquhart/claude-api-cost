@@ -1,0 +1,87 @@
+"""SQLite storage for usage records. Imports are idempotent (primary key = record id)."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS usage (
+    id                TEXT PRIMARY KEY,   -- unique per billed API response
+    source            TEXT NOT NULL,      -- 'claude_code' | 'chat'
+    account           TEXT NOT NULL,
+    ts                TEXT NOT NULL,      -- ISO-8601 UTC, e.g. 2026-11-27T00:29:50Z
+    model             TEXT NOT NULL,
+    input_tokens      INTEGER NOT NULL DEFAULT 0,
+    cache_write_5m    INTEGER NOT NULL DEFAULT 0,
+    cache_write_1h    INTEGER NOT NULL DEFAULT 0,
+    cache_read        INTEGER NOT NULL DEFAULT 0,
+    output_tokens     INTEGER NOT NULL DEFAULT 0,
+    web_search_requests INTEGER NOT NULL DEFAULT 0,
+    speed             TEXT,               -- 'standard' | 'fast'
+    inference_geo     TEXT,               -- 'global' | 'us' | ...
+    estimated         INTEGER NOT NULL DEFAULT 0,  -- 1 = token counts are estimates
+    project           TEXT,
+    session           TEXT
+);
+CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+
+-- Token counts for chat-export text, so re-importing does not recount.
+CREATE TABLE IF NOT EXISTS token_cache (
+    sha256  TEXT NOT NULL,
+    model   TEXT NOT NULL,
+    tokens  INTEGER NOT NULL,
+    PRIMARY KEY (sha256, model)
+);
+
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+COLUMNS = [
+    "id", "source", "account", "ts", "model", "input_tokens", "cache_write_5m",
+    "cache_write_1h", "cache_read", "output_tokens", "web_search_requests", "speed",
+    "inference_geo", "estimated", "project", "session",
+]
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    con.executescript(SCHEMA)
+    return con
+
+
+def upsert_usage(con: sqlite3.Connection, records: list[dict]) -> int:
+    """Insert new records or replace existing ones with the same id. Returns rows new to the DB."""
+    before = con.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
+    sql = (
+        f"INSERT OR REPLACE INTO usage ({','.join(COLUMNS)}) "
+        f"VALUES ({','.join('?' * len(COLUMNS))})"
+    )
+    con.executemany(sql, [tuple(r.get(c) for c in COLUMNS) for r in records])
+    con.commit()
+    return con.execute("SELECT COUNT(*) FROM usage").fetchone()[0] - before
+
+
+def merge_db(con: sqlite3.Connection, other: Path) -> int:
+    """Copy usage rows from another tracker database (e.g. from another computer)."""
+    before = con.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
+    con.execute("ATTACH DATABASE ? AS other", (str(other),))
+    try:
+        cols = ",".join(COLUMNS)
+        con.execute(f"INSERT OR IGNORE INTO usage ({cols}) SELECT {cols} FROM other.usage")
+        con.commit()
+    finally:
+        con.execute("DETACH DATABASE other")
+    return con.execute("SELECT COUNT(*) FROM usage").fetchone()[0] - before
+
+
+def set_meta(con, key, value):
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, value))
+    con.commit()
+
+
+def get_meta(con, key):
+    row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
