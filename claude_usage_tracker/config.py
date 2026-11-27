@@ -13,8 +13,8 @@ DEFAULT_CONFIG = {
     # How many billing cycles to keep (the current one included). Older usage is
     # deleted from the database each time it is updated.
     "keep_cycles": 2,
-    # How often the scheduled job updates the live report, and how often an open
-    # report reloads itself (seconds).
+    # How often an open report reloads itself (seconds). The background service
+    # (brew services) updates the report every 60 seconds.
     "refresh_seconds": 60,
     # Day of the month your billing cycle starts (1-31). If a month is shorter,
     # the cycle starts on that month's last day.

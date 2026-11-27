@@ -5,17 +5,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
 import webbrowser
 from pathlib import Path
 
-from . import chat_export, claude_code, config, cycles, dashboard, db, pricing, report, schedule
+from . import __version__, chat_export, claude_code, config, cycles, dashboard, db, pricing, report
 from .timeutil import parse_ts, to_iso, utcnow
 
 REPORT_NAME = "report.html"
 ERROR_NAME = "last_error.txt"
+# Everything this tool ever writes in its data folder. delete-data refuses to touch a
+# folder holding anything else, so a mistyped --data-dir can't wipe unrelated files.
+OWN_FILES = {"config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
+             "usage.sqlite-wal", "usage.sqlite-shm", REPORT_NAME, f".{REPORT_NAME}.tmp", ERROR_NAME,
+             f".{ERROR_NAME}.tmp", "app"}
 
 
 def _ctx(args):
@@ -229,12 +235,22 @@ def cmd_open(args):
     return 0
 
 
-def cmd_schedule(args):
-    ddir, cfg, _con = _ctx(args)
-    if args.remove:
-        print(schedule.remove(ddir))
+def cmd_delete_data(args):
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    if not ddir.exists():
+        print(f"Nothing to delete: {ddir} does not exist.")
         return 0
-    print(schedule.install(ddir, int(cfg["refresh_seconds"])))
+    foreign = sorted(p.name for p in ddir.iterdir() if p.name not in OWN_FILES)
+    if foreign:
+        raise ValueError(f"{ddir} holds files this tool did not create ({', '.join(foreign)}); nothing deleted")
+    if not args.yes:
+        answer = input(f"Delete {ddir}: settings, usage data, price history and the report? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing deleted.")
+            return 1
+    shutil.rmtree(ddir)
+    print(f"Deleted {ddir}. If the background job is still running it will recreate it: "
+          "brew services stop claude-usage-tracker")
     return 0
 
 
@@ -266,6 +282,7 @@ def cmd_prices(args):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="claude-usage", description=__doc__)
+    ap.add_argument("--version", action="version", version=f"claude-usage-tracker {__version__}")
     ap.add_argument("--data-dir", help="data folder (default: per-OS app data folder)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create config, price history and database").set_defaults(fn=cmd_init)
@@ -284,7 +301,7 @@ def main(argv=None) -> int:
     s.add_argument("file")
     s.set_defaults(fn=cmd_merge_db)
     for name, fn, hlp in (("report", cmd_report, "show usage and cost per billing cycle"),
-                          ("run", cmd_run, "update-prices + scan + report (for a daily schedule)")):
+                          ("run", cmd_run, "update-prices + scan + report in the terminal")):
         s = sub.add_parser(name, help=hlp)
         s.add_argument("--account", help="only this account label")
         s.add_argument("--cycles", type=int, help="number of most recent cycles (default: keep_cycles)")
@@ -295,14 +312,14 @@ def main(argv=None) -> int:
         s.set_defaults(fn=fn)
     s = sub.add_parser("prices", help="show the prices currently in effect")
     s.set_defaults(fn=cmd_prices)
-    s = sub.add_parser("refresh", help="update the live HTML report (what the schedule runs)")
+    s = sub.add_parser("refresh", help="update the live HTML report (what the background service runs)")
     s.add_argument("--force", action="store_true", help="rescan and rewrite even if nothing changed")
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(fn=cmd_refresh)
     sub.add_parser("open", help="open the live report in your browser").set_defaults(fn=cmd_open)
-    s = sub.add_parser("schedule", help="keep the live report updated in the background (macOS launchd)")
-    s.add_argument("--remove", action="store_true", help="stop and remove the background job")
-    s.set_defaults(fn=cmd_schedule)
+    s = sub.add_parser("delete-data", help="delete the data folder (settings, usage, prices, report)")
+    s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
+    s.set_defaults(fn=cmd_delete_data)
     args = ap.parse_args(argv)
     os.umask(0o077)  # every file this tool writes is readable by you only
     try:

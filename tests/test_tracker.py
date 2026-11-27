@@ -326,7 +326,7 @@ def test_detect_plan(tmp_path, monkeypatch):
     assert config.detect_claude_plan() == "Claude Pro"
 
 
-# ------------------------------------------------------------------ live report, pruning, schedule
+# ------------------------------------------------------------------ live report, pruning, data folder
 
 def test_recent_cycles_and_prune(tmp_path):
     tz = ZoneInfo("UTC")
@@ -391,39 +391,21 @@ def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
     assert (ddir / "report.html").stat().st_mtime_ns == before
 
 
-def test_schedule_writes_launch_agent(tmp_path, monkeypatch):
-    from claude_usage_tracker import schedule
-    import plistlib
-    calls = []
-    monkeypatch.setattr(schedule.sys, "platform", "darwin")
-    monkeypatch.setattr(schedule.Path, "home", staticmethod(lambda: tmp_path))
-    monkeypatch.setattr(schedule, "_launchctl", lambda *a: calls.append(a) or type("R", (), {"returncode": 0})())
-    monkeypatch.setattr(schedule, "_python", lambda: "/usr/bin/python3")
+def test_delete_data_only_removes_its_own_folder(tmp_path, capsys):
+    from claude_usage_tracker import cli
     ddir = tmp_path / "data"
-    ddir.mkdir()
-    schedule.install(ddir, 60)
-    job = plistlib.loads(schedule.plist_path().read_bytes())
-    assert job["StartInterval"] == 60 and job["ProgramArguments"][-1] == "refresh"
-    assert (ddir / "app" / "claude_usage_tracker" / "cli.py").exists()
-    assert calls[-1][0] == "bootstrap"
-    schedule.remove(ddir)
-    assert not schedule.plist_path().exists() and not (ddir / "app").exists()
+    assert cli.main(["--data-dir", str(ddir), "init"]) == 0
+    (ddir / "report.html").write_text("x")
+    (ddir / "notes.txt").write_text("not ours")
+    assert cli.main(["--data-dir", str(ddir), "delete-data", "--yes"]) == 2  # refuses: foreign file
+    assert ddir.exists()
+    (ddir / "notes.txt").unlink()
+    assert cli.main(["--data-dir", str(ddir), "delete-data", "--yes"]) == 0
+    assert not ddir.exists()
 
 
-def test_schedule_refuses_interpreter_others_can_replace(tmp_path):
-    from claude_usage_tracker import schedule
-    d = tmp_path / "bin"
-    d.mkdir(mode=0o755)
-    py = d / "python3"
-    py.write_text("#!/bin/sh\n")
-    py.chmod(0o755)
-    tmp_path.chmod(0o700)
-    assert schedule.only_you_or_admins_can_change(str(py))
-    d.chmod(0o777)  # anyone could swap the interpreter
-    assert not schedule.only_you_or_admins_can_change(str(py))
-    d.chmod(0o755)
-    link = tmp_path / "python-link"
-    link.symlink_to(py)
-    assert schedule.only_you_or_admins_can_change(str(link))
-    py.chmod(0o757)
-    assert not schedule.only_you_or_admins_can_change(str(link))  # target checked through the link
+def test_version_flag(capsys):
+    from claude_usage_tracker import __version__, cli
+    with pytest.raises(SystemExit):
+        cli.main(["--version"])
+    assert __version__ in capsys.readouterr().out

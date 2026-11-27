@@ -51,18 +51,50 @@ is detected close to when it happens.
 
 ## Install
 
+### macOS (Homebrew)
+
 ```bash
-# from this folder
+brew tap nickurquhart/claude-usage-tracker git@github.com:NickUrquhart/Claude-Usage-Tracker.git
+brew install claude-usage-tracker
+brew services start claude-usage-tracker   # keeps the live report updated
+claude-usage open                           # open the report
+```
+
+The repository is private, so Homebrew fetches it over SSH with your own GitHub key;
+no token is stored. Everything the tracker uses lives in three places, all managed for
+you:
+
+| What | Where |
+|---|---|
+| The program | `$(brew --prefix)/opt/claude-usage-tracker` (Homebrew's folder) |
+| Settings, usage data, report | `~/Library/Application Support/claude-usage-tracker` |
+| Background job | `~/Library/LaunchAgents/homebrew.mxcl.claude-usage-tracker.plist` (written and removed by `brew services`) |
+
+Update with `brew upgrade claude-usage-tracker`. To remove everything:
+
+```bash
+brew services stop claude-usage-tracker
+claude-usage delete-data          # the data folder (asks first)
+brew uninstall claude-usage-tracker
+brew untap nickurquhart/claude-usage-tracker
+```
+
+`delete-data` only deletes a folder that contains nothing but the tracker's own files.
+
+### Other systems, or from a checkout
+
+```bash
 python -m pip install .            # Claude Code tracking only
 python -m pip install ".[chat]"    # plus the Claude.ai chat estimate
 claude-usage init
 ```
 
-With Homebrew's Python, install into a virtual environment (`python3 -m venv
-~/.venvs/claude-usage`) or use `pipx install .`. On Windows use `py -m pip install .`. If `claude-usage` isn't on your PATH, use
-`python -m claude_usage_tracker <command>` instead.
+Use a virtual environment or `pipx install .` where the system Python doesn't allow
+`pip install`. On Windows use `py -m pip install .`. If `claude-usage` isn't on your
+PATH, use `python -m claude_usage_tracker <command>`. Linux can also use the Homebrew
+formula (`brew services` then uses systemd).
 
-`init` prints where everything is kept:
+The data folder is:
 
 | OS | Data folder |
 |---|---|
@@ -102,37 +134,35 @@ With Homebrew's Python, install into a virtual environment (`python3 -m venv
   (e.g. `25` = "25 people using Claude like me").
 * `keep_cycles`: how many billing cycles to keep and show (the current one
   included). Older usage is deleted. Default `2`.
-* `refresh_seconds`: how often the background job updates the live report and an
-  open report reloads. Default `60`.
+* `refresh_seconds`: how often an open report reloads itself. Default `60` (the
+  background service updates the report every 60 seconds).
 * `subscription`: what you pay, so the report can compare it with the API-price
   value of your usage. `init` fills in `plan` from the account Claude Code is
   logged in with; set `usd_per_month` yourself (e.g. `20` for Pro billed monthly,
   `17` for Pro billed annually). Leave it `null` to hide the comparison.
 
-## Live report (recommended)
+## Live report
 
 ```bash
-claude-usage schedule            # macOS: keep the report updated in the background
-claude-usage open                # open it in your browser
+brew services start claude-usage-tracker
+claude-usage open
 ```
 
-`schedule` installs a per-user launchd job that runs `claude-usage refresh` every
-`refresh_seconds` (default 60). Each run checks whether any Claude Code transcript
-has changed and, if so, rescans and rewrites **one** file, `report.html` in the data
-folder. An open tab reloads itself on the same interval, so the figures update while
-you work. The page covers the whole of the last `keep_cycles` billing cycles
-(default 2): a headline figure for the current cycle, its projection, the comparison
-with your plan, a daily chart, and per-project and per-model tables for each cycle.
-Prices are checked against Anthropic's pages once a day as part of the same job.
+The background service runs `claude-usage refresh` every 60 seconds. Each run checks
+whether any Claude Code transcript has changed and, if so, rescans and rewrites **one**
+file, `report.html` in the data folder. An open tab reloads itself every
+`refresh_seconds` (default 60), so the figures update while you work. The page covers
+the whole of the last `keep_cycles` billing cycles (default 2): a headline figure for
+the current cycle, its projection, the comparison with your plan, a daily chart, and
+per-project and per-model tables for each cycle. Prices are checked against
+Anthropic's pages once a day as part of the same job.
 
-Nothing accumulates: the report is replaced in place, the job's output is discarded,
-and only the most recent failure is kept, in `last_error.txt` (deleted again after the
-next successful run). `claude-usage schedule --remove` stops the job and removes the
-copy of the program it runs. `schedule` copies the package into the data folder, so
-re-run it after updating the code.
+Nothing accumulates: the report is replaced in place, the service's output is
+discarded, and only the most recent failure is kept, in `last_error.txt` (deleted again
+after the next successful run).
 
-On Linux, run `claude-usage refresh` from cron every minute
-(`* * * * * /full/path/to/claude-usage refresh`); on Windows use
+Without Homebrew, run `claude-usage refresh` every minute yourself: from cron on Linux
+(`* * * * * /full/path/to/claude-usage refresh`), or on Windows with
 `schtasks /Create /SC MINUTE /MO 1 /TN "Claude usage" /TR "\"<path to claude-usage.exe>\" refresh"`.
 
 ## Other commands
@@ -256,9 +286,10 @@ For a firm quote, contact Anthropic sales.
 * **The report is inert.** It runs no JavaScript and loads nothing from the network
   (a Content-Security-Policy blocks both), and every name taken from your data
   (project folders, model ids) is escaped.
-* **The background job** is a standard launchd agent
-  (`~/Library/LaunchAgents/local.claude-usage-tracker.refresh.plist`) that runs Python
-  in isolated mode (`-I`) on the copy in the data folder.
+* **The program runs isolated.** The `claude-usage` command runs Homebrew's Python in
+  isolated mode (`-I`: no `PYTHONPATH`, user site-packages or current folder), from
+  files compiled at install time, so running it never modifies the installed copy.
+  The background job is the standard one `brew services` manages.
 
 ## Development
 
@@ -266,3 +297,11 @@ For a firm quote, contact Anthropic sales.
 python -m pip install -e ".[dev,chat]"
 python -m pytest
 ```
+
+### Releasing a new version
+
+1. Bump `version` in `pyproject.toml` and `claude_usage_tracker/__init__.py`, commit,
+   then tag and push: `git tag v0.3.0 && git push origin main v0.3.0`.
+2. In `Formula/claude-usage-tracker.rb`, set `tag` to the new tag and `revision` to
+   its commit (`git rev-parse v0.3.0^{commit}`), then commit and push.
+3. `brew update && brew upgrade claude-usage-tracker`.
