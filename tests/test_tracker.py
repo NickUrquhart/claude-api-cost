@@ -408,3 +408,22 @@ def test_schedule_writes_launch_agent(tmp_path, monkeypatch):
     assert calls[-1][0] == "bootstrap"
     schedule.remove(ddir)
     assert not schedule.plist_path().exists() and not (ddir / "app").exists()
+
+
+def test_schedule_refuses_interpreter_others_can_replace(tmp_path):
+    from claude_usage_tracker import schedule
+    d = tmp_path / "bin"
+    d.mkdir(mode=0o755)
+    py = d / "python3"
+    py.write_text("#!/bin/sh\n")
+    py.chmod(0o755)
+    tmp_path.chmod(0o700)
+    assert schedule.only_you_or_admins_can_change(str(py))
+    d.chmod(0o777)  # anyone could swap the interpreter
+    assert not schedule.only_you_or_admins_can_change(str(py))
+    d.chmod(0o755)
+    link = tmp_path / "python-link"
+    link.symlink_to(py)
+    assert schedule.only_you_or_admins_can_change(str(link))
+    py.chmod(0o757)
+    assert not schedule.only_you_or_admins_can_change(str(link))  # target checked through the link
