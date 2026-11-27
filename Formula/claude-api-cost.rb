@@ -4,8 +4,8 @@ class ClaudeApiCost < Formula
   # Private repository: fetched over SSH with your own GitHub key; no token is stored.
   url "git@github.com:NickUrquhart/claude-api-cost.git",
       using:    :git,
-      tag:      "v0.4.0",
-      revision: "77997e50168a39290c08068daf7e43a508ecf7ca"
+      tag:      "v0.5.0",
+      revision: "4f479203e4e5f9223ae4ae94d82c4879f22b5fd7"
   head "git@github.com:NickUrquhart/claude-api-cost.git", using: :git, branch: "main"
 
   depends_on "python@3.15"
@@ -43,28 +43,20 @@ class ClaudeApiCost < Formula
 
   def caveats
     <<~EOS
-      Keep the live report updated in the background, then open it:
-        brew services start claude-api-cost
-        claude-api-cost open
-
-      Show your plan's usage limits and this cycle's cost in the menu bar:
-        claude-api-cost menubar on
-      (This also sets Claude Code's status line, which is where the limits come from.)
+      Start it: keeps the live report updated, shows your usage limits and this
+      cycle's cost in the menu bar, and sets Claude Code's status line (where the
+      limits come from):
+        claude-api-cost start
+        claude-api-cost open        # the live report
 
       Settings, usage data and the report are kept in one folder:
         ~/Library/Application Support/claude-api-cost
 
-      To remove everything (service, menu bar app, data, program and tap) in one go:
+      To remove everything (jobs, menu bar app, data, program and tap) in one go:
         claude-api-cost uninstall
-      `brew uninstall` on its own leaves the background job and your data behind.
+      After a plain `brew uninstall`, the background jobs clean up after themselves
+      within about 10 minutes (Homebrew's cache, trust entry and tap stay).
     EOS
-  end
-
-  service do
-    run [opt_bin/"claude-api-cost", "refresh"]
-    run_type :interval
-    interval 60
-    process_type :background
   end
 
   test do
