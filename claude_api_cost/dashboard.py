@@ -282,6 +282,25 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
     return "".join(w)
 
 
+def current_summary(windows, by_model, cfg: dict, now: datetime) -> dict:
+    """The current cycle's headline figures, for the menu bar and the status line."""
+    start, end = windows[0]
+    c = next((c for c in by_model if c["start"] == start), None)
+    lo, hi = (c["cost_low"], c["cost_high"]) if c else (0.0, 0.0)
+    length = (end - start).total_seconds()
+    f = length / min(max((now - start).total_seconds(), 1.0), length)
+    sub = cfg.get("subscription") or {}
+    price = sub.get("usd_per_month")
+    return {
+        "cycle": _span(start, end),
+        "cost": round(lo, 2), "cost_high": round(hi, 2),
+        "projected": round(lo * f, 2), "projected_high": round(hi * f, 2),
+        "plan": sub.get("plan"), "plan_usd": price,
+        "ratio": round(lo * f / price, 1) if price else None,
+        "generated_at": int(now.timestamp()),
+    }
+
+
 def _every(seconds: int) -> str:
     if seconds % 60 == 0:
         mins = seconds // 60
@@ -291,7 +310,7 @@ def _every(seconds: int) -> str:
 
 def write_atomic(path: Path, text: str) -> None:
     """Replace the file in one step (an open tab never reads half a page), readable only by you."""
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")  # unique per writer
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)

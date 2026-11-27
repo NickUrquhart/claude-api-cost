@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from . import menubar
 
 FORMULA = "claude-api-cost"
 REPORT_NAME = "report.html"
@@ -24,12 +27,18 @@ ERROR_NAME = "last_error.txt"
 # Everything this tool ever writes in its data folder. Deletion refuses a folder that
 # holds anything else, so a mistyped --data-dir can't wipe unrelated files.
 OWN_FILES = {"config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
-             "usage.sqlite-wal", "usage.sqlite-shm", REPORT_NAME, f".{REPORT_NAME}.tmp", ERROR_NAME,
-             f".{ERROR_NAME}.tmp", "app"}
+             "usage.sqlite-wal", "usage.sqlite-shm", REPORT_NAME, ERROR_NAME, "limits.json", ".limits.lock",
+             "summary.json", "app"}
+
+
+def _own(name: str) -> bool:
+    # Files being written are named .<file>.<pid>.tmp until they replace the real one.
+    m = re.fullmatch(r"\.(.+)\.\d+\.tmp", name)
+    return name in OWN_FILES or bool(m and m.group(1) in OWN_FILES)
 
 
 def check_data_folder(ddir: Path) -> None:
-    foreign = sorted(p.name for p in ddir.iterdir() if p.name not in OWN_FILES)
+    foreign = sorted(p.name for p in ddir.iterdir() if not _own(p.name))
     if foreign:
         raise ValueError(f"{ddir} holds files this tool did not create ({', '.join(foreign)}); nothing deleted")
 
@@ -94,6 +103,16 @@ def plan(ddir: Path, keep_data: bool = False, hb: dict | None = None) -> list[tu
     if hb:
         steps.append(("the background service (brew services)",
                       _brew_step("services", "stop", FORMULA, ok_if=("not started", "not loaded", "No services"))))
+    statusline_ours = False
+    try:
+        settings = menubar._settings_path()
+        statusline_ours = settings.exists() and menubar.is_ours(json.loads(settings.read_text()).get("statusLine"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    if menubar.is_on() or statusline_ours:
+        steps.append(("the menu bar app, its login item and the Claude Code status line setting", menubar.turn_off))
+    if menubar.container_path().exists():
+        steps.append(("the menu bar app's sandbox folder", lambda: shutil.rmtree(menubar.container_path())))
     if not keep_data and ddir.exists():
         check_data_folder(ddir)  # refuse up front, before anything is removed
         steps.append((f"the data folder {ddir} (settings, usage data, price history, report)",

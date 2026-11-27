@@ -58,6 +58,7 @@ brew tap nickurquhart/claude-api-cost git@github.com:NickUrquhart/claude-api-cos
 brew trust --formula nickurquhart/claude-api-cost/claude-api-cost
 brew install claude-api-cost
 brew services start claude-api-cost   # keeps the live report updated
+claude-api-cost menubar on                     # usage limits and cost in the menu bar
 claude-api-cost open                           # open the report
 ```
 
@@ -82,8 +83,9 @@ claude-api-cost uninstall
 ```
 
 One command removes everything it put on your Mac, after listing it and asking once:
-the background service, the data folder, the program, Homebrew's cached download and
-install log for it, the trust entry and the tap. Use `--keep-data` to keep your
+the background service, the menu bar app (its login item, sandbox folder and the
+Claude Code status line setting), the data folder, the program, Homebrew's cached
+download and install log for it, the trust entry and the tap. Use `--keep-data` to keep your
 settings and report. Claude Code's own files are only ever read and are left alone.
 
 Don't use `brew uninstall` on its own: Homebrew removes only the program, and leaves
@@ -174,6 +176,32 @@ after the next successful run).
 Without Homebrew, run `claude-api-cost refresh` every minute yourself: from cron on Linux
 (`* * * * * /full/path/to/claude-api-cost refresh`), or on Windows with
 `schtasks /Create /SC MINUTE /MO 1 /TN "Claude API cost" /TR "\"<path to claude-api-cost.exe>\" refresh"`.
+
+## Menu bar: usage limits and cost
+
+```bash
+claude-api-cost menubar on       # off to stop it; it opens at login while on
+```
+
+The menu bar shows your plan's **5-hour** and **weekly** usage limits, each with a
+coloured dot: green below 50%, yellow from 50%, orange from 75%, red from 90%. Its menu
+gives the exact percentages, when each limit resets, when the figures were last
+updated, this cycle's cost at API list prices and how that compares with your plan,
+and a link to the live report. With no limit figures yet, the menu bar shows this
+cycle's cost instead.
+
+**Where the limit figures come from.** Claude Code passes them to its status line
+command after each reply, so `menubar on` sets Claude Code's status line to
+`claude-api-cost statusline`. It refuses to replace a status line you already have
+unless you add `--replace-statusline`. The status line itself shows the model, context
+use, both limits (in the same colours) and this cycle's cost. No login cookie, token or
+network request is involved. That also means:
+
+* the figures update when you use Claude Code in a terminal or IDE, not the desktop
+  app or claude.ai. Usage elsewhere is included (limits are shared across your
+  plan) but only shows up after your next Claude Code reply. The menu shows when the
+  figures were last updated.
+* a limit that has reset drops off the menu bar until Claude Code reports again.
 
 ## Other commands
 
@@ -296,6 +324,13 @@ For a firm quote, contact Anthropic sales.
 * **The report is inert.** It runs no JavaScript and loads nothing from the network
   (a Content-Security-Policy blocks both), and every name taken from your data
   (project folders, model ids) is escaped.
+* **The menu bar app can't go online.** It runs in Apple's App Sandbox without the
+  network entitlement and with read-only access to the data folder and nothing else,
+  so macOS itself prevents it from making connections or reading other files. It only
+  displays `limits.json` and `summary.json`. Check with
+  `codesign -d --entitlements - "$(brew --prefix)/opt/claude-api-cost/libexec/Claude API Cost.app"`.
+* **Only numbers are kept from Claude Code.** Of everything Claude Code passes to the
+  status line, only the two limit percentages and reset times are saved.
 * **The program runs isolated.** The `claude-api-cost` command runs Homebrew's Python in
   isolated mode (`-I`: no `PYTHONPATH`, user site-packages or current folder), from
   files compiled at install time, so running it never modifies the installed copy.

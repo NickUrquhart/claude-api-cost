@@ -383,7 +383,8 @@ def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
     assert "$20.00" in page and "Prices could not be checked: offline" in page  # 1M Opus 5.5 output tokens
     con = db.connect(ddir / "usage.sqlite")
     assert [r[0] for r in con.execute("SELECT ts FROM usage")] == ["2026-11-10T10:00:00.000Z"]  # August pruned
-    assert sorted(p.name for p in ddir.iterdir()) == ["config.json", "price_history.json", "report.html", "usage.sqlite"]
+    assert sorted(p.name for p in ddir.iterdir()) == ["config.json", "price_history.json", "report.html",
+                                                      "summary.json", "usage.sqlite"]
     assert (ddir / "report.html").stat().st_mode & 0o077 == 0 and ddir.stat().st_mode & 0o077 == 0
     # Nothing changed: the second run leaves the page alone.
     before = (ddir / "report.html").stat().st_mtime_ns
@@ -478,3 +479,107 @@ def test_homebrew_install_detection(tmp_path, monkeypatch):
     found = uninstall.homebrew_install(keg / "libexec" / "claude_api_cost" / "uninstall.py")
     assert found == {"prefix": tmp_path, "tap": "someone/claude-api-cost"}
     assert uninstall.homebrew_install(tmp_path / "src" / "claude_api_cost" / "uninstall.py") is None
+
+
+# ------------------------------------------------------------------ usage limits, status line, menu bar
+
+def test_limits_merge_keeps_highest_in_window_and_newest_window():
+    from claude_api_cost import limits
+    w = lambda used, resets: {"used_percentage": used, "resets_at": resets}
+    a = limits.merge(None, {"five_hour": w(20, 1000), "seven_day": w(40, 9000)}, now=1)
+    assert a["five_hour"] == w(20, 1000) and a["updated_at"] == 1
+    b = limits.merge(a, {"five_hour": w(10, 1030)}, now=2)          # idle session, same window, older figure
+    assert b["five_hour"]["used_percentage"] == 20 and b["seven_day"] == w(40, 9000)
+    c = limits.merge(b, {"five_hour": w(3, 19000)}, now=3)          # new window after the reset
+    assert c["five_hour"] == w(3, 19000)
+    d = limits.merge(c, {"five_hour": w(90, 1000)}, now=4)          # late report from the old window
+    assert d["five_hour"] == w(3, 19000)
+    assert limits.merge(d, None, now=5) is None                     # nothing reported: nothing to write
+    assert limits.merge(d, {"five_hour": {"used_percentage": "x"}}, now=6) is None
+    assert [limits.band(p) for p in (0, 49.9, 50, 74.9, 75, 89.9, 90, 120)] == [
+        "good", "good", "warning", "warning", "serious", "serious", "critical", "critical"]
+
+
+def test_statusline_records_only_numbers_and_never_fails(tmp_path, monkeypatch, capsys):
+    import io
+    from claude_api_cost import cli
+    ddir = tmp_path / "data"
+    session = {"session_id": "s", "transcript_path": "/secret/path.jsonl", "cwd": "/home/x",
+               "model": {"display_name": "Opus"}, "context_window": {"used_percentage": 12},
+               "rate_limits": {"five_hour": {"used_percentage": 82.4, "resets_at": 4102444800},
+                               "seven_day": {"used_percentage": 41, "resets_at": 4102444800}}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(session)))
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert cli.main(["--data-dir", str(ddir), "statusline"]) == 0
+    out = capsys.readouterr().out
+    assert "Opus · ctx 12% · 5h 82%" in out and "7d 41%" in out
+    stored = (ddir / "limits.json").read_text()
+    assert "secret" not in stored and "/home/x" not in stored and "session" not in stored
+    assert (ddir / "limits.json").stat().st_mode & 0o077 == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO("not json {"))
+    assert cli.main(["--data-dir", str(ddir), "statusline"]) == 0  # garbage in: still a clean exit
+    monkeypatch.delenv("NO_COLOR")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(session)))
+    cli.main(["--data-dir", str(ddir), "statusline"])
+    assert "\033[38;5;208m82%" in capsys.readouterr().out  # 82% is in the orange band
+
+
+def test_refresh_writes_summary_for_menu_bar(tmp_path, monkeypatch):
+    from claude_api_cost import cli
+    proj = _fake_claude_home(tmp_path)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text(json.dumps({"claude_code_sources": [{"path": str(proj.parent)}],
+                                                  "subscription": {"plan": "Claude Pro", "usd_per_month": 20}}))
+    monkeypatch.setattr(pricing, "update_prices", lambda d: ([], []))
+    monkeypatch.setattr(cli, "utcnow", lambda: datetime(2026, 11, 16, tzinfo=timezone.utc))
+    assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
+    s = json.loads((ddir / "summary.json").read_text())
+    assert s["cost"] == 20.0 and s["plan"] == "Claude Pro" and s["projected"] == pytest.approx(40.0)
+    assert s["ratio"] == 2.0 and s["cycle"] == "1 – 30 Nov 2026"
+
+
+def test_menubar_on_off_and_statusline_setting(tmp_path, monkeypatch):
+    import plistlib
+    from claude_api_cost import menubar
+    calls = []
+    monkeypatch.setattr(menubar.sys, "platform", "darwin")
+    monkeypatch.setattr(menubar.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(menubar, "_launchctl", lambda *a: calls.append(a) or type("R", (), {"returncode": 0})())
+    prefix = tmp_path / "brew"
+    exe = menubar.app_path(prefix) / "Contents" / "MacOS" / menubar.EXECUTABLE
+    exe.parent.mkdir(parents=True)
+    exe.write_text("")
+    settings = tmp_path / "claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"statusLine": {"type": "command", "command": "other.sh"}, "theme": "dark"}))
+    with pytest.raises(ValueError):
+        menubar.turn_on(prefix)  # someone else's status line: left alone unless asked
+    menubar.turn_on(prefix, replace_statusline=True)
+    job = plistlib.loads(menubar.plist_path().read_bytes())
+    assert job["ProgramArguments"] == [str(exe)] and job["KeepAlive"] == {"SuccessfulExit": False}
+    assert "/opt/claude-api-cost/libexec/" in job["ProgramArguments"][0]  # survives brew upgrade
+    data = json.loads(settings.read_text())
+    assert menubar.is_ours(data["statusLine"]) and data["theme"] == "dark"
+    assert calls[-1][0] == "bootstrap"
+    menubar.turn_off()
+    assert not menubar.plist_path().exists() and json.loads(settings.read_text()) == {"theme": "dark"}
+
+
+def test_uninstall_also_removes_menu_bar_pieces(tmp_path, monkeypatch):
+    from claude_api_cost import menubar, uninstall
+    monkeypatch.setattr(menubar.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    menubar.plist_path().parent.mkdir(parents=True)
+    menubar.plist_path().write_text("x")
+    menubar.container_path().mkdir(parents=True)
+    descs = [d for d, _ in uninstall.plan(tmp_path / "nodata", hb={})]
+    assert descs == ["the menu bar app, its login item and the Claude Code status line setting",
+                     "the menu bar app's sandbox folder"]
+
+
+def test_statusline_strips_escape_codes_from_model_name(tmp_path):
+    from claude_api_cost import limits
+    text = limits.status_text({"model": {"display_name": "Opus\x1b]0;pwned\x07"}}, tmp_path, colour=False)
+    assert "\x1b" not in text and "\x07" not in text and text.startswith("Opus")

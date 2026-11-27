@@ -1,0 +1,217 @@
+// Claude API Cost: menu bar view of your plan's usage limits and this cycle's API-price cost.
+//
+// It only reads two small JSON files in the data folder: limits.json (written by
+// `claude-api-cost statusline` from what Claude Code reports) and summary.json
+// (written by the background refresh). It has no network code, and it runs in the
+// App Sandbox without the network entitlement, with read-only access to that folder,
+// so macOS itself stops it from going online or reading anything else.
+
+import AppKit
+
+struct LimitWindow {
+    let key: String
+    let label: String
+    let used: Double
+    let resetsAt: Date
+}
+
+enum Band {
+    case good, warning, serious, critical
+
+    init(_ used: Double) {
+        switch used {
+        case ..<50: self = .good
+        case ..<75: self = .warning
+        case ..<90: self = .serious
+        default: self = .critical
+        }
+    }
+
+    var colour: NSColor {
+        switch self {
+        case .good: return .systemGreen
+        case .warning: return .systemYellow
+        case .serious: return .systemOrange
+        case .critical: return .systemRed
+        }
+    }
+
+    var word: String {
+        switch self {
+        case .good: return "fine"
+        case .warning: return "watch"
+        case .serious: return "close to the limit"
+        case .critical: return "at or near the limit"
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let dataDir: URL
+    private var timer: Timer?
+
+    override init() {
+        // The account's real home folder (inside the sandbox, NSHomeDirectory() is the container).
+        let home = String(cString: getpwuid(getuid()).pointee.pw_dir)
+        dataDir = URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Application Support/claude-api-cost", isDirectory: true)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        statusItem.menu = menu
+        statusItem.button?.toolTip = "Claude API Cost"
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    // MARK: data
+
+    private func readJSON(_ name: String) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: dataDir.appendingPathComponent(name)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    private func limitWindows() -> (windows: [LimitWindow], updated: Date?) {
+        guard let json = readJSON("limits.json") else { return ([], nil) }
+        let now = Date()
+        var out: [LimitWindow] = []
+        for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
+            guard let w = json[key] as? [String: Any],
+                  let used = (w["used_percentage"] as? NSNumber)?.doubleValue,
+                  let resets = (w["resets_at"] as? NSNumber)?.doubleValue else { continue }
+            let resetsAt = Date(timeIntervalSince1970: resets)
+            if resetsAt > now { out.append(LimitWindow(key: key, label: label, used: used, resetsAt: resetsAt)) }
+        }
+        let updated = (json["updated_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) }
+        return (out, updated)
+    }
+
+    // MARK: menu bar title
+
+    private func refresh() {
+        guard let button = statusItem.button else { return }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        let plain: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.labelColor]
+        let title = NSMutableAttributedString()
+        let (windows, _) = limitWindows()
+        if windows.isEmpty {
+            if let s = readJSON("summary.json"), let cost = (s["cost"] as? NSNumber)?.doubleValue {
+                title.append(NSAttributedString(string: dollars(cost, decimals: 0), attributes: plain))
+            } else {
+                title.append(NSAttributedString(string: "Claude –", attributes: plain))
+            }
+        }
+        for (i, w) in windows.enumerated() {
+            if i > 0 { title.append(NSAttributedString(string: "  ", attributes: plain)) }
+            title.append(dot(Band(w.used), font: font))
+            title.append(NSAttributedString(string: " \(w.label) \(percent(w.used))", attributes: plain))
+        }
+        button.attributedTitle = title
+        button.setAccessibilityLabel(windows.map {
+            "\($0.label == "5h" ? "5-hour" : "weekly") limit \(percent($0.used)) used, \(Band($0.used).word)"
+        }.joined(separator: ", "))
+    }
+
+    // MARK: dropdown
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refresh()
+        menu.removeAllItems()
+        let (windows, updated) = limitWindows()
+        let font = NSFont.menuFont(ofSize: 0)
+        let digits = NSFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular)
+
+        if windows.isEmpty {
+            menu.addItem(info("Usage limits appear after your next Claude Code reply"))
+        }
+        for w in windows {
+            let line = NSMutableAttributedString()
+            line.append(dot(Band(w.used), font: digits))
+            let name = w.key == "five_hour" ? "5-hour limit" : "Weekly limit"
+            line.append(NSAttributedString(
+                string: "  \(name): \(percent(w.used)) used · resets \(resetText(w.resetsAt))",
+                attributes: [.font: digits, .foregroundColor: NSColor.labelColor]))
+            let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+            item.attributedTitle = line
+            menu.addItem(item)
+        }
+        if let updated {
+            menu.addItem(info("Updated \(timeText(updated)) from Claude Code"))
+        }
+
+        if let s = readJSON("summary.json"), let cost = (s["cost"] as? NSNumber)?.doubleValue {
+            menu.addItem(.separator())
+            let cycle = (s["cycle"] as? String).map { " (\($0))" } ?? ""
+            menu.addItem(info("This cycle at API prices: \(dollars(cost, decimals: 2))\(cycle)", primary: true))
+            var line = ""
+            if let projected = (s["projected"] as? NSNumber)?.doubleValue {
+                line = "Projected \(dollars(projected, decimals: 0))"
+            }
+            if let ratio = (s["ratio"] as? NSNumber)?.doubleValue, let plan = s["plan"] as? String {
+                line += String(format: " · %.0f× your %@", ratio, plan)
+            }
+            if !line.isEmpty { menu.addItem(info(line)) }
+        }
+
+        menu.addItem(.separator())
+        let open = NSMenuItem(title: "Open Report", action: #selector(openReport), keyEquivalent: "r")
+        open.target = self
+        menu.addItem(open)
+        let quit = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quit)
+    }
+
+    @objc private func openReport() {
+        NSWorkspace.shared.open(dataDir.appendingPathComponent("report.html"))
+    }
+
+    // MARK: helpers
+
+    private func info(_ text: String, primary: Bool = false) -> NSMenuItem {
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.attributedTitle = NSAttributedString(string: text, attributes: [
+            .font: NSFont.menuFont(ofSize: 0),
+            .foregroundColor: primary ? NSColor.labelColor : NSColor.secondaryLabelColor,
+        ])
+        return item
+    }
+
+    private func dot(_ band: Band, font: NSFont) -> NSAttributedString {
+        NSAttributedString(string: "●", attributes: [.font: font, .foregroundColor: band.colour])
+    }
+
+    private func percent(_ used: Double) -> String { String(format: "%.0f%%", used) }
+
+    private func dollars(_ value: Double, decimals: Int) -> String {
+        let f = NumberFormatter()
+        f.numberStyle = .currency
+        f.currencyCode = "USD"
+        f.maximumFractionDigits = decimals
+        f.minimumFractionDigits = decimals
+        return f.string(from: NSNumber(value: value)) ?? "$\(value)"
+    }
+
+    private func resetText(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDate(date, inSameDayAs: Date()) ? "HH:mm" : "EEE HH:mm"
+        return f.string(from: date)
+    }
+
+    private func timeText(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDate(date, inSameDayAs: Date()) ? "HH:mm" : "d MMM HH:mm"
+        return f.string(from: date)
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

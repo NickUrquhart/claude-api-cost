@@ -11,7 +11,8 @@ import traceback
 import webbrowser
 from pathlib import Path
 
-from . import __version__, chat_export, claude_code, config, cycles, dashboard, db, pricing, report, uninstall
+from . import (__version__, chat_export, claude_code, config, cycles, dashboard, db, limits, menubar, pricing,
+               report, uninstall)
 from .timeutil import parse_ts, to_iso, utcnow
 
 REPORT_NAME = uninstall.REPORT_NAME
@@ -171,6 +172,8 @@ def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
                             book, cfg, now, tz, notes, int(cfg["refresh_seconds"]))
     out = ddir / REPORT_NAME
     dashboard.write_atomic(out, page)
+    summary = dashboard.current_summary(wins, report.build(rows, book, day, tz), cfg, now)
+    dashboard.write_atomic(ddir / limits.SUMMARY, json.dumps(summary, sort_keys=True) + "\n")
     return out
 
 
@@ -248,6 +251,40 @@ def _confirm(question: str) -> bool:
         return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
+
+
+def cmd_statusline(args):
+    """Run by Claude Code after each reply. Never fails and never prints errors into Claude Code."""
+    try:
+        session = json.loads(sys.stdin.read() or "{}")
+        session = session if isinstance(session, dict) else {}
+    except Exception:
+        session = {}
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    try:
+        limits.record(ddir, session.get("rate_limits"))
+    except Exception:
+        pass
+    try:
+        print(limits.status_text(session, ddir, colour=not os.environ.get("NO_COLOR")))
+    except Exception:
+        print("")
+    return 0
+
+
+def cmd_menubar(args):
+    if args.action == "off":
+        print("\n".join(menubar.turn_off()))
+        return 0
+    if args.action == "status":
+        print("on" if menubar.is_on() else "off")
+        return 0
+    hb = uninstall.homebrew_install()
+    if not hb:
+        raise ValueError("The menu bar app comes with the Homebrew install (brew install claude-api-cost).")
+    print("\n".join(menubar.turn_on(hb["prefix"], args.replace_statusline)))
+    print("Your usage limits appear after your next Claude Code reply (terminal or IDE).")
+    return 0
 
 
 def cmd_uninstall(args):
@@ -339,6 +376,13 @@ def main(argv=None) -> int:
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(fn=cmd_refresh)
     sub.add_parser("open", help="open the live report in your browser").set_defaults(fn=cmd_open)
+    s = sub.add_parser("menubar", help="turn the menu bar app on or off (macOS)")
+    s.add_argument("action", choices=("on", "off", "status"))
+    s.add_argument("--replace-statusline", action="store_true",
+                   help="replace a different Claude Code status line you already have")
+    s.set_defaults(fn=cmd_menubar)
+    s = sub.add_parser("statusline", help="Claude Code status line command (reads its JSON on stdin)")
+    s.set_defaults(fn=cmd_statusline)
     s = sub.add_parser("uninstall", help="remove everything: background service, data folder, program and tap")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.add_argument("--keep-data", action="store_true", help="keep the data folder (settings, usage, report)")
