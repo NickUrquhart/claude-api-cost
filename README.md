@@ -73,7 +73,7 @@ Everything the tracker uses lives in three places, all managed for you:
 |---|---|
 | The program | `$(brew --prefix)/opt/claude-usage-report` (Homebrew's folder) |
 | Settings, usage data, report | `~/Library/Application Support/claude-usage-tracker` |
-| Background job | `~/Library/LaunchAgents/homebrew.mxcl.claude-usage-report.plist` (written and removed by `brew services`) |
+| Background job | `~/Library/LaunchAgents/sh.brew.claude-usage-report.plist` (written and removed by `brew services`) |
 
 Update with `brew upgrade claude-usage-report`. To remove everything:
 
