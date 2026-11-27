@@ -198,6 +198,8 @@ def _refresh(args) -> int:
         db.set_meta(con, "scanned_mtime", repr(latest))
         changed = True
     hb = uninstall.homebrew_install()
+    if sys.platform == "darwin":
+        background.sync_jobs(hb["prefix"] if hb else None, ddir)
     seen = db.get_meta(con, "menubar_app")
     now_seen = background.restart_menubar_if_updated(seen, hb["prefix"] if hb else None)
     if now_seen and now_seen != seen:

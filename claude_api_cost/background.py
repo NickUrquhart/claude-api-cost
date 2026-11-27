@@ -40,10 +40,6 @@ APP_NAME = "Claude API Cost.app"
 EXECUTABLE = "claude-api-cost-menubar"
 GRACE_SECONDS = 600
 INTERVAL_SECONDS = 60
-# Names the data folder may contain (shell patterns); kept in step with uninstall.OWN_FILES.
-DATA_PATTERNS = ("config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
-                 "usage.sqlite-wal", "usage.sqlite-shm", "report.html", "last_error.txt", "limits.json",
-                 ".limits.lock", "summary.json", "app", ".*.tmp")
 
 
 def agents_dir() -> Path:
@@ -161,13 +157,32 @@ function run(argv) {
 }"""
 
 
+def ours_name_function() -> str:
+    """Shell function `ours_name NAME`: the same rule as uninstall._own(), from the same list.
+
+    True for an exact entry of config.DATA_FILES, or for .<entry>.<digits>.tmp.
+    """
+    names = " ".join(shlex.quote(n) for n in sorted(config.DATA_FILES))
+    return f"""ours_name() {{
+  for o in {names}; do [ "$1" = "$o" ] && return 0; done
+  case "$1" in .*.tmp) ;; *) return 1 ;; esac
+  for o in {names}; do
+    mid=${{1#".$o."}}
+    [ "$mid" = "$1" ] && continue
+    mid=${{mid%.tmp}}
+    case "$mid" in ''|*[!0-9]*) continue ;; esac
+    return 0
+  done
+  return 1
+}}"""
+
+
 def wrapper(run: list[str], check: Path, self_label: str, ddir: Path, *, keep_alive: bool,
             grace: int = GRACE_SECONDS, launchctl: str = "/bin/launchctl",
             osascript: str = "/usr/bin/osascript") -> str:
     """Shell script for a job: run the program, or clean up once it has been gone long enough."""
     q = shlex.quote
     other = MENUBAR_LABEL if self_label == REFRESH_LABEL else REFRESH_LABEL
-    cases = "|".join(p if p.startswith(".*") else q(p) for p in DATA_PATTERNS)
     wait = "/bin/sleep 60; exit 1" if keep_alive else "exit 0"
     return f"""# claude-api-cost background job. Runs the program if it is installed. If it has been
 # removed for {grace} seconds (e.g. by `brew uninstall`), removes everything claude-api-cost
@@ -185,12 +200,13 @@ JXA
 {q(launchctl)} bootout gui/$(/usr/bin/id -u)/{other} >/dev/null 2>&1
 /bin/sleep 1
 /bin/rm -rf {q(str(container_path()))}
+{ours_name_function()}
 d={q(str(ddir))}
 if [ -d "$d" ]; then
   ours=1
   for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-    [ -e "$f" ] || continue
-    case "${{f##*/}}" in {cases}) ;; *) ours=0 ;; esac
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    ours_name "${{f##*/}}" || ours=0
   done
   [ "$ours" = 1 ] && /bin/rm -rf "$d"
 fi
@@ -207,11 +223,34 @@ def _job(label: str, script: str, **extra) -> dict:
 
 # ------------------------------------------------------------------ start / stop
 
-def _install(label: str, job: dict) -> None:
+def jobs(prefix: Path | None, ddir: Path) -> dict[str, dict]:
+    """The launchd job definitions this version installs."""
+    command, app = program_paths(prefix)
+    return {
+        REFRESH_LABEL: _job(
+            REFRESH_LABEL,
+            wrapper([str(command), "--data-dir", str(ddir), "refresh"], command, REFRESH_LABEL, ddir,
+                    keep_alive=False),
+            StartInterval=INTERVAL_SECONDS, RunAtLoad=True, ProcessType="Background", LowPriorityIO=True, Nice=10),
+        MENUBAR_LABEL: _job(
+            MENUBAR_LABEL, wrapper([str(app)], app, MENUBAR_LABEL, ddir, keep_alive=True),
+            RunAtLoad=True, KeepAlive={"SuccessfulExit": False}, LimitLoadToSessionType="Aqua",
+            ProcessType="Interactive"),
+    }
+
+
+def _write_plist(label: str, job: dict) -> Path:
     p = plist_path(label)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(plistlib.dumps(job))
-    os.chmod(p, 0o644)  # launchd refuses agents that others can write to
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(plistlib.dumps(job))
+    os.chmod(tmp, 0o644)  # launchd refuses agents that others can write to
+    os.replace(tmp, p)
+    return p
+
+
+def _install(label: str, job: dict) -> None:
+    p = _write_plist(label, job)
     _launchctl("bootout", f"{_domain()}/{label}")
     r = _launchctl("bootstrap", _domain(), str(p))
     if r.returncode != 0:
@@ -238,16 +277,11 @@ def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusl
         notes.append("Replaced the old `brew services` job.")
     if menubar:
         notes.append(connect_statusline(command, replace_statusline))
-    _install(REFRESH_LABEL, _job(
-        REFRESH_LABEL,
-        wrapper([str(command), "--data-dir", str(ddir), "refresh"], command, REFRESH_LABEL, ddir, keep_alive=False),
-        StartInterval=INTERVAL_SECONDS, RunAtLoad=True, ProcessType="Background", LowPriorityIO=True, Nice=10))
+    defs = jobs(prefix, ddir)
+    _install(REFRESH_LABEL, defs[REFRESH_LABEL])
     notes.append(f"Report refreshes every {INTERVAL_SECONDS} seconds in the background.")
     if menubar:
-        _install(MENUBAR_LABEL, _job(
-            MENUBAR_LABEL, wrapper([str(app)], app, MENUBAR_LABEL, ddir, keep_alive=True),
-            RunAtLoad=True, KeepAlive={"SuccessfulExit": False}, LimitLoadToSessionType="Aqua",
-            ProcessType="Interactive"))
+        _install(MENUBAR_LABEL, defs[MENUBAR_LABEL])
         notes.append("Menu bar app started, and opens at login.")
     elif _remove(MENUBAR_LABEL):
         notes.append("Menu bar app turned off.")
@@ -270,6 +304,40 @@ def stop() -> list[str]:
 
 def is_running() -> bool:
     return any(plist_path(l).exists() for l in (REFRESH_LABEL, MENUBAR_LABEL, LEGACY_BREW_LABEL))
+
+
+def _reload_later(label: str, p: Path) -> None:
+    """Reload a job from a detached process once the current run (possibly that job) has ended."""
+    subprocess.Popen(["/bin/sh", "-c", f"/bin/sleep 5; /bin/launchctl bootout {_domain()}/{label}; "
+                      f"/bin/launchctl bootstrap {_domain()} {shlex.quote(str(p))}"],
+                     start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def sync_jobs(prefix: Path | None, ddir: Path) -> list[str]:
+    """After an upgrade, bring job files written by an older version up to date and reload them.
+
+    Called by the refresh job itself, so its own reload is handed to a detached process that
+    waits for this run to finish.
+    """
+    updated = []
+    for label, job in jobs(prefix, ddir).items():
+        p = plist_path(label)
+        if not p.exists():
+            continue
+        try:
+            if plistlib.loads(p.read_bytes()) == job:
+                continue
+        except Exception:  # unreadable: rewrite it
+            pass
+        _write_plist(label, job)
+        if label == MENUBAR_LABEL:
+            _launchctl("bootout", f"{_domain()}/{label}")
+            _launchctl("bootstrap", _domain(), str(p))
+        else:
+            _reload_later(label, p)
+        updated.append(label)
+    return updated
 
 
 def restart_menubar_if_updated(seen: str | None, prefix: Path | None) -> str | None:

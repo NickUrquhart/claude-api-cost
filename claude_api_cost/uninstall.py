@@ -19,16 +19,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import background
+from . import background, config
 
 FORMULA = "claude-api-cost"
 REPORT_NAME = "report.html"
 ERROR_NAME = "last_error.txt"
 # Everything this tool ever writes in its data folder. Deletion refuses a folder that
 # holds anything else, so a mistyped --data-dir can't wipe unrelated files.
-OWN_FILES = {"config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
-             "usage.sqlite-wal", "usage.sqlite-shm", REPORT_NAME, ERROR_NAME, "limits.json", ".limits.lock",
-             "summary.json", "app"}
+OWN_FILES = config.DATA_FILES
 
 
 def _own(name: str) -> bool:

@@ -28,6 +28,7 @@ def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
         raise AssertionError(f"a test tried to run the real `brew {' '.join(args)}`")
 
     monkeypatch.setattr(uninstall, "_brew", no_real_brew)
+    monkeypatch.setattr(background, "_reload_later", lambda label, p: None)
 
 
 def book():
@@ -681,3 +682,54 @@ def test_uninstall_also_removes_background_pieces(tmp_path, monkeypatch):
     descs = [d for d, _ in uninstall.plan(tmp_path / "nodata", hb={})]
     assert descs == ["the background jobs, the menu bar app and its login item, and the Claude Code status line "
                      "setting", "the menu bar app's sandbox folder"]
+
+
+@pytest.mark.parametrize("name", [
+    "config.json", "report.html", ".limits.lock", "app", "price_history.tmp",
+    ".report.html.42.tmp", ".usage.sqlite.7.tmp", ".config.json.123456.tmp",
+    ".diary.tmp", ".tmp", "..tmp", ".report.html.tmp", ".report.html.x.tmp", ".report.html.1.2.tmp",
+    ".report.html.evil.12.tmp", ".notes.txt.12.tmp", "report.html.1.tmp", "notes.txt", "Config.json", "app2",
+])
+def test_shell_and_python_agree_on_which_files_are_ours(name):
+    import subprocess
+    from claude_api_cost import background, uninstall
+    script = background.ours_name_function() + '\nours_name "$1" && echo yes || echo no'
+    shell = subprocess.run(["/bin/sh", "-c", script, "sh", name], capture_output=True, text=True).stdout.strip()
+    assert (shell == "yes") == uninstall._own(name), name
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS osascript")
+def test_wrapper_keeps_folder_with_lookalike_temp_file(tmp_path, monkeypatch):
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    command, _app = background.program_paths(prefix)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text("x")
+    (ddir / ".report.html.42.tmp").write_text("x")
+    (ddir / ".diary.tmp").write_text("not ours")
+    command.unlink()
+    _run_wrapper(background, tmp_path, command, ddir, background.REFRESH_LABEL, grace=0)
+    assert (ddir / ".diary.tmp").exists()
+    (ddir / ".diary.tmp").unlink()
+    background.marker_path().unlink(missing_ok=True)
+    _run_wrapper(background, tmp_path, command, ddir, background.REFRESH_LABEL, grace=0)
+    assert not ddir.exists()  # only our files (including a real temp file) left: removed
+
+
+def test_sync_jobs_updates_old_job_files_after_upgrade(tmp_path, monkeypatch):
+    import plistlib
+    background, calls, prefix = _home(tmp_path, monkeypatch)
+    reloads = []
+    monkeypatch.setattr(background, "_reload_later", lambda label, p: reloads.append(label))
+    ddir = tmp_path / "data"
+    defs = background.jobs(prefix, ddir)
+    assert background.sync_jobs(prefix, ddir) == []  # not started: nothing written
+    assert not background.plist_path(background.REFRESH_LABEL).exists()
+    for label in defs:
+        background.plist_path(label).parent.mkdir(parents=True, exist_ok=True)
+        background.plist_path(label).write_bytes(plistlib.dumps({**defs[label], "ProgramArguments": ["old"]}))
+    assert sorted(background.sync_jobs(prefix, ddir)) == sorted(defs)
+    for label in defs:
+        assert plistlib.loads(background.plist_path(label).read_bytes()) == defs[label]
+    assert reloads == [background.REFRESH_LABEL] and ("bootstrap",) == calls[-1][:1]
+    assert background.sync_jobs(prefix, ddir) == []  # up to date: nothing more
