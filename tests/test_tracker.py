@@ -259,3 +259,152 @@ def test_token_counter_caches_and_subtracts_overhead(tmp_path):
     assert tc.count("m", "a b c") == 3
     assert tc.count("m", "a b c") == 3
     assert Client.calls == 2  # overhead probe + one count; second call cached
+
+
+# ------------------------------------------------------------------ review additions
+
+def test_partial_line_superseded_by_final_iterations(tmp_path):
+    # Claude Code first writes a line with partial usage, then the final one with iterations.
+    partial = {"input_tokens": 2, "output_tokens": 15, "cache_creation_input_tokens": 100}
+    final = {"input_tokens": 4, "output_tokens": 30, "cache_creation_input_tokens": 100,
+             "iterations": [
+                 {"type": "message", "input_tokens": 2, "output_tokens": 10, "cache_creation_input_tokens": 100},
+                 {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 900, "output_tokens": 50},
+                 {"type": "message", "input_tokens": 2, "output_tokens": 20},
+             ]}
+    (tmp_path / "p").mkdir()
+    (tmp_path / "p" / "s.jsonl").write_text(
+        _line("m", "r", partial, model="claude-sonnet-5-5") + "\n"
+        + _line("m", "r", final, model="claude-sonnet-5-5", block="tool_use") + "\n")
+    recs, _ = claude_code.scan_dir(tmp_path, "a")
+    got = sorted((r["model"], r["input_tokens"], r["output_tokens"]) for r in recs)
+    # Advisor tokens are billed at the advisor's model; executor iterations add up to the top level.
+    assert got == [("claude-opus-5-5", 900, 50), ("claude-sonnet-5-5", 2, 10), ("claude-sonnet-5-5", 2, 20)]
+
+
+def test_project_label_from_working_directory(tmp_path):
+    home = str(Path.home())
+    cwd = home + "/Developer/My_App"
+    folder = "-" + (home + "/Developer/My_App").strip("/").replace("/", "-").replace("_", "-")
+    (tmp_path / folder).mkdir()
+    line = json.loads(_line("m", "r", {"input_tokens": 1, "output_tokens": 1}))
+    line["cwd"] = cwd
+    (tmp_path / folder / "s.jsonl").write_text(json.dumps(line) + "\n")
+    (tmp_path / folder / "gone.jsonl").symlink_to(tmp_path / "missing.jsonl")  # broken link is skipped
+    (r,), stats = claude_code.scan_dir(tmp_path, "a")
+    assert r["project"] == "~/Developer/My_App"
+    assert stats["files"] == 1
+
+
+def test_report_groups_dated_model_ids_and_by_project():
+    b = book()
+    rows = [rec(id="1", model="claude-haiku-4-5-20251001", output_tokens=1_000_000, project="~/a"),
+            rec(id="2", model="claude-haiku-4-5", output_tokens=1_000_000, project="~/b")]
+    (c,) = report.build(rows, b, 1, ZoneInfo("UTC"))
+    assert [(l["group"], l["requests"]) for l in c["lines"]] == [("claude-haiku-4-5", 2)]
+    (c,) = report.build(rows, b, 1, ZoneInfo("UTC"), by="project")
+    assert sorted(l["group"] for l in c["lines"]) == ["~/a", "~/b"]
+    assert "project" in report.render_csv([c]).splitlines()[0]
+
+
+def test_subscription_and_enterprise_lines():
+    b = book()
+    rows = [rec(ts="2026-10-10T00:00:00Z", output_tokens=2_000_000)]  # $40 at Opus 5.5 output price
+    data = report.build(rows, b, 1, ZoneInfo("UTC"))
+    cfg = {"subscription": {"plan": "Claude Pro", "usd_per_month": 20}, "enterprise": {"seats": 20}}
+    text = report.render_text(data, b, cfg, now=datetime(2026, 11, 27, tzinfo=timezone.utc))
+    assert "Your Claude Pro: $20.00 per cycle. The same usage at API list prices: $40.00 this cycle, 2.0x" in text
+    assert "Enterprise, per person: $20.00 seat + $40.00 usage = $60.00 this cycle" in text
+    assert "20 seats x $20.00 = $400.00 + usage $40.00 (x1) = $440.00" in text
+
+
+def test_detect_plan(tmp_path, monkeypatch):
+    from claude_usage_tracker import config
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    assert config.detect_claude_plan() is None
+    (tmp_path / ".claude.json").write_text(json.dumps({"oauthAccount": {"organizationType": "claude_pro"}}))
+    assert config.detect_claude_plan() == "Claude Pro"
+
+
+# ------------------------------------------------------------------ live report, pruning, schedule
+
+def test_recent_cycles_and_prune(tmp_path):
+    tz = ZoneInfo("UTC")
+    wins = cycles.recent(datetime(2026, 11, 27, tzinfo=timezone.utc), 1, tz, 2)
+    assert [(s.date().isoformat(), e.date().isoformat()) for s, e in wins] == [
+        ("2026-11-01", "2026-12-01"), ("2026-10-01", "2026-11-01")]
+    con = db.connect(tmp_path / "u.sqlite")
+    db.upsert_usage(con, [rec(id="old", ts="2026-09-30T23:59:59.000Z"), rec(id="new", ts="2026-10-01T00:00:00.000Z")])
+    assert db.prune(con, "2026-10-01T00:00:00.000Z") == 1
+    assert [r[0] for r in con.execute("SELECT id FROM usage")] == ["new"]
+
+
+def test_dashboard_escapes_data_and_blocks_scripts():
+    from claude_usage_tracker import dashboard
+    b = book()
+    evil = '<script>alert(1)</script>"><img src=x onerror=alert(2)>'
+    rows = [rec(ts="2026-11-10T12:00:00Z", output_tokens=1_000_000, project=evil, model=evil)]
+    tz = ZoneInfo("UTC")
+    now = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    wins = cycles.recent(now, 1, tz, 2)
+    page = dashboard.render(wins, report.build(rows, b, 1, tz), report.build(rows, b, 1, tz, by="project"), b,
+                            {"subscription": {"plan": evil, "usd_per_month": 20}}, now, tz, [evil])
+    assert "<script" not in page and "<img" not in page and "onerror=alert" not in page.replace("onerror=alert(2)&gt;", "")
+    assert "default-src 'none'" in page and 'http-equiv="refresh" content="60"' in page
+    assert "http://" not in page and "https://" not in page  # nothing loaded from the network
+    assert "1 – 30 Nov 2026" in page and "1 – 31 Oct 2026" in page  # both cycles, even the empty one
+
+
+def _fake_claude_home(tmp_path):
+    proj = tmp_path / "claude" / "projects" / "p"
+    proj.mkdir(parents=True)
+    lines = [_line("m1", "r1", {"input_tokens": 0, "output_tokens": 1_000_000}, ts="2026-11-10T10:00:00.000Z"),
+             _line("m0", "r0", {"input_tokens": 0, "output_tokens": 1_000_000}, ts="2026-08-10T10:00:00.000Z")]
+    (proj / "s.jsonl").write_text("\n".join(lines) + "\n")
+    return proj
+
+
+def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
+    from claude_usage_tracker import cli
+    proj = _fake_claude_home(tmp_path)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text(json.dumps({"claude_code_sources": [{"path": str(proj.parent)}]}))
+    def offline(d):  # like a failed check: records when it was tried, keeps the prices
+        hist = pricing.load_history(d)
+        hist["last_checked"] = "2026-11-27T00:00:00.000Z"
+        pricing.save_history(d, hist)
+        return [], ["offline"]
+
+    monkeypatch.setattr(pricing, "update_prices", offline)
+    monkeypatch.setattr(cli, "utcnow", lambda: datetime(2026, 11, 27, tzinfo=timezone.utc))
+    assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
+    page = (ddir / "report.html").read_text()
+    assert "$20.00" in page and "Prices could not be checked: offline" in page  # 1M Opus 5.5 output tokens
+    con = db.connect(ddir / "usage.sqlite")
+    assert [r[0] for r in con.execute("SELECT ts FROM usage")] == ["2026-11-10T10:00:00.000Z"]  # August pruned
+    assert sorted(p.name for p in ddir.iterdir()) == ["config.json", "price_history.json", "report.html", "usage.sqlite"]
+    assert (ddir / "report.html").stat().st_mode & 0o077 == 0 and ddir.stat().st_mode & 0o077 == 0
+    # Nothing changed: the second run leaves the page alone.
+    before = (ddir / "report.html").stat().st_mtime_ns
+    assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
+    assert (ddir / "report.html").stat().st_mtime_ns == before
+
+
+def test_schedule_writes_launch_agent(tmp_path, monkeypatch):
+    from claude_usage_tracker import schedule
+    import plistlib
+    calls = []
+    monkeypatch.setattr(schedule.sys, "platform", "darwin")
+    monkeypatch.setattr(schedule.Path, "home", staticmethod(lambda: tmp_path))
+    monkeypatch.setattr(schedule, "_launchctl", lambda *a: calls.append(a) or type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(schedule, "_python", lambda: "/usr/bin/python3")
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    schedule.install(ddir, 60)
+    job = plistlib.loads(schedule.plist_path().read_bytes())
+    assert job["StartInterval"] == 60 and job["ProgramArguments"][-1] == "refresh"
+    assert (ddir / "app" / "claude_usage_tracker" / "cli.py").exists()
+    assert calls[-1][0] == "bootstrap"
+    schedule.remove(ddir)
+    assert not schedule.plist_path().exists() and not (ddir / "app").exists()

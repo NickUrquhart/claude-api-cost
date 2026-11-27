@@ -4,23 +4,43 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import time
+import traceback
+import webbrowser
 from pathlib import Path
 
-from . import chat_export, claude_code, config, cycles, db, pricing, report
-from .timeutil import parse_ts, utcnow
+from . import chat_export, claude_code, config, cycles, dashboard, db, pricing, report, schedule
+from .timeutil import parse_ts, to_iso, utcnow
+
+REPORT_NAME = "report.html"
+ERROR_NAME = "last_error.txt"
 
 
 def _ctx(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
-    ddir.mkdir(parents=True, exist_ok=True)
+    ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ddir, 0o700)  # usage data is private: owner only
     cfg = config.load_config(ddir)
     return ddir, cfg, db.connect(ddir / "usage.sqlite")
 
 
+def _windows(cfg, now=None):
+    tz = cycles.get_tz(cfg["timezone"])
+    wins = cycles.recent(now or utcnow(), int(cfg["cycle_start_day"]), tz, int(cfg["keep_cycles"]))
+    return tz, wins
+
+
+def _prune(con, cfg) -> int:
+    """Delete usage older than the kept billing cycles."""
+    _tz, wins = _windows(cfg)
+    return db.prune(con, to_iso(wins[-1][0]))
+
+
 def _retention_warning() -> str | None:
     """Claude Code deletes transcripts after cleanupPeriodDays (default 30)."""
-    p = Path.home() / ".claude" / "settings.json"
+    p = config.claude_home() / "settings.json"
     days = None
     try:
         days = json.loads(p.read_text(encoding="utf-8")).get("cleanupPeriodDays")
@@ -39,6 +59,12 @@ def cmd_init(args):
     print(f"Data folder:   {ddir}\nConfig:        {p}\nPrice history: {pricing.history_path(ddir)}\n"
           f"Database:      {ddir / 'usage.sqlite'}")
     print("Claude Code folders found:", ", ".join(str(d) for d, _ in config.claude_code_sources(cfg)) or "none")
+    cfg = config.load_config(ddir)
+    sub = cfg.get("subscription") or {}
+    if not sub.get("usd_per_month"):
+        plan = sub.get("plan") or config.detect_claude_plan()
+        print(f"Plan: {plan or 'not detected'}. To compare with what you pay, set subscription.usd_per_month "
+              f"in {p} (e.g. 20 for Pro billed monthly).")
     return 0
 
 
@@ -65,10 +91,11 @@ def cmd_scan(args):
         if not path.is_dir():
             print(f"Skipping missing folder {path}")
             continue
-        recs, stats = claude_code.scan_dir(path, account)
+        recs, stats = claude_code.scan_dir(path, account, _windows(cfg)[1][-1][0].timestamp())
         new = db.upsert_usage(con, recs)
         print(f"{path} [{account}]: {stats['files']} files, {len(recs)} API responses, {new} new"
               + (f", {stats['bad_lines']} unreadable lines skipped" if stats["bad_lines"] else ""))
+    _prune(con, cfg)
     w = _retention_warning()
     if w:
         print("NOTE:", w)
@@ -85,8 +112,11 @@ def cmd_import_chat(args):
         if i % 25 == 0 or i == n:
             print(f"  counted {i}/{n} conversations", file=sys.stderr)
 
-    recs, stats = chat_export.build_records(convs, args.account or cfg["default_account"], model, counter, progress)
+    since = to_iso(_windows(cfg)[1][-1][0])
+    recs, stats = chat_export.build_records(convs, args.account or cfg["default_account"], model, counter,
+                                            progress, since=since)
     new = db.upsert_usage(con, recs)
+    _prune(con, cfg)
     print(f"{stats['conversations']} conversations, {stats['assistant_replies']} replies, {new} new records.")
     if stats["model_assumed"]:
         print(f"NOTE: the export did not name the model for {stats['model_assumed']} conversations; "
@@ -100,8 +130,9 @@ def cmd_import_chat(args):
 
 
 def cmd_merge_db(args):
-    _ddir, _cfg, con = _ctx(args)
+    _ddir, cfg, con = _ctx(args)
     print(f"{db.merge_db(con, Path(args.file).expanduser())} new records merged.")
+    _prune(con, cfg)
     return 0
 
 
@@ -110,7 +141,8 @@ def cmd_report(args):
     book = pricing.PriceBook(pricing.load_history(ddir))
     tz = cycles.get_tz(cfg["timezone"])
     rows = con.execute("SELECT * FROM usage").fetchall()
-    data = report.build(rows, book, int(cfg["cycle_start_day"]), tz, args.account)[: args.cycles]
+    data = report.build(rows, book, int(cfg["cycle_start_day"]), tz, args.account, args.by)[
+        : args.cycles or int(cfg["keep_cycles"])]
     if args.csv:
         Path(args.csv).expanduser().write_text(report.render_csv(data), encoding="utf-8", newline="")
         print(f"CSV written to {args.csv}")
@@ -121,6 +153,88 @@ def cmd_report(args):
         if not last or (utcnow() - parse_ts(last)).days >= 7:
             print(f"NOTE: prices last confirmed against Anthropic's pages: {last or 'never (seed data only)'}."
                   " Run `claude-usage update-prices`.")
+    return 0
+
+
+def _hours_since(iso: str | None) -> float:
+    return (utcnow() - parse_ts(iso)).total_seconds() / 3600 if iso else float("inf")
+
+
+def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
+    """Write the single live report covering the kept cycles (replaced in place)."""
+    now = utcnow()
+    tz, wins = _windows(cfg, now)
+    book = pricing.PriceBook(pricing.load_history(ddir))
+    rows = con.execute("SELECT * FROM usage WHERE ts >= ?", (to_iso(wins[-1][0]),)).fetchall()
+    day = int(cfg["cycle_start_day"])
+    page = dashboard.render(wins, report.build(rows, book, day, tz), report.build(rows, book, day, tz, by="project"),
+                            book, cfg, now, tz, notes, int(cfg["refresh_seconds"]))
+    out = ddir / REPORT_NAME
+    dashboard.write_atomic(out, page)
+    return out
+
+
+def _refresh(args) -> int:
+    ddir, cfg, con = _ctx(args)
+    out = ddir / REPORT_NAME
+    changed = args.force or not out.exists()
+    # Prices: check at most daily; after a failed check, retry hourly.
+    hist = pricing.load_history(ddir)
+    if _hours_since(hist.get("last_successful_check")) >= 20 and _hours_since(hist.get("last_checked")) >= 1:
+        _changes, warnings = pricing.update_prices(ddir)
+        db.set_meta(con, "price_warnings", json.dumps(warnings))
+        changed = True
+    notes = [f"Prices could not be checked: {w}" for w in json.loads(db.get_meta(con, "price_warnings") or "[]")]
+    # Claude Code: rescan only when a transcript in the kept window has changed.
+    since = _windows(cfg)[1][-1][0].timestamp()
+    sources = [(p, a) for p, a in config.claude_code_sources(cfg) if p.is_dir()]
+    latest = max((mt for p, _a in sources for _f, mt in claude_code.transcript_files(p, since)), default=0.0)
+    if changed or latest > float(db.get_meta(con, "scanned_mtime") or 0):
+        for path, account in sources:
+            db.upsert_usage(con, claude_code.scan_dir(path, account, since)[0])
+        db.set_meta(con, "scanned_mtime", repr(latest))
+        changed = True
+    # Otherwise rewrite every 10 minutes anyway, so the projection and cycle roll-over stay current.
+    if not changed and time.time() - out.stat().st_mtime < 600:
+        return 0
+    _prune(con, cfg)
+    write_report(ddir, cfg, con, notes)
+    if args.verbose:
+        print(f"Report updated: {out}")
+    return 0
+
+
+def cmd_refresh(args):
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    err = ddir / ERROR_NAME
+    try:
+        rc = _refresh(args)
+    except Exception:
+        # Scheduled runs have no terminal: keep only the latest failure, in one file.
+        if ddir.is_dir():
+            dashboard.write_atomic(err, f"{utcnow():%Y-%m-%d %H:%M:%S} UTC\n{traceback.format_exc()}")
+        raise
+    err.unlink(missing_ok=True)
+    return rc
+
+
+def cmd_open(args):
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    out = ddir / REPORT_NAME
+    if not out.exists():
+        args.force, args.verbose = True, False
+        cmd_refresh(args)
+    print(out)
+    webbrowser.open(out.as_uri())
+    return 0
+
+
+def cmd_schedule(args):
+    ddir, cfg, _con = _ctx(args)
+    if args.remove:
+        print(schedule.remove(ddir))
+        return 0
+    print(schedule.install(ddir, int(cfg["refresh_seconds"])))
     return 0
 
 
@@ -173,13 +287,24 @@ def main(argv=None) -> int:
                           ("run", cmd_run, "update-prices + scan + report (for a daily schedule)")):
         s = sub.add_parser(name, help=hlp)
         s.add_argument("--account", help="only this account label")
-        s.add_argument("--cycles", type=int, default=3, help="number of most recent cycles (default 3)")
+        s.add_argument("--cycles", type=int, help="number of most recent cycles (default: keep_cycles)")
         s.add_argument("--csv", help="write CSV to this file instead of printing")
+        s.add_argument("--by", choices=report.GROUPINGS, default="model",
+                       help="one line per model (default) or per project folder")
         s.add_argument("--path", help=argparse.SUPPRESS)
         s.set_defaults(fn=fn)
     s = sub.add_parser("prices", help="show the prices currently in effect")
     s.set_defaults(fn=cmd_prices)
+    s = sub.add_parser("refresh", help="update the live HTML report (what the schedule runs)")
+    s.add_argument("--force", action="store_true", help="rescan and rewrite even if nothing changed")
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(fn=cmd_refresh)
+    sub.add_parser("open", help="open the live report in your browser").set_defaults(fn=cmd_open)
+    s = sub.add_parser("schedule", help="keep the live report updated in the background (macOS launchd)")
+    s.add_argument("--remove", action="store_true", help="stop and remove the background job")
+    s.set_defaults(fn=cmd_schedule)
     args = ap.parse_args(argv)
+    os.umask(0o077)  # every file this tool writes is readable by you only
     try:
         return args.fn(args)
     except (ValueError, FileNotFoundError) as exc:

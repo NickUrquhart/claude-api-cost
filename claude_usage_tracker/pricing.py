@@ -137,10 +137,18 @@ def parse_plan_pricing(page_html: str) -> dict:
             "enterprise_min_seats": float(m.group(2))}
 
 
+MAX_PAGE_BYTES = 10_000_000
+
+
 def fetch(url: str, timeout: int = 30) -> str:
+    if not url.startswith("https://"):
+        raise ValueError(f"refusing to fetch prices over an unencrypted connection: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": "claude-usage-tracker"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", errors="replace")
+        body = r.read(MAX_PAGE_BYTES + 1)
+    if len(body) > MAX_PAGE_BYTES:
+        raise ValueError(f"{url} is larger than {MAX_PAGE_BYTES:,} bytes; not parsed")
+    return body.decode("utf-8", errors="replace")
 
 
 # --------------------------------------------------------------------------- history

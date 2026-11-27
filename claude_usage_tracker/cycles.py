@@ -40,3 +40,11 @@ def cycle_for(ts: datetime, start_day: int, tz: tzinfo | None) -> tuple[datetime
 
 def label(start: datetime, end: datetime) -> str:
     return f"{start:%Y-%m-%d} to {(end - timedelta(days=1)):%Y-%m-%d}"
+
+
+def recent(now: datetime, start_day: int, tz: tzinfo | None, n: int) -> list[tuple[datetime, datetime]]:
+    """The n most recent cycles, newest first; the first contains `now`."""
+    out = [cycle_for(now, start_day, tz)]
+    while len(out) < n:
+        out.append(cycle_for(out[-1][0] - timedelta(seconds=1), start_day, tz))
+    return out

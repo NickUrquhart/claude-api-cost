@@ -48,6 +48,7 @@ def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA trusted_schema=OFF")  # merge-db attaches files from elsewhere: run no code from them
     con.executescript(SCHEMA)
     return con
 
@@ -75,6 +76,15 @@ def merge_db(con: sqlite3.Connection, other: Path) -> int:
     finally:
         con.execute("DETACH DATABASE other")
     return con.execute("SELECT COUNT(*) FROM usage").fetchone()[0] - before
+
+
+def prune(con: sqlite3.Connection, before_iso: str) -> int:
+    """Delete usage older than `before_iso` (an ISO UTC timestamp). Returns rows deleted."""
+    n = con.execute("DELETE FROM usage WHERE ts < ?", (before_iso,)).rowcount
+    con.commit()
+    if n:
+        con.execute("VACUUM")  # release the deleted rows' pages instead of leaving them in the file
+    return n
 
 
 def set_meta(con, key, value):

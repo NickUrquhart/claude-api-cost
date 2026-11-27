@@ -2,16 +2,22 @@
 
 Claude Code writes one JSON object per line. Each API response appears as one or
 more lines of type "assistant" (one per content block), all carrying the same
-message id, request id and usage. We therefore de-duplicate on
-(message id, request id) across every file, including subagent transcripts.
+message id and request id. Early lines can carry a partial usage block that is
+superseded by later ones, so for every response we keep only its most complete
+line, de-duplicated on (message id, request id) across every file, including
+subagent transcripts and resumed sessions.
 
-If a response carries `usage.iterations` (server-side steps such as compaction
-or model fallback), each iteration is billed separately, so we record each one.
+If a response carries `usage.iterations`, each iteration is billed separately and
+recorded as its own row. Top-level usage is the sum of the executor's "message"
+iterations only: "advisor_message" iterations (the advisor tool's sub-inference,
+billed at the advisor model's rates) and compaction steps are not included in it.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 from pathlib import Path
 
 from .timeutil import norm_ts
@@ -39,17 +45,28 @@ def _usage_fields(u: dict) -> dict:
     }
 
 
-def _records_from_entry(d: dict, account: str, project: str) -> list[dict]:
+def _response_key(d: dict) -> str | None:
+    """Identity of the API response a transcript line belongs to, or None if it is not billable."""
     msg = d.get("message") or {}
-    usage = msg.get("usage")
     model = msg.get("model")
-    if not usage or not model or model in SKIP_MODELS or not d.get("timestamp"):
-        return []
+    if not msg.get("usage") or not model or model in SKIP_MODELS or not d.get("timestamp"):
+        return None
     key = f"{msg.get('id') or ''}|{d.get('requestId') or ''}"
     if key == "|":
         key = d.get("uuid") or ""
-    if not key:
-        return []
+    return key or None
+
+
+def _completeness(d: dict) -> tuple[bool, int]:
+    """Rank lines of one response: the final line has the iteration breakdown and full output."""
+    u = d["message"]["usage"]
+    its = u.get("iterations") or []
+    return bool(its), sum(int(x.get("output_tokens") or 0) for x in (its or [u]))
+
+
+def _records_from_entry(d: dict, key: str, account: str, project: str) -> list[dict]:
+    msg = d["message"]
+    usage = msg["usage"]
     base = {
         "source": "claude_code",
         "account": account,
@@ -71,22 +88,47 @@ def _records_from_entry(d: dict, account: str, project: str) -> list[dict]:
             rec["web_search_requests"] = (
                 _usage_fields(usage)["web_search_requests"] if i == len(parts) - 1 else 0
             )
-        rec["model"] = part.get("model") or model
+        rec["model"] = part.get("model") or msg["model"]
         rec["id"] = f"cc:{key}#{i}"
         out.append(rec)
     return out
 
 
-def scan_dir(root: Path, account: str) -> tuple[list[dict], dict]:
-    """Return (records, stats). Records are de-duplicated within this scan."""
-    by_id: dict[str, dict] = {}
-    stats = {"files": 0, "bad_lines": 0, "oldest": None}
+def _encode_path(path: str) -> str:
+    """How Claude Code names a project folder after its working directory."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def _pretty_path(path: str) -> str:
+    home = str(Path.home())
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def transcript_files(root: Path, since: float | None = None):
+    """Transcript files under root, skipping those last modified before `since` (a POSIX time)."""
     for f in sorted(root.rglob("*.jsonl")):
-        stats["files"] += 1
         try:
-            project = f.relative_to(root).parts[0]
-        except (ValueError, IndexError):
-            project = f.parent.name
+            st = f.stat()
+        except OSError:  # e.g. a broken symlink
+            continue
+        if f.is_file() and (since is None or st.st_mtime >= since):
+            yield f, st.st_mtime
+
+
+def scan_dir(root: Path, account: str, since: float | None = None) -> tuple[list[dict], dict]:
+    """Return (records, stats). Records are de-duplicated within this scan.
+
+    Files last modified before `since` can only hold older usage, so they are not read.
+    """
+    best: dict[str, tuple] = {}     # response key -> (rank, line, project folder)
+    labels: dict[str, str] = {}     # project folder -> the working directory it was named after
+    stats = {"files": 0, "bad_lines": 0, "oldest": None}
+    for f, _mtime in transcript_files(root, since):
+        stats["files"] += 1
+        parts = f.relative_to(root).parts
+        pdir = parts[0] if len(parts) > 1 else root.name
         try:
             fh = f.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -103,12 +145,18 @@ def scan_dir(root: Path, account: str) -> tuple[list[dict], dict]:
                     continue
                 if d.get("type") != "assistant":
                     continue
-                for rec in _records_from_entry(d, account, project):
-                    prev = by_id.get(rec["id"])
-                    # Lines of one response repeat the same usage; keep the largest
-                    # output count in case a partial line was written first.
-                    if prev is None or rec["output_tokens"] >= prev["output_tokens"]:
-                        by_id[rec["id"]] = rec
-                    if stats["oldest"] is None or rec["ts"] < stats["oldest"]:
-                        stats["oldest"] = rec["ts"]
-    return list(by_id.values()), stats
+                key = _response_key(d)
+                if key is None:
+                    continue
+                cwd = d.get("cwd")
+                if pdir not in labels and isinstance(cwd, str) and _encode_path(cwd) == pdir:
+                    labels[pdir] = _pretty_path(cwd)
+                rank = _completeness(d)
+                if key not in best or rank >= best[key][0]:
+                    best[key] = (rank, d, pdir)
+    records = []
+    for key, (_rank, d, pdir) in best.items():
+        records += _records_from_entry(d, key, account, labels.get(pdir, pdir))
+    if records:
+        stats["oldest"] = min(r["ts"] for r in records)
+    return records, stats

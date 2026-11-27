@@ -30,12 +30,17 @@ from pathlib import Path
 from .timeutil import norm_ts
 
 
+MAX_EXPORT_BYTES = 4_000_000_000
+
+
 def load_conversations(path: Path) -> list[dict]:
     if path.suffix.lower() == ".zip":
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if n.endswith("conversations.json")]
             if not names:
                 raise ValueError("conversations.json not found in the zip")
+            if z.getinfo(names[0]).file_size > MAX_EXPORT_BYTES:
+                raise ValueError(f"conversations.json is larger than {MAX_EXPORT_BYTES:,} bytes; not imported")
             data = json.loads(z.read(names[0]).decode("utf-8"))
     else:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -144,7 +149,8 @@ class TokenCounter:
 
 
 def build_records(convs: list[dict], account: str, default_model: str, counter: TokenCounter,
-                  progress=None) -> tuple[list[dict], dict]:
+                  progress=None, since: str | None = None) -> tuple[list[dict], dict]:
+    """Records for assistant replies; replies before `since` (ISO UTC) are skipped and not counted."""
     stats = {"conversations": 0, "assistant_replies": 0, "missing_attachments": 0,
              "model_from_export": 0, "model_assumed": 0, "skipped_messages": 0}
     records = []
@@ -170,6 +176,8 @@ def build_records(convs: list[dict], account: str, default_model: str, counter: 
                 continue
             if not m.get("created_at") or not m.get("uuid"):
                 stats["skipped_messages"] += 1
+                continue
+            if since and norm_ts(m["created_at"]) < since:
                 continue
             mdl = m.get("model") or model
             # New turn = trailing human messages after the last assistant message.

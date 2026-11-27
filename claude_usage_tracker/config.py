@@ -10,6 +10,12 @@ from pathlib import Path
 APP = "claude-usage-tracker"
 
 DEFAULT_CONFIG = {
+    # How many billing cycles to keep (the current one included). Older usage is
+    # deleted from the database each time it is updated.
+    "keep_cycles": 2,
+    # How often the scheduled job updates the live report, and how often an open
+    # report reloads itself (seconds).
+    "refresh_seconds": 60,
     # Day of the month your billing cycle starts (1-31). If a month is shorter,
     # the cycle starts on that month's last day.
     "cycle_start_day": 1,
@@ -31,6 +37,20 @@ DEFAULT_CONFIG = {
         "seats": 20,
         "usage_multiplier": 1.0,
     },
+    # What you actually pay, to compare with the API-price value of your usage.
+    # `init` fills in the plan name from Claude Code's login; you set the price
+    # (e.g. 20 for Pro billed monthly, 17 for Pro billed annually).
+    "subscription": {
+        "plan": None,
+        "usd_per_month": None,
+    },
+}
+
+PLAN_NAMES = {
+    "claude_pro": "Claude Pro",
+    "claude_max": "Claude Max",
+    "claude_team": "Claude Team",
+    "claude_enterprise": "Claude Enterprise",
 }
 
 
@@ -65,6 +85,8 @@ def load_config(ddir: Path) -> dict:
     day = int(cfg["cycle_start_day"])
     if not 1 <= day <= 31:
         raise ValueError("cycle_start_day must be between 1 and 31")
+    if int(cfg["keep_cycles"]) < 1:
+        raise ValueError("keep_cycles must be at least 1")
     return cfg
 
 
@@ -72,17 +94,33 @@ def write_default_config(ddir: Path) -> Path:
     ddir.mkdir(parents=True, exist_ok=True)
     p = config_path(ddir)
     if not p.exists():
-        p.write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg["subscription"]["plan"] = detect_claude_plan()
+        p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     return p
+
+
+def claude_home() -> Path:
+    """Claude Code's configuration folder (~/.claude unless CLAUDE_CONFIG_DIR is set)."""
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(env).expanduser() if env else Path.home() / ".claude"
+
+
+def detect_claude_plan() -> str | None:
+    """The plan Claude Code is logged in with (e.g. "Claude Pro"), read from its local state file."""
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    p = Path(env).expanduser() / ".claude.json" if env else Path.home() / ".claude.json"
+    try:
+        account = json.loads(p.read_text(encoding="utf-8")).get("oauthAccount") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    kind = account.get("organizationType")
+    return PLAN_NAMES.get(kind, kind) if isinstance(kind, str) else None
 
 
 def default_claude_code_dirs() -> list[Path]:
     """Folders where Claude Code (CLI, IDE extensions, desktop app) writes transcripts."""
-    dirs = []
-    env = os.environ.get("CLAUDE_CONFIG_DIR")
-    if env:
-        dirs.append(Path(env).expanduser() / "projects")
-    dirs.append(Path.home() / ".claude" / "projects")
+    dirs = [claude_home() / "projects", Path.home() / ".claude" / "projects"]
     dirs.append(Path.home() / ".config" / "claude" / "projects")
     seen, out = set(), []
     for d in dirs:

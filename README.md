@@ -3,7 +3,8 @@
 Tracks your Claude token usage per **billing cycle** and costs it at **Anthropic's
 official API prices**, using a dated price history so that a mid-cycle price change
 is applied from the moment it took effect. It also estimates what the same usage
-would cost on a **Claude Enterprise** plan (seat price + usage at API rates).
+would cost on a **Claude Enterprise** plan (seat price + usage at API rates), and
+compares it with what you pay for your Pro, Max or Team plan.
 
 Runs on macOS, Windows and Linux. Needs Python 3.10+; no other dependencies,
 except the Anthropic SDK for the optional Claude.ai chat estimate.
@@ -12,7 +13,7 @@ except the Anthropic SDK for the optional Claude.ai chat estimate.
 
 | Source | How | Accuracy |
 |---|---|---|
-| **Claude Code** (CLI, VS Code / JetBrains extensions, Claude Code in the desktop app) | Reads the transcripts Claude Code saves locally (`~/.claude/projects/**/*.jsonl`). Every API response records its model and exact usage: input, 5-minute and 1-hour cache writes, cache reads, output (thinking included), web searches, fast mode, US-only inference. | **Exact** token counts, as reported by the API. |
+| **Claude Code** (CLI, VS Code / JetBrains extensions, Claude Code in the desktop app) | Reads the transcripts Claude Code saves locally (`~/.claude/projects/**/*.jsonl`). Every API response records its model and exact usage: input, 5-minute and 1-hour cache writes, cache reads, output (thinking included), web searches, fast mode, US-only inference. Advisor-tool sub-calls (`usage.iterations`), which the top-level usage leaves out, are counted at the advisor model's price. | **Exact** token counts, as reported by the API. |
 | **Claude.ai chat** (web, desktop app, mobile) | Imports your account data export and counts the text with Anthropic's free token-counting endpoint. | **Estimate.** Anthropic doesn't show chat token counts anywhere. See [limits](#limits-of-the-chat-estimate). |
 | Direct API usage | Not included (you said you don't use it). | – |
 
@@ -57,7 +58,8 @@ python -m pip install ".[chat]"    # plus the Claude.ai chat estimate
 claude-usage init
 ```
 
-On Windows use `py -m pip install .`. If `claude-usage` isn't on your PATH, use
+With Homebrew's Python, install into a virtual environment (`python3 -m venv
+~/.venvs/claude-usage`) or use `pipx install .`. On Windows use `py -m pip install .`. If `claude-usage` isn't on your PATH, use
 `python -m claude_usage_tracker <command>` instead.
 
 `init` prints where everything is kept:
@@ -75,11 +77,14 @@ On Windows use `py -m pip install .`. If `claude-usage` isn't on your PATH, use
 ```json
 {
   "cycle_start_day": 15,
+  "keep_cycles": 2,
+  "refresh_seconds": 60,
   "timezone": "Europe/London",
   "claude_code_sources": [],
   "default_account": "work",
   "chat_default_model": "claude-sonnet-5-5",
-  "enterprise": { "seats": 20, "usage_multiplier": 1.0 }
+  "enterprise": { "seats": 20, "usage_multiplier": 1.0 },
+  "subscription": { "plan": "Claude Pro", "usd_per_month": 20 }
 }
 ```
 
@@ -95,14 +100,49 @@ On Windows use `py -m pip install .`. If `claude-usage` isn't on your PATH, use
 * `enterprise.seats`: the seat count to estimate with (the 20-seat minimum is
   applied automatically). `enterprise.usage_multiplier` scales your measured usage
   (e.g. `25` = "25 people using Claude like me").
+* `keep_cycles`: how many billing cycles to keep and show (the current one
+  included). Older usage is deleted. Default `2`.
+* `refresh_seconds`: how often the background job updates the live report and an
+  open report reloads. Default `60`.
+* `subscription`: what you pay, so the report can compare it with the API-price
+  value of your usage. `init` fills in `plan` from the account Claude Code is
+  logged in with; set `usd_per_month` yourself (e.g. `20` for Pro billed monthly,
+  `17` for Pro billed annually). Leave it `null` to hide the comparison.
 
-## Use
+## Live report (recommended)
 
 ```bash
-claude-usage run                 # update prices + scan Claude Code + report (good for a schedule)
+claude-usage schedule            # macOS: keep the report updated in the background
+claude-usage open                # open it in your browser
+```
+
+`schedule` installs a per-user launchd job that runs `claude-usage refresh` every
+`refresh_seconds` (default 60). Each run checks whether any Claude Code transcript
+has changed and, if so, rescans and rewrites **one** file, `report.html` in the data
+folder. An open tab reloads itself on the same interval, so the figures update while
+you work. The page covers the whole of the last `keep_cycles` billing cycles
+(default 2): a headline figure for the current cycle, its projection, the comparison
+with your plan, a daily chart, and per-project and per-model tables for each cycle.
+Prices are checked against Anthropic's pages once a day as part of the same job.
+
+Nothing accumulates: the report is replaced in place, the job's output is discarded,
+and only the most recent failure is kept, in `last_error.txt` (deleted again after the
+next successful run). `claude-usage schedule --remove` stops the job and removes the
+copy of the program it runs. `schedule` copies the package into the data folder, so
+re-run it after updating the code.
+
+On Linux, run `claude-usage refresh` from cron every minute
+(`* * * * * /full/path/to/claude-usage refresh`); on Windows use
+`schtasks /Create /SC MINUTE /MO 1 /TN "Claude usage" /TR "\"<path to claude-usage.exe>\" refresh"`.
+
+## Other commands
+
+```bash
+claude-usage run                 # update prices + scan Claude Code + report in the terminal
 claude-usage scan                # Claude Code only
 claude-usage import-chat ~/Downloads/data-export.zip --account personal
 claude-usage report --cycles 6   # last 6 billing cycles
+claude-usage report --by project # one line per project folder instead of per model
 claude-usage report --account work --csv work.csv
 claude-usage prices              # prices currently in effect
 claude-usage update-prices
@@ -112,34 +152,28 @@ Example report:
 
 ```
 === Billing cycle 2026-11-01 to 2026-11-30 ===
-Source      Account   Model                  Requests         Input   Cache write      Cache read       Output  Cost (API list price)
-Code        default   claude-opus-5-5              29            59       162,477       4,963,688       41,979  $3.13
+Source      Account   Model             Requests         Input   Cache write      Cache read       Output  Cost (API list price)
+Code        default   claude-opus-5-5         29            59       162,477       4,963,688       41,979  $3.13
 
 Claude Code (exact tokens):        $3.13
 Total at API list prices:          $3.13
 Projected full cycle (linear, 26.0 of 30 days so far): $3.61
-Enterprise estimate for this cycle: 20 seats x $20.00 = $400.00 + usage $3.61 (x1) = $403.61
+Your Claude Pro: $20.00 per cycle. The same usage at API list prices: $3.61 projected, 0.2x what you pay (Claude Code only; chat not imported)
+Enterprise, per person: $20.00 seat + $3.61 usage = $23.61 projected
+Enterprise, whole organisation: 20 seats x $20.00 = $400.00 + usage $3.61 (x1) = $403.61
 ```
 
-### Keep Claude Code history: important
+Dated model ids (e.g. `claude-haiku-4-5-20251001`) are shown on their model's line.
+With `--by project`, lines are named after the folder each Claude Code session was
+started in.
 
-Claude Code **deletes transcripts older than 30 days** by default
-(`cleanupPeriodDays`). The tracker keeps everything it has already scanned in its own
-database, so run it at least weekly (daily is better). You can also tell Claude Code
-to keep transcripts longer in `~/.claude/settings.json`:
+### What is kept
 
-```json
-{ "cleanupPeriodDays": 3650 }
-```
-
-### Run it daily
-
-* **macOS / Linux (cron)**: `crontab -e`, then add
-  `15 9 * * * /full/path/to/claude-usage run > /dev/null 2>&1`
-  (use the path printed by `which claude-usage`).
-* **Windows (Task Scheduler)**:
-  `schtasks /Create /SC DAILY /ST 09:15 /TN "Claude usage" /TR "\"%LOCALAPPDATA%\Programs\Python\Python313\Scripts\claude-usage.exe\" run"`
-  (adjust the path; `where claude-usage` shows it).
+The database (`usage.sqlite`) holds token counts only, never conversation text, and
+only for the last `keep_cycles` billing cycles: anything older is deleted each time it
+is updated. It exists because Claude Code can delete transcripts after 30 days
+(`cleanupPeriodDays`), and a billing cycle can be longer than what is left on disk.
+With the background job running, every request is recorded long before that.
 
 ### Several computers (work laptop, home machine)
 
@@ -190,8 +224,12 @@ usage is therefore likely to be **higher** than the estimate.
 
 ## Estimating Enterprise cost
 
-Per cycle: `max(seats, minimum seats) × seat price + usage at API list prices ×
-usage_multiplier`. The seat price and minimum come from claude.com/pricing (dated,
+The report gives two figures per cycle:
+
+* **per person**: one seat + your usage at API list prices. Compare this with your
+  Pro, Max or Team price.
+* **whole organisation**: `max(seats, minimum seats) × seat price + usage at API
+  list prices × usage_multiplier`. The seat price and minimum come from claude.com/pricing (dated,
 like token prices). Enterprise seats are billed **annually**; the report shows the
 monthly equivalent.
 
@@ -204,6 +242,23 @@ For the usage part:
   "usage at API rates" says, but negotiated contracts can differ.
 
 For a firm quote, contact Anthropic sales.
+
+## Privacy and security
+
+* **Nothing secret is stored.** The tracker never reads or keeps passwords, session
+  cookies or API keys. The optional chat import uses `ANTHROPIC_API_KEY` from the
+  environment and doesn't write it anywhere.
+* **Only you can read its files.** The data folder is created `0700` and every file
+  in it `0600`.
+* **What leaves your computer:** a daily download of Anthropic's two public pricing
+  pages over HTTPS, with no identifying details. Chat import sends the text of your
+  exported chats to Anthropic's token-counting endpoint; nothing else is sent.
+* **The report is inert.** It runs no JavaScript and loads nothing from the network
+  (a Content-Security-Policy blocks both), and every name taken from your data
+  (project folders, model ids) is escaped.
+* **The background job** is a standard launchd agent
+  (`~/Library/LaunchAgents/local.claude-usage-tracker.refresh.plist`) that runs Python
+  in isolated mode (`-I`) on the copy in the data folder.
 
 ## Development
 
