@@ -94,7 +94,7 @@ def render_text(cycles_data: list[dict], book: PriceBook, cfg: dict, now: dateti
     buf = io.StringIO()
     w = buf.write
     if not cycles_data:
-        return "No usage recorded yet. Run `claude-usage scan` (and `import-chat`) first.\n"
+        return "No usage recorded yet. Run `claude-api-cost scan` (and `import-chat`) first.\n"
     for c in cycles_data:
         by = c.get("by", "model")
         width = min(max([len(by) + 2] + [len(l["group"]) + 2 for l in c["lines"]]), 44)

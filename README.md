@@ -1,10 +1,10 @@
-# Claude Usage Tracker
+# Claude API Cost
 
-Tracks your Claude token usage per **billing cycle** and costs it at **Anthropic's
-official API prices**, using a dated price history so that a mid-cycle price change
-is applied from the moment it took effect. It also estimates what the same usage
-would cost on a **Claude Enterprise** plan (seat price + usage at API rates), and
-compares it with what you pay for your Pro, Max or Team plan.
+Works out what your Claude usage would cost at **Anthropic's API list prices**, per
+**billing cycle**, and compares it with what you pay for your Pro, Max or Team plan.
+It counts the tokens of every request, prices each one with a dated price history (so a
+mid-cycle price change applies from the moment it took effect), and also estimates
+the cost on a **Claude Enterprise** plan (seat price + usage at API rates).
 
 Runs on macOS, Windows and Linux. Needs Python 3.10+; no other dependencies,
 except the Anthropic SDK for the optional Claude.ai chat estimate.
@@ -54,60 +54,58 @@ is detected close to when it happens.
 ### macOS (Homebrew)
 
 ```bash
-brew tap nickurquhart/claude-usage-tracker git@github.com:NickUrquhart/Claude-Usage-Tracker.git
-brew trust --formula nickurquhart/claude-usage-tracker/claude-usage-report
-brew install claude-usage-report
-brew services start claude-usage-report   # keeps the live report updated
-claude-usage open                           # open the report
+brew tap nickurquhart/claude-api-cost git@github.com:NickUrquhart/claude-api-cost.git
+brew trust --formula nickurquhart/claude-api-cost/claude-api-cost
+brew install claude-api-cost
+brew services start claude-api-cost   # keeps the live report updated
+claude-api-cost open                           # open the report
 ```
 
 The repository is private, so Homebrew fetches it over SSH with your own GitHub key;
 no token is stored. Homebrew only installs third-party formulae you have trusted,
-hence the `brew trust` line. The formula is called `claude-usage-report` so it can't
-be confused with the Homebrew cask of the unrelated "Claude Usage Tracker" menu-bar
-app.
+hence the `brew trust` line.
 
-Everything the tracker uses lives in three places, all managed for you:
+Everything the tool uses lives in three places, all managed for you:
 
 | What | Where |
 |---|---|
-| The program | `$(brew --prefix)/opt/claude-usage-report` (Homebrew's folder) |
-| Settings, usage data, report | `~/Library/Application Support/claude-usage-tracker` |
-| Background job | `~/Library/LaunchAgents/sh.brew.claude-usage-report.plist` (written and removed by `brew services`) |
+| The program | `$(brew --prefix)/opt/claude-api-cost` (Homebrew's folder) |
+| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` |
+| Background job | `~/Library/LaunchAgents/sh.brew.claude-api-cost.plist` (written and removed by `brew services`) |
 
-Update with `brew upgrade claude-usage-report`. To remove everything:
+Update with `brew upgrade claude-api-cost`. To remove everything:
 
 ```bash
-brew services stop claude-usage-report
-claude-usage delete-data          # the data folder (asks first)
-brew uninstall claude-usage-report
-brew untap nickurquhart/claude-usage-tracker
+brew services stop claude-api-cost
+claude-api-cost delete-data          # the data folder (asks first)
+brew uninstall claude-api-cost
+brew untap nickurquhart/claude-api-cost
 ```
 
-`delete-data` only deletes a folder that contains nothing but the tracker's own files.
+`delete-data` only deletes a folder that contains nothing but the tool's own files.
 
 ### Other systems, or from a checkout
 
 ```bash
 python -m pip install .            # Claude Code tracking only
 python -m pip install ".[chat]"    # plus the Claude.ai chat estimate
-claude-usage init
+claude-api-cost init
 ```
 
 Use a virtual environment or `pipx install .` where the system Python doesn't allow
-`pip install`. On Windows use `py -m pip install .`. If `claude-usage` isn't on your
-PATH, use `python -m claude_usage_tracker <command>`. Linux can also use the Homebrew
+`pip install`. On Windows use `py -m pip install .`. If `claude-api-cost` isn't on your
+PATH, use `python -m claude_api_cost <command>`. Linux can also use the Homebrew
 formula (`brew services` then uses systemd).
 
 The data folder is:
 
 | OS | Data folder |
 |---|---|
-| macOS | `~/Library/Application Support/claude-usage-tracker` |
-| Windows | `%APPDATA%\claude-usage-tracker` |
-| Linux | `~/.local/share/claude-usage-tracker` |
+| macOS | `~/Library/Application Support/claude-api-cost` |
+| Windows | `%APPDATA%\claude-api-cost` |
+| Linux | `~/.local/share/claude-api-cost` |
 
-(To use another folder, set `CLAUDE_USAGE_TRACKER_HOME` or pass `--data-dir`.)
+(To use another folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir`.)
 
 ## Configure (`config.json` in the data folder)
 
@@ -149,11 +147,11 @@ The data folder is:
 ## Live report
 
 ```bash
-brew services start claude-usage-report
-claude-usage open
+brew services start claude-api-cost
+claude-api-cost open
 ```
 
-The background service runs `claude-usage refresh` every 60 seconds. Each run checks
+The background service runs `claude-api-cost refresh` every 60 seconds. Each run checks
 whether any Claude Code transcript has changed and, if so, rescans and rewrites **one**
 file, `report.html` in the data folder. An open tab reloads itself every
 `refresh_seconds` (default 60), so the figures update while you work. The page covers
@@ -166,21 +164,21 @@ Nothing accumulates: the report is replaced in place, the service's output is
 discarded, and only the most recent failure is kept, in `last_error.txt` (deleted again
 after the next successful run).
 
-Without Homebrew, run `claude-usage refresh` every minute yourself: from cron on Linux
-(`* * * * * /full/path/to/claude-usage refresh`), or on Windows with
-`schtasks /Create /SC MINUTE /MO 1 /TN "Claude usage" /TR "\"<path to claude-usage.exe>\" refresh"`.
+Without Homebrew, run `claude-api-cost refresh` every minute yourself: from cron on Linux
+(`* * * * * /full/path/to/claude-api-cost refresh`), or on Windows with
+`schtasks /Create /SC MINUTE /MO 1 /TN "Claude API cost" /TR "\"<path to claude-api-cost.exe>\" refresh"`.
 
 ## Other commands
 
 ```bash
-claude-usage run                 # update prices + scan Claude Code + report in the terminal
-claude-usage scan                # Claude Code only
-claude-usage import-chat ~/Downloads/data-export.zip --account personal
-claude-usage report --cycles 6   # last 6 billing cycles
-claude-usage report --by project # one line per project folder instead of per model
-claude-usage report --account work --csv work.csv
-claude-usage prices              # prices currently in effect
-claude-usage update-prices
+claude-api-cost run                 # update prices + scan Claude Code + report in the terminal
+claude-api-cost scan                # Claude Code only
+claude-api-cost import-chat ~/Downloads/data-export.zip --account personal
+claude-api-cost report --cycles 6   # last 6 billing cycles
+claude-api-cost report --by project # one line per project folder instead of per model
+claude-api-cost report --account work --csv work.csv
+claude-api-cost prices              # prices currently in effect
+claude-api-cost update-prices
 ```
 
 Example report:
@@ -212,10 +210,10 @@ With the background job running, every request is recorded long before that.
 
 ### Several computers (work laptop, home machine)
 
-Each computer only has its own Claude Code transcripts. Install the tracker on
+Each computer only has its own Claude Code transcripts. Install the tool on
 each, with `default_account` set to `work` or `personal`. To get one combined
 report, copy one machine's `usage.sqlite` to the other and run
-`claude-usage merge-db /path/to/other/usage.sqlite`. Records are de-duplicated,
+`claude-api-cost merge-db /path/to/other/usage.sqlite`. Records are de-duplicated,
 so repeated merges are safe.
 
 ## Claude.ai chat usage (estimate)
@@ -230,7 +228,7 @@ so repeated merges are safe.
 2. Make an Anthropic API key at <https://platform.claude.com> and set
    `ANTHROPIC_API_KEY`. Token counting is free, though rate-limited. Counts are
    cached, so re-importing a newer export only counts new messages.
-3. `claude-usage import-chat data-export.zip --account personal`
+3. `claude-api-cost import-chat data-export.zip --account personal`
 
 Import a fresh export each cycle. Records are keyed by message id, so overlapping
 exports are not double-counted.
@@ -280,7 +278,7 @@ For a firm quote, contact Anthropic sales.
 
 ## Privacy and security
 
-* **Nothing secret is stored.** The tracker never reads or keeps passwords, session
+* **Nothing secret is stored.** The tool never reads or keeps passwords, session
   cookies or API keys. The optional chat import uses `ANTHROPIC_API_KEY` from the
   environment and doesn't write it anywhere.
 * **Only you can read its files.** The data folder is created `0700` and every file
@@ -291,7 +289,7 @@ For a firm quote, contact Anthropic sales.
 * **The report is inert.** It runs no JavaScript and loads nothing from the network
   (a Content-Security-Policy blocks both), and every name taken from your data
   (project folders, model ids) is escaped.
-* **The program runs isolated.** The `claude-usage` command runs Homebrew's Python in
+* **The program runs isolated.** The `claude-api-cost` command runs Homebrew's Python in
   isolated mode (`-I`: no `PYTHONPATH`, user site-packages or current folder), from
   files compiled at install time, so running it never modifies the installed copy.
   The background job is the standard one `brew services` manages.
@@ -305,8 +303,8 @@ python -m pytest
 
 ### Releasing a new version
 
-1. Bump `version` in `pyproject.toml` and `claude_usage_tracker/__init__.py`, commit,
+1. Bump `version` in `pyproject.toml` and `claude_api_cost/__init__.py`, commit,
    then tag and push: `git tag v0.3.0 && git push origin main v0.3.0`.
-2. In `Formula/claude-usage-report.rb`, set `tag` to the new tag and `revision` to
+2. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to
    its commit (`git rev-parse v0.3.0^{commit}`), then commit and push.
-3. `brew update && brew upgrade claude-usage-report`.
+3. `brew update && brew upgrade claude-api-cost`.

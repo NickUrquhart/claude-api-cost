@@ -1,4 +1,4 @@
-"""Command-line interface: `claude-usage <command>` (or `python -m claude_usage_tracker`)."""
+"""Command-line interface: `claude-api-cost <command>` (or `python -m claude_api_cost`)."""
 
 from __future__ import annotations
 
@@ -158,7 +158,7 @@ def cmd_report(args):
         last = hist.get("last_successful_check")
         if not last or (utcnow() - parse_ts(last)).days >= 7:
             print(f"NOTE: prices last confirmed against Anthropic's pages: {last or 'never (seed data only)'}."
-                  " Run `claude-usage update-prices`.")
+                  " Run `claude-api-cost update-prices`.")
     return 0
 
 
@@ -250,7 +250,7 @@ def cmd_delete_data(args):
             return 1
     shutil.rmtree(ddir)
     print(f"Deleted {ddir}. If the background job is still running it will recreate it: "
-          "brew services stop claude-usage-report")
+          "brew services stop claude-api-cost")
     return 0
 
 
@@ -281,8 +281,8 @@ def cmd_prices(args):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="claude-usage", description=__doc__)
-    ap.add_argument("--version", action="version", version=f"claude-usage-tracker {__version__}")
+    ap = argparse.ArgumentParser(prog="claude-api-cost", description=__doc__)
+    ap.add_argument("--version", action="version", version=f"claude-api-cost {__version__}")
     ap.add_argument("--data-dir", help="data folder (default: per-OS app data folder)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create config, price history and database").set_defaults(fn=cmd_init)

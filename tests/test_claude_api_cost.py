@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from claude_usage_tracker import chat_export, claude_code, cycles, db, pricing, report
+from claude_api_cost import chat_export, claude_code, cycles, db, pricing, report
 
 SEED = json.loads((Path(pricing.__file__).parent / "price_seed.json").read_text())
 
@@ -319,7 +319,7 @@ def test_subscription_and_enterprise_lines():
 
 
 def test_detect_plan(tmp_path, monkeypatch):
-    from claude_usage_tracker import config
+    from claude_api_cost import config
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     assert config.detect_claude_plan() is None
     (tmp_path / ".claude.json").write_text(json.dumps({"oauthAccount": {"organizationType": "claude_pro"}}))
@@ -340,7 +340,7 @@ def test_recent_cycles_and_prune(tmp_path):
 
 
 def test_dashboard_escapes_data_and_blocks_scripts():
-    from claude_usage_tracker import dashboard
+    from claude_api_cost import dashboard
     b = book()
     evil = '<script>alert(1)</script>"><img src=x onerror=alert(2)>'
     rows = [rec(ts="2026-11-10T12:00:00Z", output_tokens=1_000_000, project=evil, model=evil)]
@@ -365,7 +365,7 @@ def _fake_claude_home(tmp_path):
 
 
 def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
-    from claude_usage_tracker import cli
+    from claude_api_cost import cli
     proj = _fake_claude_home(tmp_path)
     ddir = tmp_path / "data"
     ddir.mkdir()
@@ -392,7 +392,7 @@ def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
 
 
 def test_delete_data_only_removes_its_own_folder(tmp_path, capsys):
-    from claude_usage_tracker import cli
+    from claude_api_cost import cli
     ddir = tmp_path / "data"
     assert cli.main(["--data-dir", str(ddir), "init"]) == 0
     (ddir / "report.html").write_text("x")
@@ -405,7 +405,7 @@ def test_delete_data_only_removes_its_own_folder(tmp_path, capsys):
 
 
 def test_version_flag(capsys):
-    from claude_usage_tracker import __version__, cli
+    from claude_api_cost import __version__, cli
     with pytest.raises(SystemExit):
         cli.main(["--version"])
     assert __version__ in capsys.readouterr().out

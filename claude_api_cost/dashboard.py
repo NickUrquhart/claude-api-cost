@@ -210,13 +210,13 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="refresh" content="{int(refresh_seconds)}">
-<title>{_e(f"Claude usage · {_usd(cur['lo'])} this cycle")}</title>
+<title>{_e(f"Claude API cost · {_usd(cur['lo'])} this cycle")}</title>
 <style>{CSS}</style>
 </head>
 <body>
 <main class="viz-root">
 <header>
-<h1>Claude usage</h1>
+<h1>Claude API cost</h1>
 <p class="sub">{_e(" · ".join(x for x in (sub.get("plan"), f"Updated {local_now.day} {local_now:%b %Y, %H:%M}", f"refreshes every {_every(refresh_seconds)}") if x))}</p>
 </header>
 """)

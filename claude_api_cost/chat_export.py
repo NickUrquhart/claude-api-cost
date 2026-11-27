@@ -122,7 +122,7 @@ class TokenCounter:
                 import anthropic
             except ImportError as exc:
                 raise SystemExit(
-                    "Chat import needs the Anthropic SDK: pip install \"claude-usage-tracker[chat]\""
+                    "Chat import needs the Anthropic SDK: pip install \"claude-api-cost[chat]\""
                 ) from exc
             self._client = anthropic.Anthropic(max_retries=8)
         return self._client

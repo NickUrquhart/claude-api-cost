@@ -143,7 +143,7 @@ MAX_PAGE_BYTES = 10_000_000
 def fetch(url: str, timeout: int = 30) -> str:
     if not url.startswith("https://"):
         raise ValueError(f"refusing to fetch prices over an unencrypted connection: {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "claude-usage-tracker"})
+    req = urllib.request.Request(url, headers={"User-Agent": "claude-api-cost"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         body = r.read(MAX_PAGE_BYTES + 1)
     if len(body) > MAX_PAGE_BYTES:

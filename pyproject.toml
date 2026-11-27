@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "claude-usage-tracker"
-version = "0.2.1"
-description = "Track Claude token usage per billing cycle and cost it at Anthropic API prices (with dated price history)."
+name = "claude-api-cost"
+version = "0.3.0"
+description = "What your Claude usage would cost at Anthropic API list prices, per billing cycle, with a live report."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,10 +19,10 @@ chat = ["anthropic>=0.40"]
 dev = ["pytest"]
 
 [project.scripts]
-claude-usage = "claude_usage_tracker.cli:main"
+claude-api-cost = "claude_api_cost.cli:main"
 
 [tool.setuptools]
-packages = ["claude_usage_tracker"]
+packages = ["claude_api_cost"]
 
 [tool.setuptools.package-data]
-claude_usage_tracker = ["price_seed.json"]
+claude_api_cost = ["price_seed.json"]

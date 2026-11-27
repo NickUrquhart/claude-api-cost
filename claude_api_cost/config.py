@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-APP = "claude-usage-tracker"
+APP = "claude-api-cost"
 
 DEFAULT_CONFIG = {
     # How many billing cycles to keep (the current one included). Older usage is
@@ -55,7 +55,7 @@ PLAN_NAMES = {
 
 
 def data_dir() -> Path:
-    override = os.environ.get("CLAUDE_USAGE_TRACKER_HOME")
+    override = os.environ.get("CLAUDE_API_COST_HOME")
     if override:
         return Path(override).expanduser()
     home = Path.home()
