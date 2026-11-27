@@ -46,15 +46,32 @@ def remove_data_folder(ddir: Path) -> None:
     shutil.rmtree(ddir)
 
 
+def brew_executable() -> str:
+    """`brew`, found even when PATH is minimal (as it is for launchd jobs)."""
+    found = shutil.which("brew")
+    if found:
+        return found
+    here = homebrew_install()
+    for cand in ([str(here["prefix"] / "bin" / "brew")] if here else []) + ["/opt/homebrew/bin/brew",
+                                                                          "/usr/local/bin/brew"]:
+        if os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError("Homebrew's `brew` command was not found")
+
+
 def _brew(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["brew", *args], capture_output=True, text=True, timeout=900,
+    return subprocess.run([brew_executable(), *args], capture_output=True, text=True, timeout=900,
                           env={**os.environ, "HOMEBREW_NO_AUTO_UPDATE": "1"})
 
 
 def homebrew_install(here: Path | None = None) -> dict | None:
-    """{"prefix", "tap"} if this copy was installed by Homebrew, else None."""
+    """{"prefix", "tap"} if this copy was installed by Homebrew, else None.
+
+    Decided from where this file is installed (<prefix>/Cellar/claude-api-cost/<version>), not
+    from PATH: launchd jobs run with a minimal PATH that doesn't include Homebrew.
+    """
     parts = (here or Path(__file__).resolve()).parts
-    if "Cellar" not in parts or not shutil.which("brew"):
+    if "Cellar" not in parts:
         return None
     i = parts.index("Cellar")
     if len(parts) < i + 3 or parts[i + 1] != FORMULA:

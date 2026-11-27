@@ -733,3 +733,40 @@ def test_sync_jobs_updates_old_job_files_after_upgrade(tmp_path, monkeypatch):
         assert plistlib.loads(background.plist_path(label).read_bytes()) == defs[label]
     assert reloads == [background.REFRESH_LABEL] and ("bootstrap",) == calls[-1][:1]
     assert background.sync_jobs(prefix, ddir) == []  # up to date: nothing more
+
+
+def test_refresh_works_like_a_launchd_job_with_minimal_path(tmp_path):
+    """Regression: under launchd, PATH has no Homebrew, which once made every refresh fail."""
+    import shutil
+    import subprocess
+    from claude_api_cost import timeutil
+    keg = tmp_path / "brew" / "Cellar" / "claude-api-cost" / "9.9.9"
+    shutil.copytree(Path(pricing.__file__).parent, keg / "libexec" / "claude_api_cost",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"tap": "someone/claude-api-cost"}}))
+    (keg / "libexec" / "run.py").write_text("import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                                             "from claude_api_cost.cli import main\nraise SystemExit(main())\n")
+    home, ddir = tmp_path / "home", tmp_path / "data"
+    (home / ".claude" / "projects").mkdir(parents=True)
+    ddir.mkdir()
+    hist = json.loads(json.dumps(SEED))
+    hist["last_checked"] = hist["last_successful_check"] = timeutil.to_iso(timeutil.utcnow())  # no network
+    (ddir / "price_history.json").write_text(json.dumps(hist))
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home)}  # what launchd gives a job
+    r = subprocess.run([sys.executable, "-I", str(keg / "libexec" / "run.py"), "--data-dir", str(ddir),
+                        "refresh", "--force"], env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (ddir / "report.html").exists() and not (ddir / "last_error.txt").exists()
+
+
+def test_refresh_survives_upkeep_failure(tmp_path, monkeypatch):
+    from claude_api_cost import background, cli
+    proj = _fake_claude_home(tmp_path)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text(json.dumps({"claude_code_sources": [{"path": str(proj.parent)}]}))
+    monkeypatch.setattr(pricing, "update_prices", lambda d: ([], []))
+    monkeypatch.setattr(background, "sync_jobs", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(background.sys, "platform", "darwin")
+    assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
+    assert "Background job upkeep failed: boom" in (ddir / "report.html").read_text()

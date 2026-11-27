@@ -197,13 +197,16 @@ def _refresh(args) -> int:
             db.upsert_usage(con, claude_code.scan_dir(path, account, since)[0])
         db.set_meta(con, "scanned_mtime", repr(latest))
         changed = True
-    hb = uninstall.homebrew_install()
-    if sys.platform == "darwin":
-        background.sync_jobs(hb["prefix"] if hb else None, ddir)
-    seen = db.get_meta(con, "menubar_app")
-    now_seen = background.restart_menubar_if_updated(seen, hb["prefix"] if hb else None)
-    if now_seen and now_seen != seen:
-        db.set_meta(con, "menubar_app", now_seen)
+    try:  # housekeeping after an upgrade; never allowed to stop the report from refreshing
+        hb = uninstall.homebrew_install()
+        if sys.platform == "darwin":
+            background.sync_jobs(hb["prefix"] if hb else None, ddir)
+        seen = db.get_meta(con, "menubar_app")
+        now_seen = background.restart_menubar_if_updated(seen, hb["prefix"] if hb else None)
+        if now_seen and now_seen != seen:
+            db.set_meta(con, "menubar_app", now_seen)
+    except Exception as exc:
+        notes.append(f"Background job upkeep failed: {exc}")
     # Otherwise rewrite every 10 minutes anyway, so the projection and cycle roll-over stay current.
     if not changed and time.time() - out.stat().st_mtime < 600:
         return 0
