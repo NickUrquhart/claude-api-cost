@@ -96,10 +96,15 @@ def record(ddir: Path, rate_limits, now: float | None = None) -> dict | None:
     fd = os.open(ddir / LOCK, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         _lock(fd)
-        merged = merge(read(ddir), rate_limits, time.time() if now is None else now)
-        if merged is not None:
-            write_atomic(ddir / FILE, json.dumps(merged, sort_keys=True) + "\n")
-        return merged
+        try:
+            merged = merge(read(ddir), rate_limits, time.time() if now is None else now)
+            if merged is not None:
+                write_atomic(ddir / FILE, json.dumps(merged, sort_keys=True) + "\n")
+            return merged
+        finally:
+            if sys.platform == "win32":  # Windows releases a lock on close only "eventually"
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:
         os.close(fd)
 

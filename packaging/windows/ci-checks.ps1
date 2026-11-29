@@ -12,7 +12,12 @@ function Wait-For([scriptblock]$Condition, [string]$What, [int]$Seconds = 90) {
     throw "timed out waiting for $What"
 }
 
-function Test-Task { schtasks /Query /TN 'claude-api-cost refresh' *> $null; $LASTEXITCODE -eq 0 }
+function Test-Task {
+    schtasks /Query /TN 'claude-api-cost refresh' *> $null
+    $found = $LASTEXITCODE -eq 0
+    $global:LASTEXITCODE = 0   # "not found" is an answer here, not a failure of the step
+    $found
+}
 function Get-RunEntry { (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).'claude-api-cost' }
 function Get-Tray { @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue) }
 function Test-OurStatusLine { (Test-Path $Settings) -and ((Get-Content $Settings -Raw) -match 'claude-api-cost') }
