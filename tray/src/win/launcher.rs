@@ -143,13 +143,14 @@ pub fn run(selftest: bool) -> i32 {
     let name = wide("Local\\claude-api-cost-tray");
     // SAFETY: creating a named mutex.
     unsafe {
-        CreateMutexW(null(), TRUE, name.as_ptr());
+        let m = CreateMutexW(null(), TRUE, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return 0;
         }
+        tray::hold_single_instance(m);
     }
     let ready = sandbox::profile().and_then(|sid| sandbox::grant_read(&dir, &sid));
-    let Some(hwnd) = tray::create(&dir) else { return 1 };
+    let Some(hwnd) = tray::create(&exe, &dir) else { return 1 };
     match ready {
         Ok(()) => {
             let (e, d) = (exe.clone(), dir.clone());

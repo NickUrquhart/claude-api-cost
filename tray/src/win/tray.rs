@@ -44,10 +44,15 @@ const ID_OPEN: u32 = 1;
 const ID_QUIT: u32 = 2;
 const ID_INFO: u32 = 100;
 const ICON_ID: u32 = 1;
+const UPDATE_TIMER: usize = 2;
+const UPDATE_EVERY_MS: u32 = 60_000;
 
 struct App {
     hwnd: HWND,
     dir: PathBuf,
+    /// This program as started, and the file it was started from.
+    exe: PathBuf,
+    exe_id: Option<(u32, u64)>,
     display: Display,
     icon: Option<(Icon, i32, HICON)>,
     tip: String,
@@ -64,6 +69,63 @@ static PENDING: Mutex<Option<Display>> = Mutex::new(None);
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+/// The single-instance mutex, released when handing over to an updated build.
+static SINGLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn hold_single_instance(h: windows_sys::Win32::Foundation::HANDLE) {
+    SINGLE.store(h as usize, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// (volume, file index): which file a path is, even after the file is renamed.
+fn file_id(path: &Path) -> Option<(u32, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let p = wide(path);
+    // SAFETY: opening for no access at all, just to identify the file; closed below.
+    unsafe {
+        let h = CreateFileW(p.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null(), OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, null_mut());
+        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = zeroed();
+        let ok = GetFileInformationByHandle(h, &mut info) != 0;
+        windows_sys::Win32::Foundation::CloseHandle(h);
+        ok.then(|| (info.dwVolumeSerialNumber, u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)))
+    }
+}
+
+/// After `scoop update`, claude-api-cost moves this program aside and puts the new build in its
+/// place. Start the new build and end this one.
+fn hand_over_if_updated(app: &App) -> bool {
+    let now = file_id(&app.exe);
+    if now.is_none() || now == app.exe_id {
+        return false;
+    }
+    use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+    let exe = wide(&app.exe);
+    let mut cmd = wide(format!("\"{}\"", app.exe.display()));
+    let cwd = wide(&app.dir);
+    // SAFETY: releases our mutex so the new build can take it, then starts it.
+    unsafe {
+        let m = SINGLE.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if m != 0 {
+            windows_sys::Win32::Foundation::CloseHandle(m as _);
+        }
+        let mut si: STARTUPINFOW = zeroed();
+        si.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = zeroed();
+        if CreateProcessW(exe.as_ptr(), cmd.as_mut_ptr(), null(), null(), 0, 0, null(), cwd.as_ptr(), &si, &mut pi) == 0 {
+            return false;
+        }
+        windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
+        windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+    }
+    true
 }
 
 /// From any thread: show this next.
@@ -113,7 +175,9 @@ unsafe fn text_mask(text: &str, l: &raster::Layout) -> Vec<u8> {
     let old_font = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as _);
     SetTextColor(dc, 0x00ff_ffff);
-    let mut rect = RECT { left: 0, top: 0, right: s, bottom: l.square };
+    // A dash sits low in its line; lift it to the middle like the digits.
+    let lift = if text == "–" { l.square / 6 } else { 0 };
+    let mut rect = RECT { left: 0, top: -lift, right: s, bottom: l.square - lift };
     let w: Vec<u16> = text.encode_utf16().collect();
     DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     GdiFlush();
@@ -312,6 +376,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam == UPDATE_TIMER => {
+            if with_app(|app| hand_over_if_updated(app)).unwrap_or(false) {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
         WM_DESTROY => {
             with_app(|app| {
                 let nid = notify_data(app.hwnd);
@@ -338,7 +408,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// Create the hidden window and the icon. Returns the window (as isize, so threads can post to it).
-pub fn create(dir: &Path) -> Option<isize> {
+pub fn create(exe: &Path, dir: &Path) -> Option<isize> {
     // SAFETY: standard window setup.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -356,10 +426,12 @@ pub fn create(dir: &Path) -> Option<isize> {
         }
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         APP.with(|a| {
-            *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), display: Display::waiting("Starting…"),
-                                         icon: None, tip: String::new(), taskbar_created, added: false });
+            *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), exe: exe.to_path_buf(), exe_id: file_id(exe),
+                                         display: Display::waiting("Starting…"), icon: None, tip: String::new(),
+                                         taskbar_created, added: false });
         });
         with_app(apply);
+        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, UPDATE_TIMER, UPDATE_EVERY_MS, None);
         Some(hwnd as isize)
     }
 }

@@ -5,6 +5,11 @@ on:
     branches: [main, windows]
   pull_request:
   workflow_dispatch:
+    inputs:
+      pictures:
+        description: "Put icon previews and a picture of the tray menu in the log"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,9 +71,12 @@ jobs:
           }
           "@
           function Shot($name) {
+            # Only the bottom-right corner (notification area and the menu), never the whole desktop.
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-            $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+            $w = [Math]::Min(420, $b.Width); $h = [Math]::Min(300, $b.Height)
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Width - $w, $b.Height - $h, 0, 0, $bmp.Size)
             $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
           }
           Shot 'screen-tray.png'
@@ -85,9 +93,10 @@ jobs:
           Write-Host "tray processes left after the helper was ended: $left"
           if ($left -ne 0) { exit 1 }
 
-      # The account's artifact storage is full, so the pictures go into the log instead.
+      # Only when asked for (Run workflow > pictures): the account's artifact storage is full, so
+      # the pictures go into the log. They show only the test's own fixture figures.
       - name: Pictures (base64 in the log)
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.pictures
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
