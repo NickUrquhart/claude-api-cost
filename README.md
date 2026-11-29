@@ -104,6 +104,42 @@ it off. Only Homebrew's own cache, trust entry and tap remain; remove those with
 The data folder is only ever deleted if it holds nothing but the tool's own files.
 `claude-api-cost delete-data` deletes just that folder, to start afresh.
 
+### Windows (Scoop)
+
+[Scoop](https://scoop.sh) installs programs for you only, without administrator rights,
+and keeps them in one folder.
+
+```powershell
+scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost
+scoop install claude-api-cost
+claude-api-cost start    # live report, tray icon, Claude Code status line
+claude-api-cost open     # open the report
+```
+
+Scoop installs its own Python alongside (`main/python`). Windows 11 puts new tray icons
+behind the **^** arrow; to keep it in view, turn it on under Settings › Personalisation
+› Taskbar › Other system tray icons (it is listed as `claude-api-cost-tray.exe`).
+
+| What | Where |
+|---|---|
+| The program | `~\scoop\apps\claude-api-cost` (Scoop's folder) |
+| Settings, usage data, report, the tray program | `%LOCALAPPDATA%\claude-api-cost` |
+| Background job | Task Scheduler: `claude-api-cost refresh` (every minute, no window) |
+| Tray icon at sign-in | Settings › Apps › Startup: `claude-api-cost` |
+| Tray's sandbox | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` (created by Windows) |
+| Status line | the `statusLine` entry in Claude Code's `settings.json` |
+
+Update with `scoop update claude-api-cost`; the tray restarts itself on the new version.
+
+**Removing it.** `claude-api-cost uninstall` lists everything and asks once, then
+removes the background job, the tray icon and its sign-in entry, the tray's sandbox,
+the status line setting (only if it is this tool's), the data folder, the program,
+Scoop's cached download and the bucket. **`scoop uninstall claude-api-cost` does the
+same** (except the bucket and cache, which belong to Scoop), straight away: Scoop runs
+the clean-up as it removes the program. If the program disappears any other way, the
+background job notices and cleans up after 10 minutes, as on macOS. Scoop's Python
+stays installed; remove it with `scoop uninstall python` if nothing else needs it.
+
 ### Other systems, or from a checkout
 
 ```bash
@@ -121,7 +157,7 @@ The data folder is:
 | OS | Data folder |
 |---|---|
 | macOS | `~/Library/Application Support/claude-api-cost` |
-| Windows | `%APPDATA%\claude-api-cost` |
+| Windows | `%LOCALAPPDATA%\claude-api-cost` |
 | Linux | `~/.local/share/claude-api-cost` |
 
 (To use another folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir`.)
@@ -166,7 +202,7 @@ The data folder is:
 ## Live report
 
 ```bash
-claude-api-cost start      # --no-menubar for just the report
+claude-api-cost start      # --no-menubar (--no-tray) for just the report
 claude-api-cost open
 ```
 
@@ -183,14 +219,16 @@ Nothing accumulates: the report is replaced in place, the job's output is
 discarded, and only the most recent failure is kept, in `last_error.txt` (deleted again
 after the next successful run).
 
-`start` uses macOS launchd. Elsewhere, run `claude-api-cost refresh` every minute yourself: from cron on Linux
-(`* * * * * /full/path/to/claude-api-cost refresh`), or on Windows with
-`schtasks /Create /SC MINUTE /MO 1 /TN "Claude API cost" /TR "\"<path to claude-api-cost.exe>\" refresh"`.
+`start` uses launchd on macOS and Task Scheduler on Windows (when installed with
+Homebrew or Scoop). On Linux, run `claude-api-cost refresh` every minute from cron
+(`* * * * * /full/path/to/claude-api-cost refresh`).
 
-## Menu bar: usage limits and cost
+## Menu bar and tray icon: usage limits and cost
 
 `claude-api-cost start` turns it on (and opens it at login); `claude-api-cost stop`
-turns it off. The menu bar shows your plan's **5-hour** and **weekly** usage limits, each with a
+turns it off. On Windows the tray icon shows the 5-hour figure on its colour, with a
+bar underneath for the weekly limit; hover for both, click for the menu below. The
+macOS menu bar shows your plan's **5-hour** and **weekly** usage limits, each with a
 coloured dot: green below 50%, yellow from 50%, orange from 75%, red from 90%. Its menu
 gives the exact percentages, when each limit resets, when the figures were last
 updated, this cycle's cost at API list prices and how that compares with your plan,
@@ -324,7 +362,8 @@ For a firm quote, contact Anthropic sales.
   cookies or API keys. The optional chat import uses `ANTHROPIC_API_KEY` from the
   environment and doesn't write it anywhere.
 * **Only you can read its files.** The data folder is created `0700` and every file
-  in it `0600`.
+  in it `0600` (on Windows it is in your own `AppData\Local`, which only you and
+  administrators can open, and the sandboxed tray reader may read but not change it).
 * **What leaves your computer:** a daily download of Anthropic's two public pricing
   pages over HTTPS, with no identifying details. Chat import sends the text of your
   exported chats to Anthropic's token-counting endpoint; nothing else is sent.
@@ -336,12 +375,24 @@ For a firm quote, contact Anthropic sales.
   so macOS itself prevents it from making connections or reading other files. It only
   displays `limits.json` and `summary.json`. Check with
   `codesign -d --entitlements - "$(brew --prefix)/opt/claude-api-cost/libexec/Claude API Cost.app"`.
+* **The Windows tray reads your data in a sandbox.** Windows won't let a sandboxed
+  program show a tray icon, so it is two processes. The part that reads `limits.json`
+  and `summary.json` runs in an AppContainer with no capabilities, so Windows stops it
+  going online and reading anything outside the data folder (which it can't change),
+  and in a job that stops it starting any program. It sends only the text to display
+  to a small helper outside the sandbox, which checks every line, shows the icon and
+  menu, and opens the report; the helper reads no data files and has no network code.
+  `claude-api-cost check-sandbox` proves this on your PC: from inside the sandbox it
+  tries to go online, list your user folder, Documents and `.claude`, change the data
+  folder and start a program, and reports that Windows refused each one.
 * **Only numbers are kept from Claude Code.** Of everything Claude Code passes to the
   status line, only the two limit percentages and reset times are saved.
 * **The program runs isolated.** The `claude-api-cost` command runs Homebrew's Python in
   isolated mode (`-I`: no `PYTHONPATH`, user site-packages or current folder), from
   files compiled at install time, so running it never modifies the installed copy.
-  The background jobs are per-user launchd agents that run the same command.
+  The background jobs are per-user launchd agents that run the same command. On
+  Windows the background job is a per-user scheduled task that stores no password and
+  runs only while you are signed in.
 
 ## Development
 
@@ -357,3 +408,6 @@ python -m pytest
 2. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to
    its commit (`git rev-parse v0.3.0^{commit}`), then commit and push.
 3. `brew update && brew upgrade claude-api-cost`.
+4. Windows: the `release` workflow builds the zip for a pushed tag and attaches it to
+   the GitHub release; copy the `hash` it prints into `bucket/claude-api-cost.json`
+   (with the new `version` and `url`), then commit and push.

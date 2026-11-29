@@ -19,12 +19,17 @@ REPORT_NAME = uninstall.REPORT_NAME
 ERROR_NAME = uninstall.ERROR_NAME
 
 
+_OPEN: list = []  # database connections, closed when the command ends (Windows can't delete open files)
+
+
 def _ctx(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(ddir, 0o700)  # usage data is private: owner only
     cfg = config.load_config(ddir)
-    return ddir, cfg, db.connect(ddir / "usage.sqlite")
+    con = db.connect(ddir / "usage.sqlite")
+    _OPEN.append(con)
+    return ddir, cfg, con
 
 
 def _windows(cfg, now=None):
@@ -451,6 +456,9 @@ def main(argv=None) -> int:
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        while _OPEN:
+            _OPEN.pop().close()
 
 
 if __name__ == "__main__":

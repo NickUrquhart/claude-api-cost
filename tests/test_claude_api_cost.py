@@ -354,16 +354,19 @@ def test_partial_line_superseded_by_final_iterations(tmp_path):
 
 
 def test_project_label_from_working_directory(tmp_path):
-    home = str(Path.home())
-    cwd = home + "/Developer/My_App"
-    folder = "-" + (home + "/Developer/My_App").strip("/").replace("/", "-").replace("_", "-")
+    import os
+    cwd = os.path.join(str(Path.home()), "Developer", "My_App")
+    folder = claude_code._encode_path(cwd)  # how Claude Code names the folder, on any OS
     (tmp_path / folder).mkdir()
     line = json.loads(_line("m", "r", {"input_tokens": 1, "output_tokens": 1}))
     line["cwd"] = cwd
     (tmp_path / folder / "s.jsonl").write_text(json.dumps(line) + "\n")
-    (tmp_path / folder / "gone.jsonl").symlink_to(tmp_path / "missing.jsonl")  # broken link is skipped
+    try:
+        (tmp_path / folder / "gone.jsonl").symlink_to(tmp_path / "missing.jsonl")  # broken link is skipped
+    except OSError:
+        pass  # Windows without the right to make links
     (r,), stats = claude_code.scan_dir(tmp_path, "a")
-    assert r["project"] == "~/Developer/My_App"
+    assert r["project"] == os.path.join("~", "Developer", "My_App")
     assert stats["files"] == 1
 
 
@@ -456,7 +459,8 @@ def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
     assert [r[0] for r in con.execute("SELECT ts FROM usage")] == ["2026-11-10T10:00:00.000Z"]  # August pruned
     assert sorted(p.name for p in ddir.iterdir()) == ["config.json", "price_history.json", "report.html",
                                                       "summary.json", "usage.sqlite"]
-    assert (ddir / "report.html").stat().st_mode & 0o077 == 0 and ddir.stat().st_mode & 0o077 == 0
+    if sys.platform != "win32":  # Windows has no POSIX permissions; the folder is in the user's own profile
+        assert (ddir / "report.html").stat().st_mode & 0o077 == 0 and ddir.stat().st_mode & 0o077 == 0
     # Nothing changed: the second run leaves the page alone.
     before = (ddir / "report.html").stat().st_mtime_ns
     assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
@@ -586,7 +590,8 @@ def test_statusline_records_only_numbers_and_never_fails(tmp_path, monkeypatch, 
     assert "Opus · ctx 12% · 5h 82%" in out and "7d 41%" in out
     stored = (ddir / "limits.json").read_text()
     assert "secret" not in stored and "/home/x" not in stored and "session" not in stored
-    assert (ddir / "limits.json").stat().st_mode & 0o077 == 0
+    if sys.platform != "win32":
+        assert (ddir / "limits.json").stat().st_mode & 0o077 == 0
     monkeypatch.setattr("sys.stdin", io.StringIO("not json {"))
     assert cli.main(["--data-dir", str(ddir), "statusline"]) == 0  # garbage in: still a clean exit
     monkeypatch.delenv("NO_COLOR")

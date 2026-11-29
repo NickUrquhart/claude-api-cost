@@ -122,7 +122,7 @@ jobs:
           python-version: "3.x"
       - name: Tests on Windows
         run: |
-          python -m pip install --quiet pytest
+          python -m pip install --quiet pytest tzdata  # tzdata: the tests use named time zones
           python -m pytest -q tests
 
   scoop:
@@ -151,7 +151,9 @@ jobs:
       - name: Install Scoop
         shell: pwsh
         run: |
-          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          # Scoop's official installer, pinned to a reviewed commit.
+          $installer = Invoke-RestMethod https://raw.githubusercontent.com/ScoopInstaller/Install/1e2f334083d609986d8c8bc9e31ae8e87c39fab4/install.ps1
+          iex "& {$installer} -RunAsAdmin"
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
 
       - name: Install claude-api-cost with Scoop
@@ -159,7 +161,7 @@ jobs:
         run: |
           Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1' -WorkingDirectory dist -WindowStyle Hidden
           Start-Sleep 2
-          scoop install dist/claude-api-cost.json
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost --version
 
       - name: Start it, and check every piece
@@ -214,7 +216,7 @@ jobs:
         shell: pwsh
         run: |
           . packaging/windows/ci-checks.ps1
-          scoop install dist/claude-api-cost.json
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
           Start-Sleep 8
           Assert-Installed
@@ -228,7 +230,7 @@ jobs:
         shell: pwsh
         run: |
           . packaging/windows/ci-checks.ps1
-          scoop install dist/claude-api-cost.json
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
           Start-Sleep 8
           # As if the program had been gone for longer than the grace period:
