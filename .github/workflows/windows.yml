@@ -72,7 +72,7 @@ jobs:
             $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
           }
           Shot 'screen-tray.png'
-          $h = [W]::FindWindowW('ClaudeApiCostTray', $null)
+          $h = [W]::FindWindowW('ClaudeApiCostTray', 'Claude API Cost')
           if ($h -eq [IntPtr]::Zero) { Write-Host 'tray window not found'; exit 1 }
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           $x = $b.Width - 200; $y = $b.Height - 50
@@ -85,13 +85,19 @@ jobs:
           Write-Host "tray processes left after the helper was ended: $left"
           if ($left -ne 0) { exit 1 }
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # The account's artifact storage is full, so the pictures go into the log instead.
+      - name: Pictures (base64 in the log)
         if: always()
-        with:
-          name: tray
-          path: |
-            tray/target/x86_64-pc-windows-msvc/release/claude-api-cost-tray.exe
-            tray/target/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe
-            tray/target/icon-preview.bmp
-            screen-*.png
-            selftest.txt
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $files = @('tray/target/icon-preview.bmp') + (Get-ChildItem screen-*.png -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { continue }
+            $img = [System.Drawing.Image]::FromFile((Resolve-Path $f))
+            $ms = New-Object System.IO.MemoryStream
+            $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose()
+            Write-Output "BEGIN-IMG $(Split-Path $f -Leaf)"
+            [Convert]::ToBase64String($ms.ToArray()) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { Write-Output "IMG $_" }
+            Write-Output "END-IMG"
+          }
