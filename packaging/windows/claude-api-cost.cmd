@@ -7,5 +7,6 @@ if not exist "%PY%" (
   echo claude-api-cost needs Scoop's Python. Run: scoop install main/python 1>&2
   exit /b 1
 )
-"%PY%" -I "%~dp0run.py" %*
-exit /b %errorlevel%
+rem `uninstall` deletes this file while it runs. (goto) ends the batch file first, so cmd.exe
+rem never tries to read the rest of a file that is gone; Python's exit code is passed on.
+(goto) 2>nul & "%PY%" -I "%~dp0run.py" %*
