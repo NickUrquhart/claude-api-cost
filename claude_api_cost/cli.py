@@ -198,13 +198,17 @@ def _refresh(args) -> int:
         db.set_meta(con, "scanned_mtime", repr(latest))
         changed = True
     try:  # housekeeping after an upgrade; never allowed to stop the report from refreshing
-        hb = uninstall.homebrew_install()
-        if sys.platform == "darwin":
-            background.sync_jobs(hb["prefix"] if hb else None, ddir)
-        seen = db.get_meta(con, "menubar_app")
-        now_seen = background.restart_menubar_if_updated(seen, hb["prefix"] if hb else None)
-        if now_seen and now_seen != seen:
-            db.set_meta(con, "menubar_app", now_seen)
+        if sys.platform == "win32":
+            from . import windows
+            windows.sync(windows.scoop_install(), ddir)
+        else:
+            hb = uninstall.homebrew_install()
+            if sys.platform == "darwin":
+                background.sync_jobs(hb["prefix"] if hb else None, ddir)
+            seen = db.get_meta(con, "menubar_app")
+            now_seen = background.restart_menubar_if_updated(seen, hb["prefix"] if hb else None)
+            if now_seen and now_seen != seen:
+                db.set_meta(con, "menubar_app", now_seen)
     except Exception as exc:
         notes.append(f"Background job upkeep failed: {exc}")
     # Otherwise rewrite every 10 minutes anyway, so the projection and cycle roll-over stay current.
@@ -266,6 +270,10 @@ def _confirm(question: str) -> bool:
 def cmd_statusline(args):
     """Run by Claude Code after each reply. Never fails and never prints errors into Claude Code."""
     try:
+        sys.stdout.reconfigure(encoding="utf-8")  # Windows would otherwise use its legacy code page
+    except (AttributeError, ValueError):
+        pass
+    try:
         session = json.loads(sys.stdin.read() or "{}")
         session = session if isinstance(session, dict) else {}
     except Exception:
@@ -284,23 +292,51 @@ def cmd_statusline(args):
 
 def cmd_start(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
-    hb = uninstall.homebrew_install()
-    print("\n".join(background.start(hb["prefix"] if hb else None, ddir, menubar=not args.no_menubar,
-                                      replace_statusline=args.replace_statusline)))
+    if sys.platform == "win32":
+        from . import windows
+        notes = windows.start(windows.scoop_install(), ddir, menubar=not args.no_menubar,
+                              replace_statusline=args.replace_statusline)
+    else:
+        hb = uninstall.homebrew_install()
+        notes = background.start(hb["prefix"] if hb else None, ddir, menubar=not args.no_menubar,
+                                 replace_statusline=args.replace_statusline)
+    print("\n".join(notes))
     if not args.no_menubar:
         print("Your usage limits appear after your next Claude Code reply (terminal or IDE).")
     return 0
 
 
 def cmd_stop(args):
-    print("\n".join(background.stop()))
+    if sys.platform == "win32":
+        from . import windows
+        print("\n".join(windows.stop()))
+    else:
+        print("\n".join(background.stop()))
     return 0
+
+
+def cmd_check_sandbox(args):
+    """Windows: run the tray's self-test, which tries (inside its sandbox) what must be impossible."""
+    if sys.platform != "win32":
+        print("On macOS the menu bar app's sandbox is checked by macOS itself when it starts "
+              "(see README: Privacy and security).")
+        return 0
+    from . import windows
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    rc, text = windows.check_sandbox(ddir)
+    print(text)
+    return rc
 
 
 def cmd_uninstall(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
-    hb = uninstall.homebrew_install()
-    steps = uninstall.plan(ddir, keep_data=args.keep_data, hb=hb or {})
+    if sys.platform == "win32":
+        from . import windows
+        hb = windows.scoop_install()
+        steps = uninstall.windows_plan(ddir, keep_data=args.keep_data, install=hb, keep_program=args.keep_program)
+    else:
+        hb = uninstall.homebrew_install()
+        steps = uninstall.plan(ddir, keep_data=args.keep_data, hb=hb or {})
     if not steps and hb is None and not ddir.exists():
         print("Nothing to remove here.")
     if steps:
@@ -318,7 +354,8 @@ def cmd_uninstall(args):
             return 1
         print("Removed." + (" Nothing is left behind." if hb else ""))
     if hb is None:
-        print("This copy wasn't installed with Homebrew; remove the program with: "
+        manager = "Scoop" if sys.platform == "win32" else "Homebrew"
+        print(f"This copy wasn't installed with {manager}; remove the program with: "
               "python -m pip uninstall claude-api-cost")
     return 0
 
@@ -386,19 +423,24 @@ def main(argv=None) -> int:
     s.add_argument("--verbose", action="store_true")
     s.set_defaults(fn=cmd_refresh)
     sub.add_parser("open", help="open the live report in your browser").set_defaults(fn=cmd_open)
-    s = sub.add_parser("start", help="keep the report updated, show the menu bar app, connect the status line")
-    s.add_argument("--no-menubar", action="store_true", help="only keep the report updated")
+    s = sub.add_parser("start", help="keep the report updated, show the menu bar app (macOS) or tray icon "
+                                     "(Windows), connect the status line")
+    s.add_argument("--no-menubar", "--no-tray", action="store_true", help="only keep the report updated")
     s.add_argument("--replace-statusline", action="store_true",
                    help="replace a different Claude Code status line you already have")
     s.set_defaults(fn=cmd_start)
-    sub.add_parser("stop", help="stop the background jobs and menu bar app; remove the status line setting") \
+    sub.add_parser("stop", help="stop the background job and the menu bar app / tray icon; remove the status line "
+                                "setting") \
         .set_defaults(fn=cmd_stop)
     s = sub.add_parser("statusline", help="Claude Code status line command (reads its JSON on stdin)")
     s.set_defaults(fn=cmd_statusline)
-    s = sub.add_parser("uninstall", help="remove everything: background service, data folder, program and tap")
+    s = sub.add_parser("uninstall", help="remove everything: background job, data folder, program and tap/bucket")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.add_argument("--keep-data", action="store_true", help="keep the data folder (settings, usage, report)")
+    s.add_argument("--keep-program", action="store_true", help=argparse.SUPPRESS)  # used by Scoop's uninstall hook
     s.set_defaults(fn=cmd_uninstall)
+    sub.add_parser("check-sandbox", help="Windows: prove the tray's sandbox works on this PC") \
+        .set_defaults(fn=cmd_check_sandbox)
     s = sub.add_parser("delete-data", help="delete only the data folder, to start afresh")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.set_defaults(fn=cmd_delete_data)

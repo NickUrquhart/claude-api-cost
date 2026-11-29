@@ -6,14 +6,19 @@ tz = None means "this computer's local time zone" (daylight saving handled by th
 from __future__ import annotations
 
 import calendar
+import sys
 from datetime import datetime, timedelta, tzinfo
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def get_tz(name: str) -> tzinfo | None:
     if not name or name == "local":
         return None
-    return ZoneInfo(name)
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        hint = ' Windows has no time zone database for Python, so use "local" there.' if sys.platform == "win32" else ""
+        raise ValueError(f'Unknown time zone "{name}" in config.json (timezone).{hint}') from None
 
 
 def _midnight(year: int, month: int, day: int, tz: tzinfo | None) -> datetime:

@@ -12,10 +12,10 @@ that window is kept; a later window replaces an earlier one.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -78,6 +78,16 @@ def read(ddir: Path) -> dict:
         return {}
 
 
+def _lock(fd: int) -> None:
+    """Exclusive lock on the lock file, released when it is closed."""
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # retries for up to 10 seconds
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
 def record(ddir: Path, rate_limits, now: float | None = None) -> dict | None:
     """Store newly reported limits (only the numbers). Safe with several sessions at once."""
     from .dashboard import write_atomic
@@ -85,7 +95,7 @@ def record(ddir: Path, rate_limits, now: float | None = None) -> dict | None:
     ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(ddir / LOCK, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _lock(fd)
         merged = merge(read(ddir), rate_limits, time.time() if now is None else now)
         if merged is not None:
             write_atomic(ddir / FILE, json.dumps(merged, sort_keys=True) + "\n")

@@ -1,10 +1,11 @@
 """Remove everything this tool put on the computer, in one go.
 
-`brew uninstall` on its own removes only the program: it leaves a running
-service's job file in ~/Library/LaunchAgents (so launchd keeps trying to run a
-deleted program), the data folder, Homebrew's cached download and install log,
-the trust entry and the tap. `claude-api-cost uninstall` removes all of them, in
-an order that keeps the background job from recreating anything.
+`brew uninstall` / `scoop uninstall` on their own remove only the program (the
+background job then cleans up after itself, see background.py / windows.py).
+`claude-api-cost uninstall` removes everything at once: the background job, the
+menu bar app or tray icon, the data folder, the package manager's cached
+download, and the tap or bucket, in an order that keeps the background job from
+recreating anything.
 
 Claude Code's own files are only ever read by this tool and are never touched.
 """
@@ -43,7 +44,15 @@ def check_data_folder(ddir: Path) -> None:
 
 def remove_data_folder(ddir: Path) -> None:
     check_data_folder(ddir)
-    shutil.rmtree(ddir)
+    for attempt in range(10):  # on Windows a program that has just been stopped can hold its file briefly
+        try:
+            shutil.rmtree(ddir)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == 9:
+                raise
+            import time
+            time.sleep(0.5)
 
 
 def brew_executable() -> str:
@@ -144,3 +153,53 @@ def run(steps) -> list[str]:
         except Exception as exc:  # keep going: remove as much as possible, then report
             problems.append(f"{desc}: {exc}")
     return problems
+
+
+# ------------------------------------------------------------------ Windows (Scoop)
+
+def _scoop_step(install: dict, *args: str, ok_if: tuple[str, ...] = ()):
+    from . import windows
+
+    def run():
+        scoop = windows.program_paths(install)["scoop"]
+        r = subprocess.run([str(scoop), *args], capture_output=True, text=True, timeout=900,
+                           creationflags=windows.NO_WINDOW)
+        text = (r.stdout + r.stderr).strip()
+        if r.returncode != 0 and not any(s in text for s in ok_if):
+            raise RuntimeError(f"scoop {' '.join(args)}: {text.splitlines()[-1] if text else r.returncode}")
+    return run
+
+
+def scoop_cache_files(install: dict) -> list[Path]:
+    return sorted((Path(install["root"]) / "cache").glob(f"{FORMULA}#*"))
+
+
+def scoop_bucket_is_ours(install: dict) -> bool:
+    """True if the bucket holds nothing but this tool (so removing it removes nothing else)."""
+    name = install.get("bucket")
+    if not name or name in ("main", "extras", "versions"):
+        return False
+    manifests = sorted(p.name for p in (Path(install["root"]) / "buckets" / name / "bucket").glob("*.json"))
+    return manifests == [f"{FORMULA}.json"]
+
+
+def windows_plan(ddir: Path, keep_data: bool = False, install: dict | None = None,
+                 keep_program: bool = False) -> list[tuple[str, object]]:
+    """The removal steps on Windows, in order. Checks everything before returning."""
+    from . import windows
+    steps: list[tuple[str, object]] = []
+    if windows.is_running() or background.statusline_is_ours():
+        steps.append(("the background job, the tray icon and its sign-in entry, and the Claude Code status line "
+                      "setting", windows.stop))
+    if windows.sandbox_profile_dir().exists():
+        steps.append(("the tray's sandbox profile", windows.remove_sandbox_profile))
+    if not keep_data and ddir.exists():
+        check_data_folder(ddir)  # refuse up front, before anything is removed
+        steps.append((f"the data folder {ddir} (settings, usage data, price history, report, tray program)",
+                      lambda: remove_data_folder(ddir)))
+    if install and not keep_program:
+        steps.append(("the program (scoop uninstall)", _scoop_step(install, "uninstall", FORMULA)))
+        steps.append(("Scoop's cached download of it", lambda: [p.unlink() for p in scoop_cache_files(install)]))
+        if scoop_bucket_is_ours(install):
+            steps.append((f"the Scoop bucket {install['bucket']}", _scoop_step(install, "bucket", "rm", install["bucket"])))
+    return steps

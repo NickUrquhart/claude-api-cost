@@ -110,7 +110,9 @@ def statusline_is_ours() -> bool:
         return False
 
 
-def connect_statusline(command: Path, replace: bool = False) -> str:
+def connect_statusline(command: Path | str, replace: bool = False) -> str:
+    """Point Claude Code's status line at claude-api-cost (a program path, or a full command)."""
+    cmd = command if isinstance(command, str) else statusline_command(command)
     p = settings_path()
     data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     current = data.get("statusLine")
@@ -119,7 +121,7 @@ def connect_statusline(command: Path, replace: bool = False) -> str:
                          f"({current.get('command') if isinstance(current, dict) else current}). "
                          "Run again with --replace-statusline to use claude-api-cost's instead; "
                          "without it the menu bar can't show your usage limits.")
-    data["statusLine"] = {"type": "command", "command": statusline_command(command)}
+    data["statusLine"] = {"type": "command", "command": cmd}
     p.parent.mkdir(parents=True, exist_ok=True)
     _write_settings(p, data)
     return f"Claude Code status line set to `{data['statusLine']['command']}`."
@@ -267,7 +269,7 @@ def _remove(label: str) -> bool:
 def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusline: bool = False) -> list[str]:
     if sys.platform != "darwin":
         raise ValueError("`start` sets up macOS launchd jobs. On Linux run `claude-api-cost refresh` from cron "
-                         "every minute; on Windows use Task Scheduler (see README).")
+                         "every minute.")
     command, app = program_paths(prefix)
     if menubar and not app.exists():
         raise ValueError(f"Menu bar app not found at {app.parent.parent.parent}. It is built by the Homebrew "

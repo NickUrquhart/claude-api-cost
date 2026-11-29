@@ -16,14 +16,18 @@ DATA_FILES = frozenset({
     "config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
     "usage.sqlite-wal", "usage.sqlite-shm", "report.html", "last_error.txt", "limits.json", ".limits.lock",
     "summary.json", "app",
+    # Windows only: the background job's launcher, the tray program, the tray's self-test files,
+    # the job definition while it is being registered, and when the program went missing.
+    "launcher.py", "claude-api-cost-tray.exe", "selftest-probe.txt", "selftest-write.tmp", "task.xml",
+    "program-missing-since",
 })
 
 DEFAULT_CONFIG = {
     # How many billing cycles to keep (the current one included). Older usage is
     # deleted from the database each time it is updated.
     "keep_cycles": 2,
-    # How often an open report reloads itself (seconds). The background service
-    # (brew services) updates the report every 60 seconds.
+    # How often an open report reloads itself (seconds). The background job updates
+    # the report every 60 seconds.
     "refresh_seconds": 60,
     # Day of the month your billing cycle starts (1-31). If a month is shorter,
     # the cycle starts on that month's last day.
@@ -69,7 +73,8 @@ def data_dir() -> Path:
         return Path(override).expanduser()
     home = Path.home()
     if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+        # Local, not Roaming: usage data must not be copied to other computers by profile sync.
+        base = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
     elif sys.platform == "darwin":
         base = home / "Library" / "Application Support"
     else:

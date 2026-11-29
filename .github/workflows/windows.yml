@@ -110,3 +110,132 @@ jobs:
             [Convert]::ToBase64String($ms.ToArray()) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { Write-Output "IMG $_" }
             Write-Output "END-IMG"
           }
+
+  python:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Tests on Windows
+        run: |
+          python -m pip install --quiet pytest
+          python -m pytest -q tests
+
+  scoop:
+    # Install with Scoop from a locally served release zip, then use and remove it for real.
+    runs-on: windows-latest
+    env:
+      DATA: ${{ github.workspace }}\..\never-used
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release zip and manifest
+        shell: pwsh
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --locked --release --manifest-path tray/Cargo.toml --target x86_64-pc-windows-msvc
+          cargo build --locked --release --manifest-path tray/Cargo.toml --target aarch64-pc-windows-msvc
+          $t = 'tray/target'
+          $ver = (Select-String -Path claude_api_cost/__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
+          python packaging/windows/build.py --tray-x64 "$t/x86_64-pc-windows-msvc/release/claude-api-cost-tray.exe" `
+            --tray-arm64 "$t/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe" --out dist `
+            --url "http://127.0.0.1:8765/claude-api-cost-$ver-windows.zip"
+          Get-Content dist/claude-api-cost.json
+
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
+
+      - name: Install claude-api-cost with Scoop
+        shell: pwsh
+        run: |
+          Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1' -WorkingDirectory dist -WindowStyle Hidden
+          Start-Sleep 2
+          scoop install dist/claude-api-cost.json
+          claude-api-cost --version
+
+      - name: Start it, and check every piece
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE '.claude/projects') | Out-Null
+          claude-api-cost start
+          if ($LASTEXITCODE -ne 0) { throw "start failed" }
+          Assert-Installed
+          claude-api-cost check-sandbox
+          if ($LASTEXITCODE -ne 0) { throw "sandbox check failed" }
+          Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
+          if (Test-Path (Join-Path $Data 'last_error.txt')) { Get-Content (Join-Path $Data 'last_error.txt'); throw "refresh failed" }
+
+      - name: Status line through Git Bash and PowerShell
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          $cmd = (Get-Content (Join-Path $env:USERPROFILE '.claude/settings.json') | ConvertFrom-Json).statusLine.command
+          Write-Host "status line command: $cmd"
+          $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600
+          $json = '{"model": {"display_name": "Opus"}, "rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": ' + $reset + '}}}'
+          $bash = $json | & 'C:\Program Files\Git\bin\bash.exe' -c $cmd
+          Write-Host "Git Bash: $bash"
+          if ($bash -notmatch '5h .*42%') { throw "Git Bash status line" }
+          $ps = $json | powershell -NoProfile -Command $cmd
+          Write-Host "PowerShell: $ps"
+          if ($ps -notmatch '5h .*42%') { throw "PowerShell status line" }
+
+      - name: The tray hands over to an updated build
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          $before = (Get-Process claude-api-cost-tray).Id | Sort-Object
+          $src = Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost/current/tray/x64/claude-api-cost-tray.exe'
+          [IO.File]::AppendAllText($src, 'new build')   # a different file, as after `scoop update`
+          claude-api-cost refresh
+          Wait-For { $now = @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Id | Sort-Object
+                     $now.Count -eq 2 -and -not ($now | Where-Object { $before -contains $_ }) } 'the tray to restart on the new build' 120
+          Get-ChildItem $Data | Format-Table Name, Length
+
+      - name: scoop uninstall removes everything
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          scoop uninstall claude-api-cost
+          Assert-Removed
+          if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost')) { throw "program still there" }
+
+      - name: claude-api-cost uninstall removes everything
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          scoop install dist/claude-api-cost.json
+          claude-api-cost start
+          Start-Sleep 8
+          Assert-Installed
+          claude-api-cost uninstall --yes
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
+          Assert-Removed
+          if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost')) { throw "program still there" }
+          if (Get-ChildItem (Join-Path $env:USERPROFILE 'scoop/cache') -Filter 'claude-api-cost#*' -ErrorAction SilentlyContinue) { throw "cached download still there" }
+
+      - name: Self-cleaning when the program disappears some other way
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          scoop install dist/claude-api-cost.json
+          claude-api-cost start
+          Start-Sleep 8
+          # As if the program had been gone for longer than the grace period:
+          $l = Join-Path $Data 'launcher.py'
+          (Get-Content $l -Raw) -replace '(?m)^RUN = .*$', "RUN = r'C:\nonexistent\run.py'" -replace '(?m)^GRACE = .*$', 'GRACE = 0' |
+            Set-Content $l -NoNewline
+          schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Wait-For { -not (Test-Path $Data) } 'the background job to clean up after itself'
+          Assert-Removed
+          scoop uninstall claude-api-cost

@@ -30,6 +30,57 @@ def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
     monkeypatch.setattr(uninstall, "_brew", no_real_brew)
     monkeypatch.setattr(background, "_reload_later", lambda label, p: None)
 
+    from claude_api_cost import windows
+
+    def no_real_system(exe, *args):
+        raise AssertionError(f"a test tried to run the real `{exe} {' '.join(args)}`")
+
+    monkeypatch.setattr(windows, "_run", no_real_system)
+    monkeypatch.setattr(windows, "_registry", lambda: FakeRegistry())
+    monkeypatch.setattr(windows, "_start_tray", lambda exe, ddir: (_ for _ in ()).throw(
+        AssertionError("a test tried to start the real tray")))
+    monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
+
+
+class FakeRegistry:
+    """Stands in for winreg: one shared in-memory HKEY_CURRENT_USER."""
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ = "HKCU", 2, 1
+    store: dict = {}
+
+    class _Key:
+        def __init__(self, path):
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def CreateKeyEx(self, root, path, *a):
+        FakeRegistry.store.setdefault(path, {})
+        return self._Key(path)
+
+    def OpenKey(self, root, path, *a):
+        if path not in FakeRegistry.store:
+            raise FileNotFoundError(path)
+        return self._Key(path)
+
+    def SetValueEx(self, key, name, _r, _t, value):
+        FakeRegistry.store[key.path][name] = value
+
+    def QueryValueEx(self, key, name):
+        try:
+            return FakeRegistry.store[key.path][name], 1
+        except KeyError:
+            raise FileNotFoundError(name) from None
+
+    def DeleteValue(self, key, name):
+        try:
+            del FakeRegistry.store[key.path][name]
+        except KeyError:
+            raise FileNotFoundError(name) from None
+
 
 def book():
     return pricing.PriceBook(json.loads(json.dumps(SEED)))
@@ -584,6 +635,7 @@ def _home(tmp_path, monkeypatch):
     return background, calls, prefix
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 def test_start_and_stop(tmp_path, monkeypatch):
     import plistlib
     background, calls, prefix = _home(tmp_path, monkeypatch)
@@ -673,6 +725,7 @@ def test_wrapper_runs_program_and_spares_foreign_data(tmp_path, monkeypatch):
     assert (ddir / "..hidden-notes").exists()  # not only our files: the folder is left alone
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 def test_uninstall_also_removes_background_pieces(tmp_path, monkeypatch):
     from claude_api_cost import uninstall
     background, _calls, _prefix = _home(tmp_path, monkeypatch)
@@ -684,6 +737,7 @@ def test_uninstall_also_removes_background_pieces(tmp_path, monkeypatch):
                      "setting", "the menu bar app's sandbox folder"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 @pytest.mark.parametrize("name", [
     "config.json", "report.html", ".limits.lock", "app", "price_history.tmp",
     ".report.html.42.tmp", ".usage.sqlite.7.tmp", ".config.json.123456.tmp",
@@ -716,6 +770,7 @@ def test_wrapper_keeps_folder_with_lookalike_temp_file(tmp_path, monkeypatch):
     assert not ddir.exists()  # only our files (including a real temp file) left: removed
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 def test_sync_jobs_updates_old_job_files_after_upgrade(tmp_path, monkeypatch):
     import plistlib
     background, calls, prefix = _home(tmp_path, monkeypatch)
@@ -735,6 +790,7 @@ def test_sync_jobs_updates_old_job_files_after_upgrade(tmp_path, monkeypatch):
     assert background.sync_jobs(prefix, ddir) == []  # up to date: nothing more
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 def test_refresh_works_like_a_launchd_job_with_minimal_path(tmp_path):
     """Regression: under launchd, PATH has no Homebrew, which once made every refresh fail."""
     import shutil
@@ -759,6 +815,7 @@ def test_refresh_works_like_a_launchd_job_with_minimal_path(tmp_path):
     assert (ddir / "report.html").exists() and not (ddir / "last_error.txt").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 def test_refresh_survives_upkeep_failure(tmp_path, monkeypatch):
     from claude_api_cost import background, cli
     proj = _fake_claude_home(tmp_path)
@@ -770,3 +827,193 @@ def test_refresh_survives_upkeep_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(background.sys, "platform", "darwin")
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
     assert "Background job upkeep failed: boom" in (ddir / "report.html").read_text()
+
+
+# ------------------------------------------------------------------ Windows (Scoop, Task Scheduler, tray)
+
+def _scoop(tmp_path, bucket="claude-api-cost"):
+    from claude_api_cost import windows
+    root = tmp_path / "scoop"
+    version = root / "apps" / "claude-api-cost" / "0.6.0"
+    (version / "claude_api_cost").mkdir(parents=True)
+    (version / "scoop-install.json").write_text(json.dumps({"bucket": bucket, "architecture": "64bit"}))
+    install = windows.scoop_install(version / "claude_api_cost" / "windows.py")
+    paths = windows.program_paths(install)
+    for f in (paths["python"], paths["pythonw"], paths["run"], paths["tray"]):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"x")
+    return windows, install, paths
+
+
+def test_scoop_install_is_found_from_where_the_code_is(tmp_path):
+    windows, install, paths = _scoop(tmp_path)
+    assert install == {"root": tmp_path / "scoop", "bucket": "claude-api-cost"}
+    assert paths["run"] == tmp_path / "scoop" / "apps" / "claude-api-cost" / "current" / "run.py"
+    assert windows.scoop_install(tmp_path / "elsewhere" / "claude_api_cost" / "windows.py") is None
+    (tmp_path / "scoop" / "apps" / "claude-api-cost" / "0.6.0" / "scoop-install.json").write_text('{"bucket": "a;b"}')
+    assert windows.scoop_install(tmp_path / "scoop" / "apps" / "claude-api-cost" / "0.6.0" / "x.py")["bucket"] is None
+
+
+def test_windows_statusline_command_works_in_git_bash_and_powershell():
+    from claude_api_cost import background, windows
+    cmd = windows.statusline_command(Path("C:/Users/someone/scoop/apps/python/current/python.exe"),
+                                     Path("C:/Users/someone/scoop/apps/claude-api-cost/current/run.py"))
+    assert cmd == ("C:/Users/someone/scoop/apps/python/current/python.exe -I "
+                   "C:/Users/someone/scoop/apps/claude-api-cost/current/run.py statusline")
+    spaced = windows.statusline_command(Path("C:/Users/Some One/scoop/apps/python/current/python.exe"),
+                                        Path("C:/Users/Some One/scoop/apps/claude-api-cost/current/run.py"))
+    assert spaced == "claude-api-cost statusline"  # quoting differs between the shells: use the Scoop shim
+    assert background.is_ours({"command": cmd}) and background.is_ours({"command": spaced})
+
+
+def test_task_definition_is_valid_and_escaped(tmp_path):
+    import xml.etree.ElementTree as ET
+    from claude_api_cost import windows
+    xml = windows.task_xml(Path(r"C:\Users\a&b\scoop\apps\python\current\pythonw.exe"),
+                           Path(r"C:\Users\a&b\AppData\Local\claude-api-cost\launcher.py"),
+                           Path(r"C:\Users\a&b\AppData\Local\claude-api-cost"))
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    root = ET.fromstring(xml.encode("utf-16"))
+    assert root.find(".//t:Exec/t:Command", ns).text.endswith(r"a&b\scoop\apps\python\current\pythonw.exe")
+    assert root.find(".//t:Exec/t:Arguments", ns).text == r'-I "C:\Users\a&b\AppData\Local\claude-api-cost\launcher.py"'
+    assert root.find(".//t:Repetition/t:Interval", ns).text == "PT1M"
+    assert root.find(".//t:LogonType", ns).text == "InteractiveToken"  # no stored password
+    assert root.find(".//t:DisallowStartIfOnBatteries", ns).text == "false"
+
+
+@pytest.mark.parametrize("name", [
+    "config.json", "report.html", ".limits.lock", "launcher.py", "claude-api-cost-tray.exe",
+    ".claude-api-cost-tray.exe.1764424800123456789.tmp", ".task.xml.42.tmp", "program-missing-since",
+    ".diary.tmp", ".report.html.tmp", ".report.html.evil.12.tmp", "notes.txt", "Launcher.py", "desktop.ini",
+])
+def test_windows_launcher_and_uninstall_agree_on_which_files_are_ours(tmp_path, name):
+    from claude_api_cost import uninstall, windows
+    ns = {"__name__": "launcher"}
+    exec(windows.launcher_source(tmp_path / "run.py", tmp_path / "data"), ns)
+    assert ns["own"](name) == uninstall._own(name), name
+
+
+def _launcher(tmp_path, monkeypatch, grace):
+    """The generated launcher, with Windows' programs and registry replaced by recorders."""
+    import types
+    from claude_api_cost import background, windows
+    calls = []
+    reg = FakeRegistry()
+    FakeRegistry.store = {windows.RUN_KEY: {windows.RUN_VALUE: "x", "Other": "y"}, windows.APPROVED_KEY: {}}
+    monkeypatch.setitem(sys.modules, "winreg", types.SimpleNamespace(
+        HKEY_CURRENT_USER=reg.HKEY_CURRENT_USER, KEY_SET_VALUE=2, OpenKey=reg.OpenKey, DeleteValue=reg.DeleteValue))
+    ddir = tmp_path / "data"
+    ns = {"__name__": "launcher"}
+    exec(windows.launcher_source(tmp_path / "app" / "run.py", ddir, grace=grace), ns)
+    ns["system"] = lambda exe, *args: calls.append((exe, *args))
+    settings = background.settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    return ns, calls, ddir, settings
+
+
+def test_windows_launcher_runs_refresh_while_installed(tmp_path, monkeypatch):
+    ns, calls, ddir, _settings = _launcher(tmp_path, monkeypatch, grace=0)
+    run = tmp_path / "app" / "run.py"
+    run.parent.mkdir()
+    out = tmp_path / "ran.json"
+    run.write_text(f"import json, sys\nopen({str(out)!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+    ddir.mkdir()
+    (ddir / "program-missing-since").write_text("1")
+    ns["main"]()
+    assert json.loads(out.read_text()) == ["--data-dir", str(ddir), "refresh"]
+    assert not (ddir / "program-missing-since").exists() and calls == []
+
+
+def test_windows_launcher_cleans_up_after_program_removed(tmp_path, monkeypatch):
+    from claude_api_cost import windows
+    ns, calls, ddir, settings = _launcher(tmp_path, monkeypatch, grace=600)
+    ddir.mkdir()
+    for f in ("config.json", "usage.sqlite", "report.html", "launcher.py", windows.TRAY, ".report.html.42.tmp"):
+        (ddir / f).write_text("x")
+    settings.write_text(json.dumps({"statusLine": {"command": "C:/x/python.exe -I C:/y/claude-api-cost/run.py statusline"},
+                                    "theme": "dark"}))
+    ns["main"]()  # within the grace period (an update in progress): nothing touched
+    assert (ddir / "program-missing-since").exists() and calls == [] and "statusLine" in settings.read_text()
+
+    ns, calls, ddir, settings = _launcher(tmp_path, monkeypatch, grace=0)
+    ns["main"]()
+    assert not ddir.exists()
+    assert json.loads(settings.read_text()) == {"theme": "dark"}
+    assert FakeRegistry.store[windows.RUN_KEY] == {"Other": "y"}
+    assert calls[0][:2] == ("taskkill.exe", "/F") and calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
+
+
+def test_windows_launcher_spares_foreign_files_and_status_lines(tmp_path, monkeypatch):
+    ns, calls, ddir, settings = _launcher(tmp_path, monkeypatch, grace=0)
+    ddir.mkdir()
+    (ddir / "config.json").write_text("x")
+    (ddir / "my notes.txt").write_text("mine")
+    settings.write_text(json.dumps({"statusLine": {"command": "other-tool statusline"}}))
+    ns["main"]()
+    assert (ddir / "my notes.txt").exists() and (ddir / "config.json").exists()
+    assert not (ddir / "program-missing-since").exists()
+    assert "other-tool" in settings.read_text()
+
+
+def test_windows_tray_is_copied_in_and_a_running_one_moved_aside(tmp_path):
+    from claude_api_cost import windows
+    src, ddir = tmp_path / "src.exe", tmp_path / "data"
+    ddir.mkdir()
+    src.write_bytes(b"build 1")
+    assert windows.sync_tray(src, ddir) and (ddir / windows.TRAY).read_bytes() == b"build 1"
+    assert not windows.sync_tray(src, ddir)  # same build: nothing to do
+    src.write_bytes(b"build 2")
+    assert windows.sync_tray(src, ddir) and (ddir / windows.TRAY).read_bytes() == b"build 2"
+    assert sorted(p.name for p in ddir.iterdir()) == [windows.TRAY]  # the old one, no longer in use, is gone
+
+
+def test_windows_start_sets_everything_up(tmp_path, monkeypatch):
+    from claude_api_cost import background, windows
+    _w, install, paths = _scoop(tmp_path)
+    ran, started, xml = [], [], []
+
+    def fake_run(exe, *args):
+        ran.append((exe, *args))
+        if "/XML" in args:
+            xml.append(Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16"))
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(windows, "_run", fake_run)
+    monkeypatch.setattr(windows, "_start_tray", lambda exe, ddir: started.append(exe))
+    FakeRegistry.store = {}
+    ddir = tmp_path / "data"
+    notes = windows.start(install, ddir)
+    assert (ddir / windows.LAUNCHER).read_text().startswith("# claude-api-cost background job (Windows)")
+    assert str(ddir / windows.LAUNCHER) in xml[0] and str(paths["pythonw"]) in xml[0]
+    assert ("schtasks.exe", "/Run", "/TN", windows.TASK) in ran
+    assert started == [ddir / windows.TRAY] and (ddir / windows.TRAY).exists()
+    assert FakeRegistry.store[windows.RUN_KEY][windows.RUN_VALUE] == f'"{ddir / windows.TRAY}"'
+    assert background.statusline_is_ours()
+    assert not list(ddir.glob(".task.xml.*"))  # the job definition file is not left behind
+    assert any("Tray icon started" in n for n in notes)
+    with pytest.raises(ValueError):
+        windows.start(None, ddir)  # not installed with Scoop
+
+
+def test_windows_uninstall_plan(tmp_path, monkeypatch):
+    from claude_api_cost import uninstall, windows
+    _w, install, _paths = _scoop(tmp_path)
+    bucket = tmp_path / "scoop" / "buckets" / "claude-api-cost" / "bucket"
+    bucket.mkdir(parents=True)
+    (bucket / "claude-api-cost.json").write_text("{}")
+    monkeypatch.setattr(windows, "is_running", lambda: True)
+    windows.sandbox_profile_dir().mkdir(parents=True)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text("{}")
+    descs = [d for d, _ in uninstall.windows_plan(ddir, install=install)]
+    assert descs[:2] == ["the background job, the tray icon and its sign-in entry, and the Claude Code status line "
+                         "setting", "the tray's sandbox profile"]
+    assert descs[2].startswith("the data folder") and descs[3:] == [
+        "the program (scoop uninstall)", "Scoop's cached download of it", "the Scoop bucket claude-api-cost"]
+    assert len(uninstall.windows_plan(ddir, install=install, keep_program=True)) == 3  # from Scoop's own hook
+    (bucket / "other-app.json").write_text("{}")
+    assert not uninstall.scoop_bucket_is_ours(install)  # a shared bucket is never removed
+    (ddir / "photo.jpg").write_text("x")
+    with pytest.raises(ValueError):
+        uninstall.windows_plan(ddir, install=install)

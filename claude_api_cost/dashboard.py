@@ -11,6 +11,8 @@ from __future__ import annotations
 import html
 import math
 import os
+import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -312,9 +314,22 @@ def write_atomic(path: Path, text: str) -> None:
     """Replace the file in one step (an open tab never reads half a page), readable only by you."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")  # unique per writer
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
-    os.replace(tmp, path)
+    replace(tmp, path)
+
+
+def replace(tmp: Path, path: Path) -> None:
+    """os.replace, retried briefly on Windows, where a reader holding the file open blocks it."""
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == 39:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
 
 
 CSS = """
