@@ -11,6 +11,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod frame;
 mod json;
 mod model;
 mod raster;

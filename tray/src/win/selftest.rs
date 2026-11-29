@@ -1,16 +1,17 @@
-//! `--selftest`: proves, on this PC, that Windows keeps the tray in its sandbox. The checks run
+//! `--selftest`: proves, on this PC, that Windows keeps the reader in its sandbox. The checks run
 //! inside the sandbox and each one tries something that must fail (going online, reading your
-//! user folder, writing to the data folder) or must work (reading the data folder, the icon).
+//! user folder, writing to the data folder, starting a program) or must work (reading the data
+//! folder, the time zone).
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::ptr::null_mut;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
 
-use super::{sandbox, tray};
+use super::reader::write_all;
+use super::sandbox;
+use super::util::{local, now};
 
 pub const PROBE: &str = "selftest-probe.txt";
 pub const WRITE_PROBE: &str = "selftest-write.tmp";
@@ -63,20 +64,20 @@ pub fn child(pipe: HANDLE, dir: &Path) -> i32 {
         Err(e) => Err(format!("failed, but not because Windows blocked it (is this PC offline?): {e}")),
         Ok(_) => Err("a connection to the internet was allowed".into()),
     });
-    check("can show its notification-area icon", tray::probe());
+    let cmd = std::env::var_os("SystemRoot").map(|r| Path::new(&r).join("System32").join("cmd.exe"));
+    check("cannot start other programs", match cmd.map(|c| std::process::Command::new(c).args(["/c", "exit"]).spawn()) {
+        Some(Err(e)) => Ok(format!("refused by Windows ({e})")),
+        Some(Ok(mut child)) => {
+            let _ = child.kill();
+            Err("a program was started".into())
+        }
+        None => Err("SystemRoot is not set".into()),
+    });
+    let t = local(now());
+    check("can read the time zone", Ok(format!("local time {:02}:{:02}", t.hour, t.minute)));
 
     let mut text = lines.join("\n");
     text.push('\n');
-    let bytes = text.as_bytes();
-    let mut done = 0usize;
-    while done < bytes.len() {
-        let mut n = 0u32;
-        // SAFETY: writing our report to the inherited pipe.
-        let w = unsafe { WriteFile(pipe, bytes[done..].as_ptr(), (bytes.len() - done) as u32, &mut n, null_mut()) };
-        if w == 0 || n == 0 {
-            break;
-        }
-        done += n as usize;
-    }
+    write_all(pipe, text.as_bytes());
     if ok { 0 } else { 1 }
 }

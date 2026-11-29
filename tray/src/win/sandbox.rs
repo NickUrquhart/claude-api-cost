@@ -1,5 +1,7 @@
 //! The AppContainer sandbox: a profile with no capabilities (so no network), read-and-run access
-//! to the data folder only, and starting the tray inside it.
+//! to the data folder only. The reader runs inside it, and also inside a job object that stops it
+//! starting any other program or touching the clipboard and other programs' windows, and ends
+//! it when the helper ends.
 
 use std::mem::{size_of, size_of_val, zeroed};
 use std::path::Path;
@@ -22,9 +24,18 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_UILIMIT_DESKTOP, JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetCurrentProcessId,
-    InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList,
+    OpenProcessToken, ResumeThread, TerminateProcess, UpdateProcThreadAttribute, CREATE_SUSPENDED,
+    EXTENDED_STARTUPINFO_PRESENT,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
 };
@@ -155,11 +166,41 @@ pub fn grant_read(dir: &Path, sid: &Sid) -> Result<(), String> {
 
 pub struct Child {
     pub process: HANDLE,
-    /// Read end of the pipe the tray uses to ask for the report to be opened.
+    /// Read end of the pipe the reader sends its updates on.
     pub pipe: HANDLE,
+    /// Closing it (or this process ending) ends the reader.
+    pub job: HANDLE,
 }
 
-/// Start this program inside the sandbox. Only the pipe's write end is handed to it.
+/// A job that allows one process, no UI access beyond its own, and kills it when closed.
+unsafe fn job() -> Result<HANDLE, String> {
+    let job = CreateJobObjectW(null(), null());
+    if job.is_null() {
+        return Err(format!("could not create a job (error {})", GetLastError()));
+    }
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES | JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    };
+    if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                               size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32) == 0
+        || SetInformationJobObject(job, JobObjectBasicUIRestrictions, (&ui as *const JOBOBJECT_BASIC_UI_RESTRICTIONS).cast(),
+                                   size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32) == 0
+    {
+        let e = GetLastError();
+        CloseHandle(job);
+        return Err(format!("could not limit the job (error {e})"));
+    }
+    Ok(job)
+}
+
+/// Start the reader (this program with --sandboxed) inside the sandbox and the job. Only the
+/// pipe's write end is handed to it.
 pub fn spawn(exe: &Path, dir: &Path, sid: &Sid, selftest: bool) -> Result<Child, String> {
     // SAFETY: standard CreateProcess with an attribute list; every handle is closed on all paths.
     unsafe {
@@ -198,19 +239,40 @@ pub fn spawn(exe: &Path, dir: &Path, sid: &Sid, selftest: bool) -> Result<Child,
         let mut si: STARTUPINFOEXW = zeroed();
         si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         si.lpAttributeList = list;
-        let mut cmd = wide(format!("\"{}\" --sandboxed {} {}{}", exe.display(), write as usize, GetCurrentProcessId(),
+        let job = match job() {
+            Ok(j) => j,
+            Err(e) => {
+                DeleteProcThreadAttributeList(list);
+                CloseHandle(read);
+                CloseHandle(write);
+                return Err(e);
+            }
+        };
+        let mut cmd = wide(format!("\"{}\" --sandboxed {}{}", exe.display(), write as usize,
                                    if selftest { " --selftest" } else { "" }));
         let app = wide(exe);
         let cwd = wide(dir);
         let mut pi: PROCESS_INFORMATION = zeroed();
-        let started = CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), null(), null(), TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                                     null(), cwd.as_ptr(), &si.StartupInfo, &mut pi) != 0;
+        let started = CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), null(), null(), TRUE,
+                                     EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, null(), cwd.as_ptr(),
+                                     &si.StartupInfo, &mut pi) != 0;
         DeleteProcThreadAttributeList(list);
         if !started {
-            return fail("could not start the tray in its sandbox");
+            CloseHandle(job);
+            return fail("could not start the reader in its sandbox");
         }
         CloseHandle(write);
+        if AssignProcessToJobObject(job, pi.hProcess) == 0 {
+            let e = GetLastError();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(read);
+            CloseHandle(job);
+            return Err(format!("could not put the reader in its job (error {e})"));
+        }
+        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
-        Ok(Child { process: pi.hProcess, pipe: read })
+        Ok(Child { process: pi.hProcess, pipe: read, job })
     }
 }

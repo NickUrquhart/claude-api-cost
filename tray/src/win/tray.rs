@@ -1,46 +1,45 @@
-//! The notification-area icon and its menu. Runs inside the sandbox.
+//! The notification-area icon and its menu, in the helper. It shows the display text the reader
+//! sends (already checked by frame::decode) and opens the report. It reads no data files.
 
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, TRUE, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush, SelectObject,
-    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
-    HBITMAP, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
+    SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FW_BOLD, HBITMAP, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
-use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetMenuItemCount, GetMessageW, InsertMenuItemW,
-    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED,
-    MFT_STRING, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK,
-    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPED,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetMenuItemCount, GetMessageW, InsertMenuItemW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
+    HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFT_STRING, MF_SEPARATOR, MF_STRING,
+    MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK, SM_CXSMICON, SW_SHOWNORMAL,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WNDCLASSW,
+    WS_OVERLAPPED,
 };
 
-use super::util::{copy_wide, local, now, read_json, wide};
-use crate::model::{self, Icon, State};
+use super::util::{copy_wide, wide, REPORT};
+use crate::frame::Display;
+use crate::model::Icon;
 use crate::raster;
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_DISPLAY: u32 = WM_APP + 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
-const TIMER_ID: usize = 1;
-const REFRESH_MS: u32 = 15_000;
 const ID_OPEN: u32 = 1;
 const ID_QUIT: u32 = 2;
 const ID_INFO: u32 = 100;
@@ -49,9 +48,7 @@ const ICON_ID: u32 = 1;
 struct App {
     hwnd: HWND,
     dir: PathBuf,
-    pipe: HANDLE,
-    parent: u32,
-    state: State,
+    display: Display,
     icon: Option<(Icon, i32, HICON)>,
     tip: String,
     taskbar_created: u32,
@@ -62,8 +59,20 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+/// The latest display from the reader thread, picked up by the window on WM_DISPLAY.
+static PENDING: Mutex<Option<Display>> = Mutex::new(None);
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+/// From any thread: show this next.
+pub fn post(hwnd: isize, d: Display) {
+    if let Ok(mut p) = PENDING.lock() {
+        *p = Some(d);
+    }
+    // SAFETY: posting to our own window; harmless if it has gone.
+    unsafe { PostMessageW(hwnd as HWND, WM_DISPLAY, 0, 0) };
 }
 
 // ------------------------------------------------------------------ drawing
@@ -131,7 +140,7 @@ unsafe fn make_icon(spec: &Icon, size: i32) -> HICON {
     let mask = text_mask(&spec.text, &l);
     let colour = bitmap_from(&raster::icon_pixels(spec, &l, &mask), l.size);
     let zeros = vec![0u8; ((l.size + 15) / 16 * 2 * l.size) as usize];
-    let and_mask = windows_sys::Win32::Graphics::Gdi::CreateBitmap(l.size, l.size, 1, 1, zeros.as_ptr().cast());
+    let and_mask = CreateBitmap(l.size, l.size, 1, 1, zeros.as_ptr().cast());
     let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: and_mask, hbmColor: colour };
     let icon = CreateIconIndirect(&info);
     DeleteObject(colour);
@@ -150,14 +159,10 @@ fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-fn refresh(app: &mut App) {
-    let now_t = now();
-    let limits = read_json(&app.dir.join("limits.json"));
-    let summary = read_json(&app.dir.join("summary.json"));
-    app.state = model::state(limits.as_ref(), summary.as_ref(), now_t);
-    let spec = model::icon(&app.state);
+fn apply(app: &mut App) {
+    let spec = app.display.icon();
     let size = icon_size();
-    let tip = model::tooltip(&app.state, local(now_t), &local);
+    let tip = app.display.tooltip();
     let icon_changed = !matches!(&app.icon, Some((s, z, _)) if *s == spec && *z == size);
     if !icon_changed && tip == app.tip && app.added {
         return;
@@ -219,30 +224,20 @@ pub fn probe() -> Result<String, String> {
 
 // ------------------------------------------------------------------ the menu
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&&") // menus treat & as a keyboard-shortcut marker
-}
-
-/// The sandbox can't start a browser, so the helper outside it opens the report.
-fn ask_to_open_report(pipe: HANDLE, parent: u32) {
-    // SAFETY: lets the helper bring the browser to the front, then sends one byte on our pipe.
-    unsafe {
-        if parent != 0 {
-            AllowSetForegroundWindow(parent);
-        }
-        let mut n = 0u32;
-        WriteFile(pipe, b"R".as_ptr(), 1, &mut n, null_mut());
+fn open_report(dir: &Path) {
+    let report = dir.join(REPORT);
+    if !report.is_file() {
+        return;
     }
+    let (verb, file) = (wide("open"), wide(&report));
+    // SAFETY: valid strings; opens the report (a fixed file) in the default browser.
+    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
 
 fn show_menu(hwnd: HWND, x: i32, y: i32) {
-    let Some((lines, dot_size, pipe, parent)) = with_app(|app| {
-        refresh(app);
-        let n = now();
-        // SAFETY: metric query.
-        let dot = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, GetDpiForSystem()) }.clamp(12, 64);
-        (model::menu(&app.state, local(n), &local), dot, app.pipe, app.parent)
-    }) else { return };
+    let Some((lines, dir)) = with_app(|app| (app.display.lines.clone(), app.dir.clone())) else { return };
+    // SAFETY: metric query.
+    let dot = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, GetDpiForSystem()) }.clamp(12, 64);
 
     // SAFETY: a popup menu and its bitmaps, all destroyed before returning.
     unsafe {
@@ -253,16 +248,16 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             if line.separator_before {
                 AppendMenuW(menu, MF_SEPARATOR, 0, null());
             }
-            texts.push(wide(escape(&line.text)));
+            texts.push(wide(line.text.replace('&', "&&"))); // & marks a keyboard shortcut in menus
             let mut mii: MENUITEMINFOW = zeroed();
             mii.cbSize = size_of::<MENUITEMINFOW>() as u32;
             mii.fMask = MIIM_STRING | MIIM_ID | MIIM_STATE | MIIM_FTYPE;
             mii.fType = MFT_STRING;
             mii.fState = if line.primary { MFS_ENABLED } else { MFS_DISABLED };
             mii.wID = ID_INFO + i as u32;
-            mii.dwTypeData = texts.last_mut().unwrap().as_mut_ptr();
+            mii.dwTypeData = texts.last_mut().map_or(null_mut(), |t| t.as_mut_ptr());
             if let Some(band) = line.band {
-                let bmp = bitmap_from(&raster::dot_pixels(band.fill(), dot_size), dot_size.clamp(8, 128));
+                let bmp = bitmap_from(&raster::dot_pixels(band.fill(), dot), dot);
                 if !bmp.is_null() {
                     mii.fMask |= MIIM_BITMAP;
                     mii.hbmpItem = bmp;
@@ -285,7 +280,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             DeleteObject(b);
         }
         match cmd {
-            ID_OPEN => ask_to_open_report(pipe, parent),
+            ID_OPEN => open_report(&dir),
             ID_QUIT => {
                 DestroyWindow(hwnd);
             }
@@ -307,8 +302,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
-        WM_TIMER => {
-            with_app(refresh);
+        WM_DISPLAY => {
+            let next = PENDING.lock().ok().and_then(|mut p| p.take());
+            if let Some(d) = next {
+                with_app(|app| {
+                    app.display = d;
+                    apply(app);
+                });
+            }
             0
         }
         WM_DESTROY => {
@@ -327,7 +328,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if with_app(|app| app.taskbar_created == msg).unwrap_or(false) {
                 with_app(|app| {
                     app.added = false;
-                    refresh(app);
+                    apply(app);
                 });
                 return 0;
             }
@@ -336,39 +337,125 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-pub fn run(dir: &Path, pipe: HANDLE, parent: u32) -> i32 {
-    // SAFETY: standard window and message loop setup.
+/// Create the hidden window and the icon. Returns the window (as isize, so threads can post to it).
+pub fn create(dir: &Path) -> Option<isize> {
+    // SAFETY: standard window setup.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let single = wide("claude-api-cost-tray");
-        CreateMutexW(null(), TRUE, single.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return 0;
-        }
         let class = wide("ClaudeApiCostTray");
         let hinst = GetModuleHandleW(null());
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..zeroed() };
         if RegisterClassW(&wc) == 0 {
-            return 1;
+            return None;
         }
         let title = wide("Claude API Cost");
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, null_mut(), null_mut(),
                                    hinst, null());
         if hwnd.is_null() {
-            return 1;
+            return None;
         }
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         APP.with(|a| {
-            *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), pipe, parent, state: State::default(), icon: None,
-                                         tip: String::new(), taskbar_created, added: false });
+            *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), display: Display::waiting("Starting…"),
+                                         icon: None, tip: String::new(), taskbar_created, added: false });
         });
-        with_app(refresh);
-        SetTimer(hwnd, TIMER_ID, REFRESH_MS, None);
+        with_app(apply);
+        Some(hwnd as isize)
+    }
+}
+
+pub fn run_loop() -> i32 {
+    // SAFETY: standard message loop.
+    unsafe {
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        0
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Band;
+
+    /// Writes previews of the icon (on light and dark taskbars, at several sizes) and the menu dots
+    /// to target/icon-preview.bmp, for looking at. Run with: cargo test -- --ignored preview
+    #[test]
+    #[ignore]
+    fn preview() {
+        let specs = [
+            Icon { text: "17".into(), fill: Band::Good.fill(), ink: Band::Good.ink(), meter: Some((0.51, Band::Warning.fill())) },
+            Icon { text: "63".into(), fill: Band::Warning.fill(), ink: Band::Warning.ink(), meter: Some((0.2, Band::Good.fill())) },
+            Icon { text: "82".into(), fill: Band::Serious.fill(), ink: Band::Serious.ink(), meter: Some((0.95, Band::Critical.fill())) },
+            Icon { text: "!".into(), fill: Band::Critical.fill(), ink: Band::Critical.ink(), meter: None },
+            Icon { text: "–".into(), fill: crate::model::NEUTRAL_FILL, ink: crate::model::NEUTRAL_INK, meter: None },
+        ];
+        let sizes = [16, 20, 24, 32, 48];
+        let cell = 56;
+        let (w, h) = (cell * specs.len() as i32 * 2, cell * (sizes.len() as i32 + 1));
+        let mut img = vec![0u32; (w * h) as usize];
+        for (half, bg) in [(0, 0xf3f3f3u32), (1, 0x202020u32)] {
+            for y in 0..h {
+                for x in half * w / 2..(half + 1) * w / 2 {
+                    img[(y * w + x) as usize] = bg;
+                }
+            }
+        }
+        let blend = |img: &mut Vec<u32>, x: i32, y: i32, p: u32, premultiplied: bool| {
+            let a = (p >> 24) as f32 / 255.0;
+            let dst = img[(y * w + x) as usize];
+            let ch = |s: u32, shift: u32| {
+                let sc = ((p >> shift) & 0xff) as f32;
+                let dc = ((dst >> shift) & 0xff) as f32;
+                let v = if premultiplied { sc + dc * (1.0 - a) } else { sc * a + dc * (1.0 - a) };
+                (v.round().clamp(0.0, 255.0) as u32) << s
+            };
+            img[(y * w + x) as usize] = ch(16, 16) | ch(8, 8) | ch(0, 0);
+        };
+        for half in 0..2 {
+            for (i, spec) in specs.iter().enumerate() {
+                for (j, &size) in sizes.iter().enumerate() {
+                    let l = raster::layout(size, spec.meter.is_some());
+                    // SAFETY: GDI drawing into our own bitmap.
+                    let mask = unsafe { text_mask(&spec.text, &l) };
+                    let px = raster::icon_pixels(spec, &l, &mask);
+                    let (ox, oy) = (half * w / 2 + i as i32 * cell + 4, j as i32 * cell + 4);
+                    for y in 0..l.size {
+                        for x in 0..l.size {
+                            blend(&mut img, ox + x, oy + y, px[(y * l.size + x) as usize], false);
+                        }
+                    }
+                }
+                if let Some(b) = [Band::Good, Band::Warning, Band::Serious, Band::Critical].get(i) {
+                    let d = raster::dot_pixels(b.fill(), 16);
+                    let (ox, oy) = (half * w / 2 + i as i32 * cell + 4, sizes.len() as i32 * cell + 4);
+                    for y in 0..16 {
+                        for x in 0..16 {
+                            blend(&mut img, ox + x, oy + y, d[(y * 16 + x) as usize], true);
+                        }
+                    }
+                }
+            }
+        }
+        // 32-bit top-down BMP
+        let mut bmp = Vec::new();
+        let data = (w * h * 4) as u32;
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(54 + data).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&(-h).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        for p in img {
+            bmp.extend_from_slice(&(p | 0xff00_0000).to_le_bytes());
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/target/icon-preview.bmp"), bmp).unwrap();
     }
 }
