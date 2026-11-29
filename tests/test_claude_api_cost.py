@@ -900,7 +900,10 @@ def test_windows_launcher_and_uninstall_agree_on_which_files_are_ours(tmp_path, 
 
 def _launcher(tmp_path, monkeypatch, grace):
     """The generated launcher, with Windows' programs and registry replaced by recorders."""
+    import os
     import types
+    monkeypatch.chdir(tmp_path)  # the launcher changes folder; put it back afterwards
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
     from claude_api_cost import background, windows
     calls = []
     reg = FakeRegistry()
@@ -946,6 +949,7 @@ def test_windows_launcher_cleans_up_after_program_removed(tmp_path, monkeypatch)
     assert json.loads(settings.read_text()) == {"theme": "dark"}
     assert FakeRegistry.store[windows.RUN_KEY] == {"Other": "y"}
     assert calls[0][:2] == ("taskkill.exe", "/F") and calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
+    assert Path.cwd() != ddir  # it moved out of the data folder before deleting it
 
 
 def test_windows_launcher_spares_foreign_files_and_status_lines(tmp_path, monkeypatch):
@@ -990,6 +994,7 @@ def test_windows_start_sets_everything_up(tmp_path, monkeypatch):
     notes = windows.start(install, ddir)
     assert (ddir / windows.LAUNCHER).read_text().startswith("# claude-api-cost background job (Windows)")
     assert str(ddir / windows.LAUNCHER) in xml[0] and str(paths["pythonw"]) in xml[0]
+    assert f"<WorkingDirectory>{ddir}</WorkingDirectory>" not in xml[0]  # never inside the data folder
     assert ("schtasks.exe", "/Run", "/TN", windows.TASK) in ran
     assert started == [ddir / windows.TRAY] and (ddir / windows.TRAY).exists()
     assert FakeRegistry.store[windows.RUN_KEY][windows.RUN_VALUE] == f'"{ddir / windows.TRAY}"'

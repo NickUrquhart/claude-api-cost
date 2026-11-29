@@ -203,6 +203,11 @@ def clean_up():
 
 
 def main():
+    # Never work from inside the data folder: Windows can't delete a folder a program is in.
+    try:
+        os.chdir(os.path.expanduser('~'))
+    except OSError:
+        pass
     marker = os.path.join(DATA, 'program-missing-since')
     if os.path.isfile(RUN):
         try:
@@ -239,7 +244,8 @@ def launcher_source(run: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
                             grace=int(grace), own=sorted(config.DATA_FILES))
 
 
-def task_xml(pythonw: Path, launcher: Path, ddir: Path) -> str:
+def task_xml(pythonw: Path, launcher: Path, workdir: Path) -> str:
+    """The task's definition. `workdir` must not be the data folder (it couldn't be deleted)."""
     q = lambda p: escape(str(p))  # noqa: E731
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -285,7 +291,7 @@ def task_xml(pythonw: Path, launcher: Path, ddir: Path) -> str:
     <Exec>
       <Command>{q(pythonw)}</Command>
       <Arguments>-I "{q(launcher)}"</Arguments>
-      <WorkingDirectory>{q(ddir)}</WorkingDirectory>
+      <WorkingDirectory>{q(workdir)}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -422,7 +428,7 @@ def start(install: dict | None, ddir: Path, menubar: bool = True, replace_status
         notes.append(background.connect_statusline(statusline_command(paths["python"], paths["run"]),
                                                    replace_statusline))
     _write(ddir / LAUNCHER, launcher_source(paths["run"], ddir))
-    _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, ddir), ddir)
+    _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home()), ddir)
     _run("schtasks.exe", "/Run", "/TN", TASK)
     notes.append("Report refreshes every minute in the background (Task Scheduler: \"claude-api-cost refresh\").")
     if menubar:
