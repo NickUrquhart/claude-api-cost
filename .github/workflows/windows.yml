@@ -1,0 +1,50 @@
+name: windows
+
+on:
+  push:
+    branches: [main, windows]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tray:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        working-directory: tray
+        run: cargo test --locked
+
+      - name: Build (x64 and Arm64)
+        working-directory: tray
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+
+      - name: Sandbox self-test on a real Windows desktop
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'claude-api-cost'
+          New-Item -ItemType Directory -Force $dir, (Join-Path $env:USERPROFILE '.claude') | Out-Null
+          Copy-Item tray/target/x86_64-pc-windows-msvc/release/claude-api-cost-tray.exe $dir
+          Write-Host "Outside the sandbox the internet is reachable:" (Test-NetConnection 1.1.1.1 -Port 443).TcpTestSucceeded
+          $p = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--selftest' -Wait -PassThru `
+                 -RedirectStandardOutput selftest.txt
+          Get-Content selftest.txt
+          Write-Host "exit code $($p.ExitCode)"
+          Get-Acl $dir | Format-List Access
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tray
+          path: |
+            tray/target/x86_64-pc-windows-msvc/release/claude-api-cost-tray.exe
+            tray/target/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe

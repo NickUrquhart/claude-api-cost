@@ -10,3 +10,6 @@ venv/
 *.sqlite
 conversations.json
 data-*.zip
+
+# Rust build output
+tray/target/
