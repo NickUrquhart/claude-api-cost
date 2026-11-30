@@ -73,9 +73,13 @@ pub struct State {
     pub ratio: Option<f64>,
     pub plan: Option<String>,
     pub cycle: Option<String>,
+    /// When the report was last written, if that was too long ago (the background job stopped).
+    pub stale_since: Option<i64>,
 }
 
 const MAX_EPOCH: f64 = 1e11;
+/// The background job rewrites the summary at least every 10 minutes.
+pub const STALE_AFTER: i64 = 20 * 60;
 
 /// Text from the files, made safe to show: no control characters, at most 40 characters.
 pub fn clean(t: &str) -> String {
@@ -106,6 +110,8 @@ pub fn state(limits: Option<&Value>, summary: Option<&Value>, now: i64) -> State
         let text = |k: &str| m.get(k).and_then(Value::str).map(clean).filter(|t| !t.is_empty());
         s.plan = text("plan");
         s.cycle = text("cycle");
+        s.stale_since = m.get("generated_at").and_then(Value::num).filter(|v| *v > 0.0 && *v < MAX_EPOCH)
+            .map(|v| v as i64).filter(|g| now - g > STALE_AFTER);
     }
     s
 }
@@ -265,6 +271,9 @@ pub fn tooltip(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> String {
     if let Some(c) = s.cost {
         lines.push(format!("{} this cycle at API prices", dollars(c, 0)));
     }
+    if let Some(g) = s.stale_since {
+        lines.insert(1, format!("Not updated since {}", updated_text(local(g), now)));
+    }
     let mut out = String::new();
     for line in lines {
         let next = if out.is_empty() { line } else { format!("{out}\n{line}") };
@@ -316,6 +325,10 @@ pub fn menu(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> Vec<Line> {
             out.push(line(more.join(" · "), None, false, false));
         }
     }
+    if let Some(g) = s.stale_since {
+        out.push(line(format!("Not updated since {}. Run: claude-api-cost start", updated_text(local(g), now)),
+                      None, true, true));
+    }
     out
 }
 
@@ -331,6 +344,18 @@ mod tests {
                    "seven_day": {"used_percentage": 91, "resets_at": 1764849600}, "updated_at": 1764424680}"#).unwrap(),
          parse(r#"{"cost": 1234.567, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max",
                    "cycle": "1 – 30 Nov 2025", "generated_at": 1764424700}"#).unwrap())
+    }
+
+    #[test]
+    fn says_when_the_background_job_has_stopped() {
+        let (l, m) = files();
+        assert_eq!(state(Some(&l), Some(&m), NOW).stale_since, None); // 100 s old: fine
+        let later = 1_764_424_700 + STALE_AFTER + 60;
+        let s = state(None, Some(&m), later);
+        assert_eq!(s.stale_since, Some(1_764_424_700));
+        let lines = menu(&s, utc(later), &utc);
+        assert_eq!(lines.last().unwrap().text, "Not updated since 13:58. Run: claude-api-cost start");
+        assert!(tooltip(&s, utc(later), &utc).contains("Not updated since 13:58"));
     }
 
     #[test]

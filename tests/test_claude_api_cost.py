@@ -21,14 +21,13 @@ def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
     monkeypatch.delenv("CLAUDE_API_COST_HOME", raising=False)
-    monkeypatch.setattr(background, "_launchctl", lambda *a: type("R", (), {"returncode": 0, "stdout": "",
-                                                                            "stderr": ""})())
+    monkeypatch.setattr(background, "_launchctl", lambda *a: type("R", (), {"returncode": int(a[0] == "print"),
+                                                                            "stdout": "", "stderr": ""})())
 
     def no_real_brew(*args):
         raise AssertionError(f"a test tried to run the real `brew {' '.join(args)}`")
 
     monkeypatch.setattr(uninstall, "_brew", no_real_brew)
-    monkeypatch.setattr(background, "_reload_later", lambda label, p: None)
 
     from claude_api_cost import windows
 
@@ -629,7 +628,8 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setattr(background.sys, "platform", "darwin")
     monkeypatch.setattr(background.Path, "home", staticmethod(lambda: tmp_path))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
-    monkeypatch.setattr(background, "_launchctl", lambda *a: calls.append(a) or type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(background, "_launchctl", lambda *a: calls.append(a) or type(
+        "R", (), {"returncode": int(a[0] == "print"), "stdout": "", "stderr": ""})())  # print: not loaded
     prefix = tmp_path / "brew"
     command, app = background.program_paths(prefix)
     for f in (command, app):
@@ -780,7 +780,7 @@ def test_sync_jobs_updates_old_job_files_after_upgrade(tmp_path, monkeypatch):
     import plistlib
     background, calls, prefix = _home(tmp_path, monkeypatch)
     reloads = []
-    monkeypatch.setattr(background, "_reload_later", lambda label, p: reloads.append(label))
+    monkeypatch.setattr(background, "_reload", lambda label, p: reloads.append(label))
     ddir = tmp_path / "data"
     defs = background.jobs(prefix, ddir)
     assert background.sync_jobs(prefix, ddir) == []  # not started: nothing written
@@ -791,7 +791,8 @@ def test_sync_jobs_updates_old_job_files_after_upgrade(tmp_path, monkeypatch):
     assert sorted(background.sync_jobs(prefix, ddir)) == sorted(defs)
     for label in defs:
         assert plistlib.loads(background.plist_path(label).read_bytes()) == defs[label]
-    assert reloads == [background.REFRESH_LABEL] and ("bootstrap",) == calls[-1][:1]
+    # The menu bar job is reloaded; the refresh job never unloads itself (it couldn't load again).
+    assert reloads == [background.MENUBAR_LABEL]
     assert background.sync_jobs(prefix, ddir) == []  # up to date: nothing more
 
 
@@ -1027,3 +1028,26 @@ def test_windows_uninstall_plan(tmp_path, monkeypatch):
     (ddir / "photo.jpg").write_text("x")
     with pytest.raises(ValueError):
         uninstall.windows_plan(ddir, install=install)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd")
+def test_reload_waits_for_the_old_job_and_retries(tmp_path, monkeypatch):
+    """bootstrap fails with "Input/output error" while the old job is still stopping."""
+    background, _calls, _prefix = _home(tmp_path, monkeypatch)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    state = {"prints": 0, "bootstraps": 0}
+
+    def launchctl(*args):
+        ok = type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        bad = type("R", (), {"returncode": 5, "stdout": "", "stderr": "Bootstrap failed: 5: Input/output error"})()
+        if args[0] == "print":
+            state["prints"] += 1
+            return ok if state["prints"] <= 2 or state["bootstraps"] >= 2 else bad  # gone after a moment
+        if args[0] == "bootstrap":
+            state["bootstraps"] += 1
+            return bad if state["bootstraps"] == 1 else ok
+        return ok
+
+    monkeypatch.setattr(background, "_launchctl", launchctl)
+    background._reload(background.MENUBAR_LABEL, tmp_path / "x.plist")
+    assert state["bootstraps"] == 2

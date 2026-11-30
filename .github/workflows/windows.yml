@@ -200,6 +200,22 @@ jobs:
           Write-Host "PowerShell: $ps"
           if ($ps -notmatch '5h .*42%') { throw "PowerShell status line" }
 
+      - name: scoop update leaves everything in place
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          # The same files under a newer version number: Scoop runs the old version's uninstaller
+          # script during the update, which must not clean anything up.
+          $m = Get-Content dist/claude-api-cost.json -Raw | ConvertFrom-Json
+          $m.version = '99.0.0'
+          $m | ConvertTo-Json -Depth 5 | Set-Content dist/claude-api-cost.json
+          scoop update claude-api-cost
+          if ($LASTEXITCODE -ne 0) { throw "scoop update failed" }
+          if (-not (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost/99.0.0'))) { throw "not updated" }
+          Assert-Installed
+          if (-not (Test-Path (Join-Path $Data 'report.html'))) { throw "the data folder was cleaned up by an update" }
+          Write-Host 'update: everything still in place'
+
       - name: The tray hands over to an updated build
         shell: pwsh
         run: |

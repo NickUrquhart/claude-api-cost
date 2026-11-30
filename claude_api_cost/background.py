@@ -251,12 +251,33 @@ def _write_plist(label: str, job: dict) -> Path:
     return p
 
 
-def _install(label: str, job: dict) -> None:
-    p = _write_plist(label, job)
+def _loaded(label: str) -> bool:
+    return _launchctl("print", f"{_domain()}/{label}").returncode == 0
+
+
+def _reload(label: str, p: Path) -> None:
+    """Replace the loaded job with the definition in its file.
+
+    bootout returns before the old job has finished stopping, and bootstrapping while it is
+    still there fails ("Input/output error"), so wait for it to go, and retry briefly.
+    """
+    import time
     _launchctl("bootout", f"{_domain()}/{label}")
-    r = _launchctl("bootstrap", _domain(), str(p))
-    if r.returncode != 0:
-        raise ValueError(f"launchctl bootstrap {label} failed: {(r.stderr or r.stdout).strip()}")
+    for _ in range(40):
+        if not _loaded(label):
+            break
+        time.sleep(0.25)
+    r = None
+    for attempt in range(5):
+        r = _launchctl("bootstrap", _domain(), str(p))
+        if r.returncode == 0 or _loaded(label):
+            return
+        time.sleep(1)
+    raise ValueError(f"launchctl bootstrap {label} failed: {(r.stderr or r.stdout).strip()}")
+
+
+def _install(label: str, job: dict) -> None:
+    _reload(label, _write_plist(label, job))
 
 
 def _remove(label: str) -> bool:
@@ -308,19 +329,13 @@ def is_running() -> bool:
     return any(plist_path(l).exists() for l in (REFRESH_LABEL, MENUBAR_LABEL, LEGACY_BREW_LABEL))
 
 
-def _reload_later(label: str, p: Path) -> None:
-    """Reload a job from a detached process once the current run (possibly that job) has ended."""
-    subprocess.Popen(["/bin/sh", "-c", f"/bin/sleep 5; /bin/launchctl bootout {_domain()}/{label}; "
-                      f"/bin/launchctl bootstrap {_domain()} {shlex.quote(str(p))}"],
-                     start_new_session=True, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 def sync_jobs(prefix: Path | None, ddir: Path) -> list[str]:
-    """After an upgrade, bring job files written by an older version up to date and reload them.
+    """After an upgrade, bring job files written by an older version up to date.
 
-    Called by the refresh job itself, so its own reload is handed to a detached process that
-    waits for this run to finish.
+    Called by the refresh job itself. The menu bar job is reloaded straight away. The refresh
+    job is not: a job that unloads itself is gone before it can load again (that left the
+    report stuck after the 0.6.0 upgrade). Its new file takes effect at the next login or
+    `claude-api-cost start`; until then the old definition runs the new program anyway.
     """
     updated = []
     for label, job in jobs(prefix, ddir).items():
@@ -334,10 +349,7 @@ def sync_jobs(prefix: Path | None, ddir: Path) -> list[str]:
             pass
         _write_plist(label, job)
         if label == MENUBAR_LABEL:
-            _launchctl("bootout", f"{_domain()}/{label}")
-            _launchctl("bootstrap", _domain(), str(p))
-        else:
-            _reload_later(label, p)
+            _reload(label, p)
         updated.append(label)
     return updated
 

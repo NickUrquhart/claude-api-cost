@@ -157,6 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 line += String(format: " · %.0f× your %@", ratio, plan)
             }
             if !line.isEmpty { menu.addItem(info(line)) }
+            // The background job rewrites this at least every 10 minutes; much older means it stopped.
+            if let generated = (s["generated_at"] as? NSNumber)?.doubleValue,
+               Date().timeIntervalSince1970 - generated > 20 * 60 {
+                menu.addItem(.separator())
+                let since = timeText(Date(timeIntervalSince1970: generated))
+                menu.addItem(info("⚠︎ Not updated since \(since). Run: claude-api-cost start", primary: true))
+            }
         }
 
         menu.addItem(.separator())
