@@ -132,19 +132,19 @@ behind the **^** arrow; to keep it in view, turn it on under Settings › Person
 Update with `scoop update claude-api-cost`; the tray restarts itself on the new version.
 
 **From a release zip** (no bucket, e.g. while the repository is private): download
-`claude-api-cost-<version>-windows.zip` and `claude-api-cost-local.json` from the
-release into one folder, then in PowerShell, in that folder:
+`claude-api-cost-<version>-windows.zip` and `claude-api-cost.json` from the release
+into one folder, then in PowerShell, in that folder:
 
 ```powershell
-scoop install main/python
-$web = Start-Process "$(scoop prefix python)\python.exe" '-m http.server 8765 --bind 127.0.0.1' -PassThru -WindowStyle Hidden
-scoop install .\claude-api-cost-local.json   # checks the zip against the hash in the manifest
-Stop-Process $web
+$zip = Get-Item claude-api-cost-*-windows.zip
+$m = Get-Content claude-api-cost.json -Raw | ConvertFrom-Json
+$m.url = ([Uri]$zip.FullName).AbsoluteUri      # install from this file on disk
+$m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost-local.json
+scoop install .\claude-api-cost-local.json     # checks the zip against the manifest's hash first
 claude-api-cost start
 ```
 
-Scoop only installs from a web address, so this serves the folder to this computer
-alone while it installs. Updates then come from installing a newer zip the same way.
+Updates come from installing a newer release the same way.
 
 **Removing it.** `claude-api-cost uninstall` lists everything and asks once, then
 removes the background job, the tray icon and its sign-in entry, the tray's sandbox,

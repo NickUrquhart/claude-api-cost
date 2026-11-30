@@ -46,14 +46,16 @@ jobs:
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.zip
+          subject-path: |
+            dist/*.zip
+            dist/claude-api-cost.json
 
       - name: Create the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*.zip).FullName dist/claude-api-cost-local.json --title $env:GITHUB_REF_NAME `
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*.zip).FullName dist/claude-api-cost.json --title $env:GITHUB_REF_NAME `
             --notes "Windows: install with Scoop (see README). macOS: brew upgrade claude-api-cost."
           Write-Host "Commit this as bucket/claude-api-cost.json:"
           Get-Content dist/claude-api-cost.json

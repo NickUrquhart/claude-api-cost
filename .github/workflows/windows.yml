@@ -126,7 +126,7 @@ jobs:
           python -m pytest -q tests
 
   scoop:
-    # Install with Scoop from a locally served release zip, then use and remove it for real.
+    # Install with Scoop from the release zip on disk, then use and remove it for real.
     runs-on: windows-latest
     env:
       DATA: ${{ github.workspace }}\..\never-used
@@ -144,9 +144,14 @@ jobs:
           $t = 'tray/target'
           $ver = (Select-String -Path claude_api_cost/__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
           python packaging/windows/build.py --tray-x64 "$t/x86_64-pc-windows-msvc/release/claude-api-cost-tray.exe" `
-            --tray-arm64 "$t/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe" --out dist `
-            --url "http://127.0.0.1:8765/claude-api-cost-$ver-windows.zip"
-          Get-Content dist/claude-api-cost.json
+            --tray-arm64 "$t/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe" --out dist
+          # Install from the zip on disk, exactly as the README's "From a release zip" does.
+          Set-Location dist
+          $zip = Get-Item claude-api-cost-*-windows.zip
+          $m = Get-Content claude-api-cost.json -Raw | ConvertFrom-Json
+          $m.url = ([Uri]$zip.FullName).AbsoluteUri
+          $m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost-local.json
+          Get-Content claude-api-cost-local.json
 
       - name: Install Scoop
         shell: pwsh
@@ -159,9 +164,7 @@ jobs:
       - name: Install claude-api-cost with Scoop
         shell: pwsh
         run: |
-          Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1' -WorkingDirectory dist -WindowStyle Hidden
-          Start-Sleep 2
-          scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          scoop install (Resolve-Path dist/claude-api-cost-local.json).Path
           claude-api-cost --version
           if ($LASTEXITCODE -ne 0) { throw "--version exit code $LASTEXITCODE" }
           claude-api-cost no-such-command 2>$null
@@ -220,7 +223,7 @@ jobs:
         shell: pwsh
         run: |
           . packaging/windows/ci-checks.ps1
-          scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          scoop install (Resolve-Path dist/claude-api-cost-local.json).Path
           claude-api-cost start
           Start-Sleep 8
           Assert-Installed
@@ -234,7 +237,7 @@ jobs:
         shell: pwsh
         run: |
           . packaging/windows/ci-checks.ps1
-          scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          scoop install (Resolve-Path dist/claude-api-cost-local.json).Path
           claude-api-cost start
           Start-Sleep 8
           # As if the program had been gone for longer than the grace period:
