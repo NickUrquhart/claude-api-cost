@@ -139,8 +139,8 @@ into one folder, then in PowerShell, in that folder:
 $zip = Get-Item claude-api-cost-*-windows.zip
 $m = Get-Content claude-api-cost.json -Raw | ConvertFrom-Json
 $m.url = ([Uri]$zip.FullName).AbsoluteUri      # install from this file on disk
-$m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost-local.json
-scoop install .\claude-api-cost-local.json     # checks the zip against the manifest's hash first
+$m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost.json   # keep the name: Scoop names the app after it
+scoop install .\claude-api-cost.json           # checks the zip against the manifest's hash first
 claude-api-cost start
 ```
 

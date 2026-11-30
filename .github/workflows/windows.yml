@@ -150,8 +150,9 @@ jobs:
           $zip = Get-Item claude-api-cost-*-windows.zip
           $m = Get-Content claude-api-cost.json -Raw | ConvertFrom-Json
           $m.url = ([Uri]$zip.FullName).AbsoluteUri
-          $m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost-local.json
-          Get-Content claude-api-cost-local.json
+          # Scoop names the app after the manifest's file name, so it stays claude-api-cost.json.
+          $m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost.json
+          Get-Content claude-api-cost.json
 
       - name: Install Scoop
         shell: pwsh
@@ -164,7 +165,7 @@ jobs:
       - name: Install claude-api-cost with Scoop
         shell: pwsh
         run: |
-          scoop install (Resolve-Path dist/claude-api-cost-local.json).Path
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost --version
           if ($LASTEXITCODE -ne 0) { throw "--version exit code $LASTEXITCODE" }
           claude-api-cost no-such-command 2>$null
@@ -223,7 +224,7 @@ jobs:
         shell: pwsh
         run: |
           . packaging/windows/ci-checks.ps1
-          scoop install (Resolve-Path dist/claude-api-cost-local.json).Path
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
           Start-Sleep 8
           Assert-Installed
@@ -237,7 +238,7 @@ jobs:
         shell: pwsh
         run: |
           . packaging/windows/ci-checks.ps1
-          scoop install (Resolve-Path dist/claude-api-cost-local.json).Path
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
           Start-Sleep 8
           # As if the program had been gone for longer than the grace period:
