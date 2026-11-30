@@ -3,6 +3,7 @@ name = "claude-api-cost-tray"
 version = "0.6.0"
 edition = "2021"
 publish = false
+license = "MIT"
 description = "Windows notification-area icon for claude-api-cost. Runs in an AppContainer sandbox: no network, read-only access to its data folder."
 
 [[bin]]

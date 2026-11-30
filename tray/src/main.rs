@@ -10,6 +10,8 @@
 //! opens the report when you click "Open Report"; that is all the helper does.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// Off Windows only the tests use the shared code.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 mod frame;
 mod json;

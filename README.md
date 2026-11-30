@@ -131,6 +131,21 @@ behind the **^** arrow; to keep it in view, turn it on under Settings › Person
 
 Update with `scoop update claude-api-cost`; the tray restarts itself on the new version.
 
+**From a release zip** (no bucket, e.g. while the repository is private): download
+`claude-api-cost-<version>-windows.zip` and `claude-api-cost-local.json` from the
+release into one folder, then in PowerShell, in that folder:
+
+```powershell
+scoop install main/python
+$web = Start-Process "$(scoop prefix python)\python.exe" '-m http.server 8765 --bind 127.0.0.1' -PassThru -WindowStyle Hidden
+scoop install .\claude-api-cost-local.json   # checks the zip against the hash in the manifest
+Stop-Process $web
+claude-api-cost start
+```
+
+Scoop only installs from a web address, so this serves the folder to this computer
+alone while it installs. Updates then come from installing a newer zip the same way.
+
 **Removing it.** `claude-api-cost uninstall` lists everything and asks once, then
 removes the background job, the tray icon and its sign-in entry, the tray's sandbox,
 the status line setting (only if it is this tool's), the data folder, the program,
@@ -393,6 +408,10 @@ For a firm quote, contact Anthropic sales.
   The background jobs are per-user launchd agents that run the same command. On
   Windows the background job is a per-user scheduled task that stores no password and
   runs only while you are signed in.
+
+## Licence
+
+MIT; see [LICENSE](LICENSE).
 
 ## Development
 

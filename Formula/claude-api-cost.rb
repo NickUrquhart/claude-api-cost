@@ -1,6 +1,7 @@
 class ClaudeApiCost < Formula
   desc "What your Claude usage would cost at API list prices, with a live report"
   homepage "https://github.com/NickUrquhart/claude-api-cost"
+  license "MIT"
   # Private repository: fetched over SSH with your own GitHub key; no token is stored.
   url "git@github.com:NickUrquhart/claude-api-cost.git",
       using:    :git,

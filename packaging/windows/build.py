@@ -71,6 +71,7 @@ def manifest(ver: str, url: str, sha256: str) -> dict:
         "description": "What your Claude usage would cost at Anthropic API prices: a live report, "
                        "a sandboxed tray icon and a Claude Code status line.",
         "homepage": REPO,
+        "license": "MIT",
         "depends": "main/python",
         "url": url,
         "hash": sha256,
@@ -97,6 +98,10 @@ def main() -> int:
     sha = build_zip(a.out / name, a.tray_x64, a.tray_arm64)
     url = a.url or f"{REPO}/releases/download/v{ver}/{name}"
     (a.out / "claude-api-cost.json").write_text(json.dumps(manifest(ver, url, sha), indent=4) + "\n", encoding="utf-8")
+    # For installing from a downloaded zip (e.g. while the repository is private): Scoop
+    # fetches it from a web server on this computer only. See README, "From a release zip".
+    local = manifest(ver, f"http://127.0.0.1:8765/{name}", sha)
+    (a.out / "claude-api-cost-local.json").write_text(json.dumps(local, indent=4) + "\n", encoding="utf-8")
     print(f"{name} sha256 {sha}")
     return 0
 
