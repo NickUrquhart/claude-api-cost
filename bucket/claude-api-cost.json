@@ -1,15 +1,17 @@
 {
-    "version": "0.6.0",
+    "version": "0.6.1",
     "description": "What your Claude usage would cost at Anthropic API prices: a live report, a sandboxed tray icon and a Claude Code status line.",
     "homepage": "https://github.com/NickUrquhart/claude-api-cost",
     "license": "MIT",
     "depends": "main/python",
-    "url": "https://github.com/NickUrquhart/claude-api-cost/releases/download/v0.6.0/claude-api-cost-0.6.0-windows.zip",
-    "hash": "dc08e679bd3cff8145b271ac0a3240e2aa26236df8e04955939b053196ed6c62",
+    "url": "https://github.com/NickUrquhart/claude-api-cost/releases/download/v0.6.1/claude-api-cost-0.6.1-windows.zip",
+    "hash": "182aaa0d6af6b03d431aa765fb1e0e5ff8d9f78287c9168ab8a3b06c10240510",
     "bin": "claude-api-cost.cmd",
     "uninstaller": {
         "script": [
-            "if (Get-PSCallStack | Where-Object { $_.ScriptName -match '(\\\\libexec\\\\scoop-uninstall|\\\\bin\\\\uninstall)\\.ps1$' }) {",
+            "$scoopScripts = @(Get-PSCallStack | ForEach-Object ScriptName | Where-Object {",
+            "    $_ -and $scoopdir -and $_.StartsWith(\"$scoopdir\\\", [StringComparison]::OrdinalIgnoreCase) })",
+            "if ($scoopScripts -match '\\\\(libexec\\\\scoop-uninstall|bin\\\\uninstall)\\.ps1$') {",
             "    $py = Join-Path (appdir 'python' $global) 'current\\python.exe'",
             "    if (Test-Path $py) { & $py -I \"$dir\\run.py\" uninstall --yes --keep-program }",
             "}"
