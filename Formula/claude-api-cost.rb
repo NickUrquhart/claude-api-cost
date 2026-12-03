@@ -5,8 +5,8 @@ class ClaudeApiCost < Formula
   # Private repository: fetched over SSH with your own GitHub key; no token is stored.
   url "git@github.com:NickUrquhart/claude-api-cost.git",
       using:    :git,
-      tag:      "v0.6.1",
-      revision: "32d725bfb5f5e76ad8b361caf9f8f15616e7849f"
+      tag:      "v0.6.2",
+      revision: "5765545ecc494fc0fe2388406555ef291c001780"
   head "git@github.com:NickUrquhart/claude-api-cost.git", using: :git, branch: "main"
 
   depends_on "python@3.15"
