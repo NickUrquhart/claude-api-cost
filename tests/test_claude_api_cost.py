@@ -1161,8 +1161,9 @@ def test_scoop_update_from_release_files(tmp_path, monkeypatch):
 
     def run(cmd, env=None, **kw):
         calls.append(cmd[1:])
-        if cmd[1] == "update":  # what Scoop reads at that moment
+        if cmd[1] == "update":  # what Scoop reads at that moment, and what it then installs
             seen.update(json.loads(target.read_text()))
+            (current / "manifest.json").write_text(json.dumps({"version": seen["version"]}))
         return _completed(cmd)
 
     monkeypatch.setattr(updates, "_run", run)
@@ -1171,6 +1172,12 @@ def test_scoop_update_from_release_files(tmp_path, monkeypatch):
     assert seen["version"] == "99.0.0" and seen["url"] == (source / "claude-api-cost-99.0.0-windows.zip").resolve().as_uri()
     assert not target.parent.exists()  # it made the folder, so it removed it again
     assert (source / "claude-api-cost.json").exists()  # never deletes the files it was given
+
+    # Scoop says it is up to date and installs nothing: that is a failure, not "Updated".
+    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: calls.append(cmd[1:]) or _completed(cmd))
+    (current / "manifest.json").write_text(json.dumps({"version": "98.0.0"}))
+    with pytest.raises(updates.UpdateFailed, match="still has 98.0.0"):
+        updates.update_scoop(install, "99.0.0", source, quiet=True)
 
     (source / "claude-api-cost-99.0.0-windows.zip").rename(source / "claude-api-cost-98.0.0-windows.zip")
     with pytest.raises(updates.UpdateFailed):

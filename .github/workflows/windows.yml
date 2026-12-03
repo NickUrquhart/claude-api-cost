@@ -244,8 +244,13 @@ jobs:
           $m.version = '99.1.0'
           $m | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $next 'claude-api-cost.json')
           Copy-Item (Get-Item dist/claude-api-cost-*-windows.zip).FullName (Join-Path $next 'claude-api-cost-99.1.0-windows.zip')
+          $apps = Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost'
+          Write-Host "install.json before: $(Get-Content "$apps/current/install.json" -Raw)"
           claude-api-cost update --from $next
-          if ($LASTEXITCODE -ne 0) { throw "update failed" }
+          $rc = $LASTEXITCODE
+          Write-Host "install.json after: $(Get-Content "$apps/current/install.json" -Raw)"
+          Write-Host "dist manifest version after: $((Get-Content dist/claude-api-cost.json -Raw | ConvertFrom-Json).version)"
+          if ($rc -ne 0) { throw "update failed" }
           $apps = Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost'
           if (-not (Test-Path "$apps/99.1.0")) { throw "not updated" }
           if (Test-Path "$apps/99.0.0") { throw "the old version was not cleaned up" }

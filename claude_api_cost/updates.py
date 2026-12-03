@@ -214,6 +214,16 @@ def scoop_info(install: dict) -> dict:
     return info if isinstance(info, dict) else {}
 
 
+def installed_version(install: dict) -> str | None:
+    """The version Scoop has installed now (its copy of the manifest)."""
+    p = Path(install["root"]) / "apps" / FORMULA / "current" / "manifest.json"
+    try:
+        v = json.loads(p.read_text(encoding="utf-8-sig")).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return v if isinstance(v, str) else None
+
+
 def _local_manifest(info: dict) -> Path | None:
     url = info.get("url")
     if not isinstance(url, str) or not url.lower().endswith(".json") or "://" in url:
@@ -276,6 +286,10 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
         r = _run([scoop, "update", FORMULA, "--independent"], timeout=INSTALL_TIMEOUT, quiet=quiet)
         if r.returncode != 0:
             raise UpdateFailed(f"scoop update: {_last_line(r)}")
+        installed = installed_version(install)
+        if installed != version:
+            raise UpdateFailed(f"Scoop still has {installed or 'no version'} installed, not {version}"
+                               + (f" (it read the manifest at {target})" if target else ""))
         _run([scoop, "cleanup", FORMULA, "--cache"], timeout=INSTALL_TIMEOUT, quiet=True)
     finally:
         if temp is not None:
