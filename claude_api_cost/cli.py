@@ -357,7 +357,10 @@ def cmd_uninstall(args):
             print(f"Could not remove {p}", file=sys.stderr)
         if problems:
             return 1
-        print("Removed." + (" Nothing is left behind." if hb else ""))
+        if args.keep_data and ddir.exists():
+            print(f"Removed. Your data folder is kept: {ddir}")
+        else:
+            print("Removed." + (" Nothing is left behind." if hb else ""))
     if hb is None:
         manager = "Scoop" if sys.platform == "win32" else "Homebrew"
         print(f"This copy wasn't installed with {manager}; remove the program with: "

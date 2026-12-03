@@ -255,13 +255,15 @@ jobs:
         run: |
           . packaging/windows/ci-checks.ps1
           scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          claude-api-cost init      # writes config.json
           claude-api-cost start
           Assert-Installed
           Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
           # Its `scoop uninstall` step runs the manifest's hook, which must leave the data alone.
           claude-api-cost uninstall --yes --keep-data
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
-          foreach ($f in 'config.json', 'report.html') {
+          Write-Host "data folder after: $(if (Test-Path $Data) { (Get-ChildItem -Force $Data).Name -join ', ' } else { 'gone' })"
+          foreach ($f in 'config.json', 'report.html', 'summary.json') {
             if (-not (Test-Path (Join-Path $Data $f))) { throw "--keep-data lost $f" }
           }
           $left = @()
