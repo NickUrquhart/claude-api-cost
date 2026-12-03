@@ -42,6 +42,15 @@ def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
         AssertionError("a test tried to start the real tray")))
     monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
 
+    from claude_api_cost import updates
+
+    def no_real_update(*a, **kw):
+        raise AssertionError("a test tried to check for or install a real update")
+
+    monkeypatch.setattr(updates, "latest_version", lambda: (_ for _ in ()).throw(updates.CheckFailed("not in tests")))
+    monkeypatch.setattr(updates, "_run", no_real_update)
+    monkeypatch.setattr(updates.urllib.request, "urlopen", no_real_update)
+
 
 class FakeRegistry:
     """Stands in for winreg: one shared in-memory HKEY_CURRENT_USER."""
@@ -816,6 +825,7 @@ def test_refresh_works_like_a_launchd_job_with_minimal_path(tmp_path):
     hist = json.loads(json.dumps(SEED))
     hist["last_checked"] = hist["last_successful_check"] = timeutil.to_iso(timeutil.utcnow())  # no network
     (ddir / "price_history.json").write_text(json.dumps(hist))
+    (ddir / "config.json").write_text(json.dumps({"updates": "off"}))  # no network
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home)}  # what launchd gives a job
     r = subprocess.run([sys.executable, "-I", str(keg / "libexec" / "run.py"), "--data-dir", str(ddir),
                         "refresh", "--force"], env=env, capture_output=True, text=True, timeout=120)
@@ -1074,3 +1084,170 @@ def test_reload_waits_for_the_old_job_and_retries(tmp_path, monkeypatch):
     monkeypatch.setattr(background, "_launchctl", launchctl)
     background._reload(background.MENUBAR_LABEL, tmp_path / "x.plist")
     assert state["bootstraps"] == 2
+
+
+# ------------------------------------------------------------------ new releases
+
+def _completed(cmd, out="", rc=0):
+    return subprocess.CompletedProcess(cmd, rc, out, "")
+
+
+def test_versions_compare_as_numbers():
+    from claude_api_cost import updates
+    assert updates.parse("v0.10.2") == (0, 10, 2) and updates.parse("0.7") is None and updates.parse("v1.2.3-rc1") is None
+    assert updates.newest(["v0.9.9", "v0.10.0", "junk", "v0.6.2"]) == "0.10.0"
+    assert updates.is_newer("0.10.0", "0.9.9") and not updates.is_newer("0.6.2", "0.6.2")
+    assert not updates.is_newer(None) and not updates.is_newer("rubbish")
+
+
+def _tap(tmp_path):
+    prefix = tmp_path / "brew"
+    tap = prefix / "Library" / "Taps" / "nickurquhart" / "homebrew-claude-api-cost"
+    (tap / ".git").mkdir(parents=True)
+    return {"prefix": prefix, "tap": "nickurquhart/claude-api-cost"}, tap
+
+
+def test_check_asks_the_taps_own_remote_with_homebrews_ssh_settings(tmp_path, monkeypatch):
+    from claude_api_cost import updates
+    hb, tap = _tap(tmp_path)
+    (Path.home() / ".homebrew").mkdir()
+    (Path.home() / ".homebrew" / "brew.env").write_text("HOMEBREW_SSH_CONFIG_PATH=/Users/me/.ssh/homebrew-ssh-config\n")
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("HOMEBREW_SSH_CONFIG_PATH", raising=False)
+    calls = []
+    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: calls.append((cmd, env)) or _completed(
+        cmd, "a1\trefs/tags/v0.6.2\nb2\trefs/tags/v0.10.0\nc3\trefs/tags/not-a-version\n"))
+    assert updates.latest_from_tap(hb) == "0.10.0"
+    cmd, env = calls[0]
+    assert cmd[1:] == ["-C", str(tap), "ls-remote", "--tags", "--refs", "origin"]
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes -o ConnectTimeout=20 -F /Users/me/.ssh/homebrew-ssh-config"
+    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: _completed(cmd, rc=128))
+    with pytest.raises(updates.CheckFailed):
+        updates.latest_from_tap(hb)
+
+
+def test_homebrew_update_touches_this_tool_only(tmp_path, monkeypatch):
+    from claude_api_cost import updates
+    hb, tap = _tap(tmp_path)
+    calls = []
+    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: calls.append((cmd, env or {})) or _completed(cmd))
+    updates.update_homebrew(hb, quiet=True)
+    brew = str(hb["prefix"] / "bin" / "brew")
+    assert [c[0][1:] for c in calls] == [["-C", str(tap), "pull", "--ff-only", "-q"],
+                                         ["upgrade", "--formula", "claude-api-cost"], ["cleanup", "claude-api-cost"]]
+    assert calls[1][0][0] == brew
+    for key in ("HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_INSTALL_CLEANUP", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"):
+        assert calls[1][1][key] == "1"
+
+
+def _release(folder, version="99.0.0"):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "claude-api-cost.json").write_text(json.dumps({"version": version, "url": "https://example.invalid/x.zip",
+                                                             "hash": "0" * 64}))
+    (folder / f"claude-api-cost-{version}-windows.zip").write_bytes(b"zip")
+    return folder
+
+
+def test_scoop_update_from_release_files(tmp_path, monkeypatch):
+    from claude_api_cost import updates
+    _w, install, _paths = _scoop(tmp_path)
+    current = tmp_path / "scoop" / "apps" / "claude-api-cost" / "current"
+    current.mkdir(parents=True, exist_ok=True)  # _scoop made it for the program's paths
+    target = tmp_path / "Temp" / "claude-api-cost-release" / "claude-api-cost.json"  # where it was installed from
+    (current / "install.json").write_text(json.dumps({"url": str(target), "architecture": "64bit"}))
+    source = _release(tmp_path / "next")
+    calls, seen = [], {}
+
+    def run(cmd, env=None, **kw):
+        calls.append(cmd[1:])
+        if cmd[1] == "update":  # what Scoop reads at that moment
+            seen.update(json.loads(target.read_text()))
+        return _completed(cmd)
+
+    monkeypatch.setattr(updates, "_run", run)
+    updates.update_scoop(install, "99.0.0", source, quiet=True)
+    assert calls == [["update", "claude-api-cost", "--independent"], ["cleanup", "claude-api-cost", "--cache"]]
+    assert seen["version"] == "99.0.0" and seen["url"] == (source / "claude-api-cost-99.0.0-windows.zip").resolve().as_uri()
+    assert not target.parent.exists()  # it made the folder, so it removed it again
+    assert (source / "claude-api-cost.json").exists()  # never deletes the files it was given
+
+    (source / "claude-api-cost-99.0.0-windows.zip").rename(source / "claude-api-cost-98.0.0-windows.zip")
+    with pytest.raises(updates.UpdateFailed):
+        updates.update_scoop(install, "99.0.0", source, quiet=True)
+
+
+def _refresh_dir(tmp_path, monkeypatch, **cfg):
+    from claude_api_cost import cli
+    proj = _fake_claude_home(tmp_path)
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text(json.dumps({"claude_code_sources": [{"path": str(proj.parent)}], **cfg}))
+    monkeypatch.setattr(pricing, "update_prices", lambda d: ([], []))
+    return cli, ddir
+
+
+def test_refresh_checks_daily_and_tells_the_menu_bar_and_tray(tmp_path, monkeypatch):
+    from claude_api_cost import updates
+    cli, ddir = _refresh_dir(tmp_path, monkeypatch)
+    checks = []
+    monkeypatch.setattr(updates, "latest_version", lambda: checks.append(1) or "99.0.0")
+    assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
+    assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
+    assert len(checks) == 1  # at most once a day
+    s = json.loads((ddir / "summary.json").read_text())
+    assert s["update"] == {"version": "99.0.0", "state": "available"}
+    assert "Update available: 99.0.0. Run: claude-api-cost update" in (ddir / "report.html").read_text()
+    (ddir / "config.json").write_text(json.dumps({"updates": "off"}))
+    assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
+    assert "update" not in json.loads((ddir / "summary.json").read_text())
+
+
+def test_refresh_shows_nothing_when_up_to_date_or_the_check_fails(tmp_path, monkeypatch):
+    from claude_api_cost import __version__, updates
+    cli, ddir = _refresh_dir(tmp_path, monkeypatch)
+    monkeypatch.setattr(updates, "latest_version", lambda: __version__)
+    assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
+    assert "update" not in json.loads((ddir / "summary.json").read_text())
+
+
+def test_auto_update_tries_once_a_day_and_says_when_it_failed(tmp_path, monkeypatch):
+    from claude_api_cost import updates
+    cli, ddir = _refresh_dir(tmp_path, monkeypatch, updates="auto")
+    monkeypatch.setattr(updates, "latest_version", lambda: "99.0.0")
+    tries = []
+
+    def install(version, source=None, quiet=True):
+        tries.append(version)
+        raise updates.UpdateFailed("brew upgrade: no network")
+
+    monkeypatch.setattr(updates, "install", install)
+    assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
+    assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
+    assert tries == ["99.0.0"]
+    assert json.loads((ddir / "summary.json").read_text())["update"] == {"version": "99.0.0", "state": "failed"}
+
+
+def test_update_command(tmp_path, monkeypatch, capsys):
+    from claude_api_cost import __version__, cli, updates
+    monkeypatch.setattr(updates, "latest_version", lambda: "99.0.0")
+    installed = []
+    monkeypatch.setattr(updates, "install", lambda v, source=None, quiet=True: installed.append(v))
+    assert cli.main(["update", "--check"]) == 0 and not installed
+    assert "Update available: 99.0.0" in capsys.readouterr().out
+    assert cli.main(["update"]) == 0 and installed == ["99.0.0"]
+    monkeypatch.setattr(updates, "latest_version", lambda: __version__)
+    assert cli.main(["update"]) == 0 and installed == ["99.0.0"]
+    assert "You have the latest version" in capsys.readouterr().out
+
+
+def test_programs_are_never_found_in_the_current_folder(tmp_path, monkeypatch):
+    from claude_api_cost import updates
+    planted = tmp_path / "here"
+    planted.mkdir()
+    for n in ("gh", "gh.exe"):
+        (planted / n).write_text("x")
+        (planted / n).chmod(0o755)
+    monkeypatch.chdir(planted)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(tmp_path / "empty")]))
+    assert updates.find_gh(None) is None

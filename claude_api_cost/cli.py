@@ -12,7 +12,7 @@ import webbrowser
 from pathlib import Path
 
 from . import (__version__, background, chat_export, claude_code, config, cycles, dashboard, db, limits, pricing,
-               report, uninstall)
+               report, uninstall, updates)
 from .timeutil import parse_ts, to_iso, utcnow
 
 REPORT_NAME = uninstall.REPORT_NAME
@@ -162,6 +162,60 @@ def cmd_report(args):
     return 0
 
 
+def _updates_mode(cfg: dict) -> str:
+    mode = cfg.get("updates")
+    return mode if mode in ("notify", "auto", "off") else "notify"
+
+
+def _check_for_update(con) -> bool:
+    """Record the latest released version. True if the answer changed."""
+    db.set_meta(con, "update_checked", to_iso(utcnow()))
+    try:
+        latest = updates.latest_version()
+    except updates.CheckFailed as exc:
+        db.set_meta(con, "update_error", str(exc)[:300])
+        return False
+    db.set_meta(con, "update_checked_ok", to_iso(utcnow()))
+    db.set_meta(con, "update_error", "")
+    if latest == db.get_meta(con, "update_latest"):
+        return False
+    db.set_meta(con, "update_latest", latest)
+    return True
+
+
+def _auto_update(con) -> bool:
+    """Install a newer release ("updates": "auto"). At most one try a day for each version."""
+    latest = db.get_meta(con, "update_latest")
+    if not updates.is_newer(latest):
+        return False
+    version, _, when = (db.get_meta(con, "update_tried") or "").partition(" ")
+    if version == latest and _hours_since(when or None) < 20:
+        return False
+    db.set_meta(con, "update_tried", f"{latest} {to_iso(utcnow())}")
+    try:
+        updates.install(latest)
+    except Exception as exc:  # never allowed to stop the report from refreshing
+        db.set_meta(con, "update_failed", latest)
+        db.set_meta(con, "update_error", str(exc)[:300])
+    else:
+        db.set_meta(con, "update_failed", "")
+    return True
+
+
+def _update_notice(cfg: dict, con) -> dict | None:
+    """What the menu bar app and tray show about a newer release, if there is one."""
+    latest = db.get_meta(con, "update_latest")
+    if _updates_mode(cfg) == "off" or not updates.is_newer(latest):
+        return None
+    return {"version": latest, "state": "failed" if db.get_meta(con, "update_failed") == latest else "available"}
+
+
+def update_text(notice: dict) -> str:
+    if notice["state"] == "failed":
+        return f"Updating to {notice['version']} didn't work. Run: claude-api-cost update"
+    return f"Update available: {notice['version']}. Run: claude-api-cost update"
+
+
 def _hours_since(iso: str | None) -> float:
     return (utcnow() - parse_ts(iso)).total_seconds() / 3600 if iso else float("inf")
 
@@ -173,11 +227,16 @@ def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
     book = pricing.PriceBook(pricing.load_history(ddir))
     rows = con.execute("SELECT * FROM usage WHERE ts >= ?", (to_iso(wins[-1][0]),)).fetchall()
     day = int(cfg["cycle_start_day"])
+    notice = _update_notice(cfg, con)
+    if notice:
+        notes = [update_text(notice), *notes]
     page = dashboard.render(wins, report.build(rows, book, day, tz), report.build(rows, book, day, tz, by="project"),
                             book, cfg, now, tz, notes, int(cfg["refresh_seconds"]))
     out = ddir / REPORT_NAME
     dashboard.write_atomic(out, page)
     summary = dashboard.current_summary(wins, report.build(rows, book, day, tz), cfg, now)
+    if notice:
+        summary["update"] = notice
     dashboard.write_atomic(ddir / limits.SUMMARY, json.dumps(summary, sort_keys=True) + "\n")
     return out
 
@@ -193,6 +252,11 @@ def _refresh(args) -> int:
         db.set_meta(con, "price_warnings", json.dumps(warnings))
         changed = True
     notes = [f"Prices could not be checked: {w}" for w in json.loads(db.get_meta(con, "price_warnings") or "[]")]
+    # New release: ask at most daily; after a failed check, every 6 hours.
+    mode = _updates_mode(cfg)
+    if mode != "off" and _hours_since(db.get_meta(con, "update_checked_ok")) >= 20 \
+            and _hours_since(db.get_meta(con, "update_checked")) >= 6:
+        changed |= _check_for_update(con)
     # Claude Code: rescan only when a transcript in the kept window has changed.
     since = _windows(cfg)[1][-1][0].timestamp()
     sources = [(p, a) for p, a in config.claude_code_sources(cfg) if p.is_dir()]
@@ -216,6 +280,9 @@ def _refresh(args) -> int:
                 db.set_meta(con, "menubar_app", now_seen)
     except Exception as exc:
         notes.append(f"Background job upkeep failed: {exc}")
+    # Last, because it replaces the program this process is running from.
+    if mode == "auto":
+        changed |= _auto_update(con)
     # Otherwise rewrite every 10 minutes anyway, so the projection and cycle roll-over stay current.
     if not changed and time.time() - out.stat().st_mtime < 600:
         return 0
@@ -238,6 +305,40 @@ def cmd_refresh(args):
         raise
     err.unlink(missing_ok=True)
     return rc
+
+
+def cmd_update(args):
+    """Install the newest release of this tool (only this tool)."""
+    source = Path(args.source).expanduser() if args.source else None
+    try:
+        if source is not None:
+            if sys.platform != "win32":
+                print("--from is for Windows; on macOS run: claude-api-cost update", file=sys.stderr)
+                return 2
+            latest = updates.source_version(source)
+        else:
+            latest = updates.latest_version()
+    except updates.CheckFailed as exc:
+        print(f"Couldn't find out the latest version: {exc}", file=sys.stderr)
+        return 1
+    except updates.UpdateFailed as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if not updates.is_newer(latest):
+        print(f"You have the latest version: {__version__} (latest release: {latest}).")
+        return 0
+    if args.check:
+        print(f"Update available: {latest} (you have {__version__}). Run: claude-api-cost update")
+        return 0
+    print(f"Updating claude-api-cost from {__version__} to {latest} ...", flush=True)
+    try:
+        updates.install(latest, source, quiet=False)
+    except updates.UpdateFailed as exc:
+        print(f"Update failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Updated to {latest}. The background job, the report and the "
+          f"{'tray icon' if sys.platform == 'win32' else 'menu bar app'} switch over within a minute.")
+    return 0
 
 
 def cmd_open(args):
@@ -447,6 +548,11 @@ def main(argv=None) -> int:
     s.add_argument("--keep-data", action="store_true", help="keep the data folder (settings, usage, report)")
     s.add_argument("--keep-program", action="store_true", help=argparse.SUPPRESS)  # used by Scoop's uninstall hook
     s.set_defaults(fn=cmd_uninstall)
+    s = sub.add_parser("update", help="install the newest release of this tool (only this tool)")
+    s.add_argument("--check", action="store_true", help="only say whether there is a newer release")
+    s.add_argument("--from", dest="source", metavar="FOLDER",
+                   help="Windows: install the release files (zip and manifest) already in FOLDER")
+    s.set_defaults(fn=cmd_update)
     sub.add_parser("check-sandbox", help="Windows: prove the tray's sandbox works on this PC") \
         .set_defaults(fn=cmd_check_sandbox)
     s = sub.add_parser("delete-data", help="delete only the data folder, to start afresh")

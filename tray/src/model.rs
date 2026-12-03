@@ -75,6 +75,21 @@ pub struct State {
     pub cycle: Option<String>,
     /// When the report was last written, if that was too long ago (the background job stopped).
     pub stale_since: Option<i64>,
+    /// A newer release, found by the background job's daily check.
+    pub update: Option<Update>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Update {
+    pub version: String,
+    /// The background job tried to install it ("updates": "auto") and that didn't work.
+    pub failed: bool,
+}
+
+/// "1.2.3": three numbers of at most four digits. Anything else is ignored.
+fn version_ok(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 const MAX_EPOCH: f64 = 1e11;
@@ -112,8 +127,20 @@ pub fn state(limits: Option<&Value>, summary: Option<&Value>, now: i64) -> State
         s.cycle = text("cycle");
         s.stale_since = m.get("generated_at").and_then(Value::num).filter(|v| *v > 0.0 && *v < MAX_EPOCH)
             .map(|v| v as i64).filter(|g| now - g > STALE_AFTER);
+        s.update = m.get("update").and_then(|u| {
+            let version = u.get("version").and_then(Value::str).filter(|v| version_ok(v))?.to_string();
+            Some(Update { version, failed: u.get("state").and_then(Value::str) == Some("failed") })
+        });
     }
     s
+}
+
+fn update_text(u: &Update) -> String {
+    if u.failed {
+        format!("Updating to {} didn't work. Run: claude-api-cost update", u.version)
+    } else {
+        format!("Update available: {}. Run: claude-api-cost update", u.version)
+    }
 }
 
 // ------------------------------------------------------------------ dates and numbers
@@ -274,6 +301,9 @@ pub fn tooltip(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> String {
     if let Some(g) = s.stale_since {
         lines.insert(1, format!("Not updated since {}", updated_text(local(g), now)));
     }
+    if let Some(u) = &s.update {
+        lines.push(format!("Update available: {}", u.version));
+    }
     let mut out = String::new();
     for line in lines {
         let next = if out.is_empty() { line } else { format!("{out}\n{line}") };
@@ -328,6 +358,9 @@ pub fn menu(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> Vec<Line> {
     if let Some(g) = s.stale_since {
         out.push(line(format!("Not updated since {}. Run: claude-api-cost start", updated_text(local(g), now)),
                       None, true, true));
+    }
+    if let Some(u) = &s.update {
+        out.push(line(update_text(u), None, true, true));
     }
     out
 }
@@ -436,5 +469,31 @@ mod tests {
         assert_eq!(s.cost, None);
         assert_eq!(s.plan.as_deref(), Some("[31mEvil plan that is far too long to be"));
         assert_eq!(s.cycle, None);
+    }
+
+    #[test]
+    fn a_newer_release_is_shown_in_the_menu() {
+        let (l, _) = files();
+        let m = parse(r#"{"cost": 10, "generated_at": 1764424700, "update": {"version": "0.7.1", "state": "available"}}"#).unwrap();
+        let s = state(Some(&l), Some(&m), NOW);
+        assert_eq!(s.update, Some(Update { version: "0.7.1".into(), failed: false }));
+        let now = Local { year: 2025, month: 11, day: 29, hour: 14, minute: 0 };
+        let lines = menu(&s, now, &|_| now);
+        let last = lines.last().unwrap();
+        assert_eq!(last.text, "Update available: 0.7.1. Run: claude-api-cost update");
+        assert!(last.primary && last.separator_before);
+        // The tooltip's last and least important line: shown when it fits in Windows' 127 characters.
+        assert!(tooltip(&state(None, Some(&m), NOW), now, &|_| now).ends_with("Update available: 0.7.1"));
+        let m = parse(r#"{"update": {"version": "0.7.1", "state": "failed"}}"#).unwrap();
+        assert_eq!(menu(&state(None, Some(&m), NOW), now, &|_| now).last().unwrap().text,
+                   "Updating to 0.7.1 didn't work. Run: claude-api-cost update");
+    }
+
+    #[test]
+    fn an_odd_update_version_is_ignored() {
+        for v in [r#""0.7""#, r#""1.2.3.4""#, r#""1.2.x""#, r#""12345.0.0""#, r#""\u001b[31m1.2.3""#, "7", r#""""#] {
+            let m = parse(&format!(r#"{{"update": {{"version": {v}}}}}"#)).unwrap();
+            assert_eq!(state(None, Some(&m), NOW).update, None, "{v}");
+        }
     }
 }

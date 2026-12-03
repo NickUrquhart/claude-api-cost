@@ -164,6 +164,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let since = timeText(Date(timeIntervalSince1970: generated))
                 menu.addItem(info("⚠︎ Not updated since \(since). Run: claude-api-cost start", primary: true))
             }
+            // A newer release (the background job checks once a day; this app has no network access).
+            if let u = s["update"] as? [String: Any], let v = u["version"] as? String,
+               v.range(of: #"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$"#, options: .regularExpression) != nil {
+                menu.addItem(.separator())
+                let text = (u["state"] as? String) == "failed"
+                    ? "Updating to \(v) didn't work. Run: claude-api-cost update"
+                    : "Update available: \(v). Run: claude-api-cost update"
+                menu.addItem(info("⬆︎ \(text)", primary: true))
+            }
         }
 
         menu.addItem(.separator())

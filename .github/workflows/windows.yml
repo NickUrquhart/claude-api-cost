@@ -228,6 +228,31 @@ jobs:
                      $now.Count -eq 2 -and -not ($now | Where-Object { $before -contains $_ }) } 'the tray to restart on the new build' 120
           Get-ChildItem $Data | Format-Table Name, Length
 
+      - name: claude-api-cost update checks this repository and installs a newer release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}   # read-only (contents: read); gh never prints it
+        run: |
+          . packaging/windows/ci-checks.ps1
+          # The real check, with gh, against this repository's releases.
+          claude-api-cost update --check
+          if ($LASTEXITCODE -ne 0) { throw "the update check failed" }
+          # A newer release from files on disk: the same zip under a higher version.
+          $next = Join-Path $env:RUNNER_TEMP 'next-release'
+          New-Item -ItemType Directory -Force $next | Out-Null
+          $m = Get-Content dist/claude-api-cost.json -Raw | ConvertFrom-Json
+          $m.version = '99.1.0'
+          $m | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $next 'claude-api-cost.json')
+          Copy-Item (Get-Item dist/claude-api-cost-*-windows.zip).FullName (Join-Path $next 'claude-api-cost-99.1.0-windows.zip')
+          claude-api-cost update --from $next
+          if ($LASTEXITCODE -ne 0) { throw "update failed" }
+          $apps = Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost'
+          if (-not (Test-Path "$apps/99.1.0")) { throw "not updated" }
+          if (Test-Path "$apps/99.0.0") { throw "the old version was not cleaned up" }
+          Assert-Installed
+          if (-not (Test-Path (Join-Path $Data 'report.html'))) { throw "the data folder was lost" }
+          Write-Host 'update: newer release installed, old version cleaned up, everything in place'
+
       - name: scoop uninstall removes everything
         shell: pwsh
         run: |

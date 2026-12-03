@@ -57,6 +57,10 @@ DEFAULT_CONFIG = {
         "plan": None,
         "usd_per_month": None,
     },
+    # New releases, checked once a day against this tool's own repository: "notify" (the menu
+    # bar / tray says so; you run `claude-api-cost update`), "auto" (the background job installs
+    # them: this tool only), or "off" (never check).
+    "updates": "notify",
 }
 
 PLAN_NAMES = {

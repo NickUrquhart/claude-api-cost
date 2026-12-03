@@ -75,9 +75,10 @@ Everything the tool uses lives in these places, all managed for you:
 | Menu bar app's sandbox | `~/Library/Containers/local.claude-api-cost.menubar` (created by macOS) |
 | Status line | the `statusLine` entry in Claude Code's `settings.json` |
 
-`claude-api-cost stop` turns the jobs, menu bar app and status line off again. Update
-with `brew upgrade claude-api-cost`: the background job restarts the menu bar app on
-the new version by itself.
+`claude-api-cost stop` turns the jobs, menu bar app and status line off again. When a
+new version is out, the menu bar says so; install it with `claude-api-cost update` (see
+[Updates](#updates)). The background job restarts the menu bar app on the new version
+by itself.
 
 ### Removing it
 
@@ -129,7 +130,9 @@ behind the **^** arrow; to keep it in view, turn it on under Settings › Person
 | Tray's sandbox | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` (created by Windows) |
 | Status line | the `statusLine` entry in Claude Code's `settings.json` |
 
-Update with `scoop update claude-api-cost`; the tray restarts itself on the new version.
+When a new version is out, the tray's menu says so; install it with
+`claude-api-cost update` (see [Updates](#updates)). The tray restarts itself on the new
+version.
 
 **From a release zip** (no bucket, e.g. while the repository is private): download
 `claude-api-cost-<version>-windows.zip` and `claude-api-cost.json` from the release
@@ -144,9 +147,9 @@ scoop install (Resolve-Path claude-api-cost.json).Path   # checks the zip agains
 claude-api-cost start
 ```
 
-To update, download the newer release's two files into the same folder, run the same
-lines up to `Set-Content`, then `scoop update claude-api-cost`: Scoop reads the manifest
-from where it was installed from.
+`claude-api-cost update` installs newer releases the same way, with the GitHub CLI
+(`scoop install gh`, then `gh auth login`): it downloads the two files to a temporary
+folder, writes the manifest where Scoop remembers it and runs `scoop update`.
 
 **Removing it.** `claude-api-cost uninstall` lists everything and asks once, then
 removes the background job, the tray icon and its sign-in entry, the tray's sandbox,
@@ -192,7 +195,8 @@ The data folder is:
   "default_account": "work",
   "chat_default_model": "claude-sonnet-5-5",
   "enterprise": { "seats": 20, "usage_multiplier": 1.0 },
-  "subscription": { "plan": "Claude Pro", "usd_per_month": 20 }
+  "subscription": { "plan": "Claude Pro", "usd_per_month": 20 },
+  "updates": "notify"
 }
 ```
 
@@ -216,6 +220,9 @@ The data folder is:
   value of your usage. `init` fills in `plan` from the account Claude Code is
   logged in with; set `usd_per_month` yourself (e.g. `20` for Pro billed monthly,
   `17` for Pro billed annually). Leave it `null` to hide the comparison.
+* `updates`: `"notify"` (default) shows new releases in the menu bar or tray and the
+  report; `"auto"` has the background job install them; `"off"` never checks. See
+  [Updates](#updates).
 
 ## Live report
 
@@ -314,6 +321,34 @@ report, copy one machine's `usage.sqlite` to the other and run
 `claude-api-cost merge-db /path/to/other/usage.sqlite`. Records are de-duplicated,
 so repeated merges are safe.
 
+## Updates
+
+Once a day the background job asks this tool's own repository whether there is a newer
+release, using access your computer already has. No token or key is stored or read by
+the tool:
+
+* **macOS:** the Homebrew tap's own git remote, over SSH with your key (and Homebrew's
+  SSH settings, `HOMEBREW_SSH_CONFIG_PATH`, if you set them).
+* **Windows:** the GitHub CLI's sign-in, which it keeps in Windows Credential Manager.
+* **Either,** once the repository is public: GitHub's public API, without signing in.
+
+If there is one, the menu bar app or tray menu shows *Update available: X. Run:
+claude-api-cost update*, and so does the report. `claude-api-cost update --check` asks
+straight away.
+
+`claude-api-cost update` installs it, touching this tool only:
+
+* **macOS:** pulls this tap only (`HOMEBREW_NO_AUTO_UPDATE`), upgrades this formula only
+  (no other formula is upgraded or cleaned up), then removes its previous version.
+* **Windows:** downloads this release only and runs `scoop update claude-api-cost`, then
+  removes its previous version and cached download. (Like any `scoop update <app>`, Scoop
+  also refreshes its own bucket lists if they are more than three hours old; it installs
+  nothing else.)
+
+With `"updates": "auto"` in `config.json` the background job does this itself, at most
+once a day per version. If that fails, the menu says so and you can run the command to
+see why.
+
 ## Claude.ai chat usage (estimate)
 
 1. Export your data: claude.ai → **Settings → Privacy → Export data**. A link arrives
@@ -383,8 +418,10 @@ For a firm quote, contact Anthropic sales.
   in it `0600` (on Windows it is in your own `AppData\Local`, which only you and
   administrators can open, and the sandboxed tray reader may read but not change it).
 * **What leaves your computer:** a daily download of Anthropic's two public pricing
-  pages over HTTPS, with no identifying details. Chat import sends the text of your
-  exported chats to Anthropic's token-counting endpoint; nothing else is sent.
+  pages over HTTPS, with no identifying details, and a daily question to GitHub for this
+  tool's newest version (see [Updates](#updates); `"updates": "off"` stops it). Chat
+  import sends the text of your exported chats to Anthropic's token-counting endpoint;
+  nothing else is sent.
 * **The report is inert.** It runs no JavaScript and loads nothing from the network
   (a Content-Security-Policy blocks both), and every name taken from your data
   (project folders, model ids) is escaped.
@@ -429,7 +466,7 @@ python -m pytest
    then tag and push: `git tag v0.3.0 && git push origin main v0.3.0`.
 2. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to
    its commit (`git rev-parse v0.3.0^{commit}`), then commit and push.
-3. `brew update && brew upgrade claude-api-cost`.
+3. `claude-api-cost update` on each computer (or wait for the daily check to say so).
 4. Windows: the `release` workflow builds the zip for a pushed tag and attaches it to
    the GitHub release; copy the `hash` it prints into `bucket/claude-api-cost.json`
    (with the new `version` and `url`), then commit and push.
