@@ -1155,7 +1155,7 @@ def test_scoop_update_from_release_files(tmp_path, monkeypatch):
     current = tmp_path / "scoop" / "apps" / "claude-api-cost" / "current"
     current.mkdir(parents=True, exist_ok=True)  # _scoop made it for the program's paths
     target = tmp_path / "Temp" / "claude-api-cost-release" / "claude-api-cost.json"  # where it was installed from
-    (current / "install.json").write_text(json.dumps({"url": str(target), "architecture": "64bit"}))
+    (current / "scoop-install.json").write_text(json.dumps({"url": str(target), "architecture": "64bit"}))
     source = _release(tmp_path / "next")
     calls, seen = [], {}
 

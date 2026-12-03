@@ -204,14 +204,16 @@ def latest_from_api() -> str:
 
 
 def scoop_info(install: dict) -> dict:
-    """Scoop's install.json for the current version: has "url" (the manifest file) for an install
-    from a manifest on disk, or "bucket" for an install from a bucket."""
-    p = Path(install["root"]) / "apps" / FORMULA / "current" / "install.json"
-    try:
-        info = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return info if isinstance(info, dict) else {}
+    """Scoop's record of the current install (scoop-install.json; install.json in older Scoop):
+    "url" (the manifest file) for an install from a manifest on disk, or "bucket"."""
+    current = Path(install["root"]) / "apps" / FORMULA / "current"
+    for name in ("scoop-install.json", "install.json"):
+        try:
+            info = json.loads((current / name).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        return info if isinstance(info, dict) else {}
+    return {}
 
 
 def installed_version(install: dict) -> str | None:
