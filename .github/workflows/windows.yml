@@ -250,6 +250,31 @@ jobs:
           if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost')) { throw "program still there" }
           if (Get-ChildItem (Join-Path $env:USERPROFILE 'scoop/cache') -Filter 'claude-api-cost#*' -ErrorAction SilentlyContinue) { throw "cached download still there" }
 
+      - name: claude-api-cost uninstall --keep-data keeps only the data
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          claude-api-cost start
+          Assert-Installed
+          Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
+          # Its `scoop uninstall` step runs the manifest's hook, which must leave the data alone.
+          claude-api-cost uninstall --yes --keep-data
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
+          foreach ($f in 'config.json', 'report.html') {
+            if (-not (Test-Path (Join-Path $Data $f))) { throw "--keep-data lost $f" }
+          }
+          $left = @()
+          if (Test-Task) { $left += 'scheduled task' }
+          if (Get-RunEntry) { $left += 'sign-in entry' }
+          if ((Get-Tray).Count) { $left += 'tray processes' }
+          if (Test-OurStatusLine) { $left += 'status line setting' }
+          if (Test-SandboxProfile) { $left += 'sandbox profile' }
+          if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost')) { $left += 'program' }
+          if ($left) { throw "left behind: $($left -join '; ')" }
+          Write-Host 'keep-data: data folder kept, everything else removed'
+          Remove-Item -Recurse -Force $Data
+
       - name: Self-cleaning when the program disappears some other way
         shell: pwsh
         run: |

@@ -140,17 +140,20 @@ $zip = Get-Item claude-api-cost-*-windows.zip
 $m = Get-Content claude-api-cost.json -Raw | ConvertFrom-Json
 $m.url = ([Uri]$zip.FullName).AbsoluteUri      # install from this file on disk
 $m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost.json   # keep the name: Scoop names the app after it
-scoop install .\claude-api-cost.json           # checks the zip against the manifest's hash first
+scoop install (Resolve-Path claude-api-cost.json).Path   # checks the zip against the manifest's hash first
 claude-api-cost start
 ```
 
-Updates come from installing a newer release the same way.
+To update, download the newer release's two files into the same folder, run the same
+lines up to `Set-Content`, then `scoop update claude-api-cost`: Scoop reads the manifest
+from where it was installed from.
 
 **Removing it.** `claude-api-cost uninstall` lists everything and asks once, then
 removes the background job, the tray icon and its sign-in entry, the tray's sandbox,
 the status line setting (only if it is this tool's), the data folder, the program,
-Scoop's cached download and the bucket. **`scoop uninstall claude-api-cost` does the
-same** (except the bucket and cache, which belong to Scoop), straight away: Scoop runs
+Scoop's cached download and the bucket (`--keep-data` keeps your settings and report).
+**`scoop uninstall claude-api-cost` does the same** (except the bucket and cache, which
+belong to Scoop), straight away: Scoop runs
 the clean-up as it removes the program. If the program disappears any other way, the
 background job notices and cleans up after 10 minutes, as on macOS. Scoop's Python
 stays installed; remove it with `scoop uninstall python` if nothing else needs it.

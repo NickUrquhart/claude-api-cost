@@ -1,6 +1,8 @@
 import json
-import sys
+import os
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -1028,6 +1030,27 @@ def test_windows_uninstall_plan(tmp_path, monkeypatch):
     (ddir / "photo.jpg").write_text("x")
     with pytest.raises(ValueError):
         uninstall.windows_plan(ddir, install=install)
+
+
+def test_own_uninstall_tells_scoops_hook_to_stand_back(tmp_path, monkeypatch):
+    """uninstall --keep-data runs `scoop uninstall`; the manifest's hook must not then delete the data."""
+    import importlib.util
+    from claude_api_cost import uninstall
+    _w, install, paths = _scoop(tmp_path)
+    calls = []
+    monkeypatch.setattr(uninstall.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw))
+                        or subprocess.CompletedProcess(cmd, 0, "", ""))
+    uninstall._scoop_step(install, "uninstall", "claude-api-cost")()
+    cmd, kw = calls[0]
+    assert cmd == [str(paths["scoop"]), "uninstall", "claude-api-cost"]
+    assert kw["env"][uninstall.OWN_UNINSTALL_ENV] == "1"
+    assert os.environ.get(uninstall.OWN_UNINSTALL_ENV) is None  # only for that one child process
+    spec = importlib.util.spec_from_file_location("build", Path(__file__).resolve().parents[1] / "packaging" / "windows" / "build.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    hook = "\n".join(build.manifest("1.0.0", "https://example.invalid/x.zip", "0" * 64)["uninstaller"]["script"])
+    assert build.OWN_UNINSTALL_ENV == uninstall.OWN_UNINSTALL_ENV
+    assert f"if (-not $env:{uninstall.OWN_UNINSTALL_ENV} -and" in hook
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd")

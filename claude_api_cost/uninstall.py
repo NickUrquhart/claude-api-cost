@@ -157,13 +157,19 @@ def run(steps) -> list[str]:
 
 # ------------------------------------------------------------------ Windows (Scoop)
 
+# Set while this tool's own uninstall runs Scoop. The manifest's uninstaller hook then does
+# nothing: the uninstall has already removed what it was asked to (and kept the data folder
+# with --keep-data), so the hook must not clean up again.
+OWN_UNINSTALL_ENV = "CLAUDE_API_COST_OWN_UNINSTALL"
+
+
 def _scoop_step(install: dict, *args: str, ok_if: tuple[str, ...] = ()):
     from . import windows
 
     def run():
         scoop = windows.program_paths(install)["scoop"]
         r = subprocess.run([str(scoop), *args], capture_output=True, text=True, timeout=900,
-                           creationflags=windows.NO_WINDOW)
+                           creationflags=windows.NO_WINDOW, env={**os.environ, OWN_UNINSTALL_ENV: "1"})
         text = (r.stdout + r.stderr).strip()
         if r.returncode != 0 and not any(s in text for s in ok_if):
             raise RuntimeError(f"scoop {' '.join(args)}: {text.splitlines()[-1] if text else r.returncode}")

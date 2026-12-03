@@ -57,11 +57,15 @@ def build_zip(dest: Path, tray_x64: Path, tray_arm64: Path) -> str:
 # uninstall (scoop uninstall, or removing Scoop itself) cleans up straight away: that is when
 # one of Scoop's own uninstall scripts, under Scoop's own folder, is running. After an update
 # nothing is touched. If this check ever misses, the background job's own self-cleaning still
-# removes everything within about 10 minutes.
+# removes everything within about 10 minutes. When `claude-api-cost uninstall` itself runs
+# `scoop uninstall`, it has already done the clean-up it was asked for (perhaps keeping the
+# data folder), so the hook stands back: uninstall.OWN_UNINSTALL_ENV is set.
+OWN_UNINSTALL_ENV = "CLAUDE_API_COST_OWN_UNINSTALL"
 UNINSTALLER = [
     "$scoopScripts = @(Get-PSCallStack | ForEach-Object ScriptName | Where-Object {",
     "    $_ -and $scoopdir -and $_.StartsWith(\"$scoopdir\\\", [StringComparison]::OrdinalIgnoreCase) })",
-    "if ($scoopScripts -match '\\\\(libexec\\\\scoop-uninstall|bin\\\\uninstall)\\.ps1$') {",
+    f"if (-not $env:{OWN_UNINSTALL_ENV} -and",
+    "    $scoopScripts -match '\\\\(libexec\\\\scoop-uninstall|bin\\\\uninstall)\\.ps1$') {",
     "    $py = Join-Path (appdir 'python' $global) 'current\\python.exe'",
     "    if (Test-Path $py) { & $py -I \"$dir\\run.py\" uninstall --yes --keep-program }",
     "}",
