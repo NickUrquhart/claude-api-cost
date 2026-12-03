@@ -1258,3 +1258,20 @@ def test_programs_are_never_found_in_the_current_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(planted)
     monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(tmp_path / "empty")]))
     assert updates.find_gh(None) is None
+
+
+def test_scoops_install_record_is_checked(tmp_path):
+    from claude_api_cost import updates, windows
+    d = tmp_path / "v"
+    d.mkdir()
+    for bucket in ("../../evil", "a/b", "..", "ok bucket", 5):
+        (d / "scoop-install.json").write_text(json.dumps({"bucket": bucket}))
+        assert windows.install_record(d)["bucket"] is None, bucket
+    (d / "scoop-install.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"bucket": "claude-api-cost"}).encode())
+    assert windows.install_record(d)["bucket"] == "claude-api-cost"  # a BOM is fine
+    for url, ok in [("C:\\Users\\me\\Downloads\\claude-api-cost.json", sys.platform == "win32"),
+                    ("/home/me/claude-api-cost.json", sys.platform != "win32"),
+                    ("\\\\server\\share\\claude-api-cost.json", False), ("//server/share/claude-api-cost.json", False),
+                    ("https://example.com/claude-api-cost.json", False), ("relative/claude-api-cost.json", False),
+                    ("/tmp/other.json", False), ("/tmp/../etc/claude-api-cost.json", False)]:
+        assert (updates._local_manifest({"url": url}) is not None) == ok, url

@@ -1,292 +1,154 @@
 # Claude API Cost
 
-Works out what your Claude usage would cost at **Anthropic's API list prices**, per
-**billing cycle**, and compares it with what you pay for your Pro, Max or Team plan.
-It counts the tokens of every request, prices each one with a dated price history (so a
-mid-cycle price change applies from the moment it took effect), and also estimates
-the cost on a **Claude Enterprise** plan (seat price + usage at API rates).
+Shows what your Claude usage would cost at **Anthropic's API list prices**, each
+**billing cycle**, next to what you actually pay for Pro, Max or Team. It also estimates
+what the same usage would cost on a **Claude Enterprise** plan (seat price plus usage at
+API rates).
 
-Runs on macOS, Windows and Linux. Needs Python 3.10+; no other dependencies,
-except the Anthropic SDK for the optional Claude.ai chat estimate.
+What you get:
 
-## What is tracked, and how accurately
+- **A live report** in your browser: this cycle's cost and projection, the comparison
+  with your plan, a daily chart, and tables per model and per project.
+- **Your usage limits at a glance:** the 5-hour and weekly limits in the macOS menu bar
+  or the Windows tray, coloured green, yellow, orange or red as you use them up.
+- **Claude Code's status line**, showing the model, how much context is used, both limits
+  and this cycle's cost.
 
-| Source | How | Accuracy |
-|---|---|---|
-| **Claude Code** (CLI, VS Code / JetBrains extensions, Claude Code in the desktop app) | Reads the transcripts Claude Code saves locally (`~/.claude/projects/**/*.jsonl`). Every API response records its model and exact usage: input, 5-minute and 1-hour cache writes, cache reads, output (thinking included), web searches, fast mode, US-only inference. Advisor-tool sub-calls (`usage.iterations`), which the top-level usage leaves out, are counted at the advisor model's price. | **Exact** token counts, as reported by the API. |
-| **Claude.ai chat** (web, desktop app, mobile) | Imports your account data export and counts the text with Anthropic's free token-counting endpoint. | **Estimate.** Anthropic doesn't show chat token counts anywhere. See [limits](#limits-of-the-chat-estimate). |
-| Direct API usage | Not included (you said you don't use it). | – |
-
-Costs are **API list prices**. They are what the usage *would* cost on the API or on
-Enterprise; they are **not** what you pay on Pro or Team, which are flat seat prices.
-
-## Pricing: where it comes from and how changes are handled
-
-* Token prices: <https://platform.claude.com/docs/en/about-claude/pricing.md>
-  (all models, cache writes and reads, fast mode, the Haiku 5.5 long-prompt tier,
-  the 1.1x US-only inference multiplier, and web search at $10 per 1,000 searches).
-* Enterprise seat price and minimum: <https://claude.com/pricing>
-  (on 27 Nov 2026: *"Seat price + usage at API rates – US$20/seat/month, billed
-  annually, 20 seat minimum"*).
-
-There's no official pricing API, so `update-prices` downloads these pages and parses
-them. Your prices live in `price_history.json`, where **every price has an
-`effective_from` date**:
-
-* A price that differs from the last one stored is **added as a new entry** dated at
-  the moment the change was detected. The old entry stays. Every request is costed
-  at the price in effect at its timestamp, and the report lists the changes that
-  happened during each cycle.
-* If Anthropic announces a different effective date, edit that entry's
-  `effective_from` in `price_history.json` and re-run `report`. Costs are always
-  recalculated from the stored tokens.
-* If a page can't be fetched, or its layout no longer matches what the parser
-  expects, **nothing is changed** and you get a warning. Prices are never guessed.
-* The tool ships with prices taken from those pages on 2026-11-27.
-* Models that aren't on the pricing page show as `unpriced`: their tokens are listed
-  but given no cost.
-
-Run `update-prices` at least daily (the `run` command does it for you), so a change
-is detected close to when it happens.
+It reads the transcripts Claude Code saves on your computer. It never needs a password,
+cookie or API key, and it keeps token counts only, never your conversations.
 
 ## Install
 
-### macOS (Homebrew)
+### Ask your AI assistant (easiest)
+
+Paste this into Claude Code, Codex, Cursor, GitHub Copilot or a similar tool on the
+computer you want it on:
+
+> Install claude-api-cost on this computer by following INSTALL-WITH-AI.md in the GitHub
+> repository NickUrquhart/claude-api-cost. The repository may be private: read it with
+> `gh` if that is signed in, or over SSH with git.
+
+[INSTALL-WITH-AI.md](INSTALL-WITH-AI.md) tells the assistant how to:
+- check that the computer can reach the repository;
+- install it the same way as below;
+- ask you for your plan, its price and the day your billing cycle starts;
+- start it and check that it works.
+
+It never uses administrator rights and never shows secrets.
+
+### macOS 13 or later (Homebrew)
 
 ```bash
 brew tap nickurquhart/claude-api-cost git@github.com:NickUrquhart/claude-api-cost.git
 brew trust --formula nickurquhart/claude-api-cost/claude-api-cost
 brew install claude-api-cost
-claude-api-cost start    # live report, menu bar app, Claude Code status line
+claude-api-cost init     # shows the plan it detected; then set your price (see Configure)
+claude-api-cost start    # live report, menu bar item, Claude Code status line
 claude-api-cost open     # open the report
 ```
 
-The repository is private, so Homebrew fetches it over SSH with your own GitHub key;
-no token is stored. Homebrew only installs third-party formulae you have trusted,
-hence the `brew trust` line.
+The repository is private, so Homebrew fetches it over SSH with a GitHub key that has
+access to it. No token is stored. Homebrew only installs third-party formulae you have
+trusted, hence the `brew trust` line. To give a computer read-only access to this
+repository alone, see the deploy key steps in
+[docs/ai-install/macos.md](docs/ai-install/macos.md).
 
-Everything the tool uses lives in these places, all managed for you:
+### Windows 10 or 11 (Scoop)
 
-| What | Where |
-|---|---|
-| The program and menu bar app | `$(brew --prefix)/opt/claude-api-cost` (Homebrew's folder) |
-| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` |
-| Background jobs | `~/Library/LaunchAgents/local.claude-api-cost.refresh.plist` and `…menubar.plist` |
-| Menu bar app's sandbox | `~/Library/Containers/local.claude-api-cost.menubar` (created by macOS) |
-| Status line | the `statusLine` entry in Claude Code's `settings.json` |
-
-`claude-api-cost stop` turns the jobs, menu bar app and status line off again. When a
-new version is out, the menu bar says so; install it with `claude-api-cost update` (see
-[Updates](#updates)). The background job restarts the menu bar app on the new version
-by itself.
-
-### Removing it
-
-```bash
-claude-api-cost uninstall
-```
-
-One command removes everything it put on your Mac, after listing it and asking once:
-the background jobs, the menu bar app (its login item and sandbox folder), the Claude
-Code status line setting, the data folder, the program, Homebrew's cached download and
-install log for it, the trust entry and the tap. Use `--keep-data` to keep your
-settings and report. Claude Code's own files are only ever read and are left alone.
-
-**If you use `brew uninstall` instead,** the tool cleans up after itself. Homebrew
-can't run anything when it uninstalls a formula, so each background job checks, every
-time it runs, that the program is still there. Once it has been gone for 10 minutes,
-the job removes the status line setting (only if it is this tool's), both jobs, the
-menu bar app's sandbox folder and the data folder, then itself. The wait means
-`brew upgrade` and `brew reinstall`, which remove the program for a moment, never set
-it off. Only Homebrew's own cache, trust entry and tap remain; remove those with
-`brew untrust --formula nickurquhart/claude-api-cost/claude-api-cost` and
-`brew untap nickurquhart/claude-api-cost`.
-
-The data folder is only ever deleted if it holds nothing but the tool's own files.
-`claude-api-cost delete-data` deletes just that folder, to start afresh.
-
-### Windows (Scoop)
-
-[Scoop](https://scoop.sh) installs programs for you only, without administrator rights,
-and keeps them in one folder.
+[Scoop](https://scoop.sh) installs programs for you only, with no administrator rights,
+and keeps them in one folder. While the repository is private, downloads go through the
+[GitHub CLI](https://cli.github.com) (`scoop install gh`, then `gh auth login`). It keeps
+its sign-in in Windows Credential Manager.
 
 ```powershell
-scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost
-scoop install claude-api-cost
-claude-api-cost start    # live report, tray icon, Claude Code status line
-claude-api-cost open     # open the report
-```
-
-Scoop installs its own Python alongside (`main/python`). Windows 11 puts new tray icons
-behind the **^** arrow; to keep it in view, turn it on under Settings › Personalisation
-› Taskbar › Other system tray icons (it is listed as `claude-api-cost-tray.exe`).
-
-| What | Where |
-|---|---|
-| The program | `~\scoop\apps\claude-api-cost` (Scoop's folder) |
-| Settings, usage data, report, the tray program | `%LOCALAPPDATA%\claude-api-cost` |
-| Background job | Task Scheduler: `claude-api-cost refresh` (every minute, no window) |
-| Tray icon at sign-in | Settings › Apps › Startup: `claude-api-cost` |
-| Tray's sandbox | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` (created by Windows) |
-| Status line | the `statusLine` entry in Claude Code's `settings.json` |
-
-When a new version is out, the tray's menu says so; install it with
-`claude-api-cost update` (see [Updates](#updates)). The tray restarts itself on the new
-version.
-
-**From a release zip** (no bucket, e.g. while the repository is private): download
-`claude-api-cost-<version>-windows.zip` and `claude-api-cost.json` from the release
-into one folder, then in PowerShell, in that folder:
-
-```powershell
-$zip = Get-Item claude-api-cost-*-windows.zip
-$m = Get-Content claude-api-cost.json -Raw | ConvertFrom-Json
-$m.url = ([Uri]$zip.FullName).AbsoluteUri      # install from this file on disk
-$m | ConvertTo-Json -Depth 5 | Set-Content claude-api-cost.json   # keep the name: Scoop names the app after it
-scoop install (Resolve-Path claude-api-cost.json).Path   # checks the zip against the manifest's hash first
-claude-api-cost start
-```
-
-`claude-api-cost update` installs newer releases the same way, with the GitHub CLI
-(`scoop install gh`, then `gh auth login`): it downloads the two files to a temporary
-folder, writes the manifest where Scoop remembers it and runs `scoop update`.
-
-**Removing it.** `claude-api-cost uninstall` lists everything and asks once, then
-removes the background job, the tray icon and its sign-in entry, the tray's sandbox,
-the status line setting (only if it is this tool's), the data folder, the program,
-Scoop's cached download and the bucket (`--keep-data` keeps your settings and report).
-**`scoop uninstall claude-api-cost` does the same** (except the bucket and cache, which
-belong to Scoop), straight away: Scoop runs
-the clean-up as it removes the program. If the program disappears any other way, the
-background job notices and cleans up after 10 minutes, as on macOS. Scoop's Python
-stays installed; remove it with `scoop uninstall python` if nothing else needs it.
-
-### Other systems, or from a checkout
-
-```bash
-python -m pip install .            # Claude Code tracking only
-python -m pip install ".[chat]"    # plus the Claude.ai chat estimate
+$d = Join-Path $env:TEMP 'claude-api-cost-release'    # Scoop remembers this folder; keep it the same
+New-Item -ItemType Directory -Force $d | Out-Null
+gh release download -R NickUrquhart/claude-api-cost -p 'claude-api-cost-*-windows.zip' -p 'claude-api-cost.json' -D $d --clobber
+$zip = Get-Item (Join-Path $d 'claude-api-cost-*-windows.zip')
+$m = Get-Content (Join-Path $d 'claude-api-cost.json') -Raw | ConvertFrom-Json
+$m.url = ([Uri]$zip.FullName).AbsoluteUri    # install from the zip on disk
+$m | ConvertTo-Json -Depth 5 | Set-Content -Encoding ascii (Join-Path $d 'claude-api-cost.json')
+scoop install (Join-Path $d 'claude-api-cost.json')    # checks the zip against the manifest's hash first
+Remove-Item -Recurse -Force $d
 claude-api-cost init
-```
-
-Use a virtual environment or `pipx install .` where the system Python doesn't allow
-`pip install`. On Windows use `py -m pip install .`. If `claude-api-cost` isn't on your
-PATH, use `python -m claude_api_cost <command>`.
-
-The data folder is:
-
-| OS | Data folder |
-|---|---|
-| macOS | `~/Library/Application Support/claude-api-cost` |
-| Windows | `%LOCALAPPDATA%\claude-api-cost` |
-| Linux | `~/.local/share/claude-api-cost` |
-
-(To use another folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir`.)
-
-## Configure (`config.json` in the data folder)
-
-```json
-{
-  "cycle_start_day": 15,
-  "keep_cycles": 2,
-  "refresh_seconds": 60,
-  "timezone": "Europe/London",
-  "claude_code_sources": [],
-  "default_account": "work",
-  "chat_default_model": "claude-sonnet-5-5",
-  "enterprise": { "seats": 20, "usage_multiplier": 1.0 },
-  "subscription": { "plan": "Claude Pro", "usd_per_month": 20 },
-  "updates": "notify"
-}
-```
-
-* `cycle_start_day`: the day of the month your billing cycle starts. In shorter
-  months it falls back to the last day of the month.
-* `timezone`: `"local"` or an IANA name. It decides which cycle a request near
-  midnight belongs to.
-* `claude_code_sources`: leave empty to auto-detect, or list folders with labels,
-  e.g. `[{"path": "~/.claude/projects", "account": "work"}]`.
-* `chat_default_model`: the model assumed for chats when the export doesn't name
-  one. **Set this to the model you mostly chat with**; it affects both token counts
-  and price.
-* `enterprise.seats`: the seat count to estimate with (the 20-seat minimum is
-  applied automatically). `enterprise.usage_multiplier` scales your measured usage
-  (e.g. `25` = "25 people using Claude like me").
-* `keep_cycles`: how many billing cycles to keep and show (the current one
-  included). Older usage is deleted. Default `2`.
-* `refresh_seconds`: how often an open report reloads itself. Default `60` (the
-  background job updates the report every 60 seconds).
-* `subscription`: what you pay, so the report can compare it with the API-price
-  value of your usage. `init` fills in `plan` from the account Claude Code is
-  logged in with; set `usd_per_month` yourself (e.g. `20` for Pro billed monthly,
-  `17` for Pro billed annually). Leave it `null` to hide the comparison.
-* `updates`: `"notify"` (default) shows new releases in the menu bar or tray and the
-  report; `"auto"` has the background job install them; `"off"` never checks. See
-  [Updates](#updates).
-
-## Live report
-
-```bash
-claude-api-cost start      # --no-menubar (--no-tray) for just the report
+claude-api-cost start    # live report, tray icon, Claude Code status line
 claude-api-cost open
 ```
 
-The background job runs `claude-api-cost refresh` every 60 seconds. Each run checks
-whether any Claude Code transcript has changed and, if so, rescans and rewrites **one**
-file, `report.html` in the data folder. An open tab reloads itself every
-`refresh_seconds` (default 60), so the figures update while you work. The page covers
-the whole of the last `keep_cycles` billing cycles (default 2): a headline figure for
-the current cycle, its projection, the comparison with your plan, a daily chart, and
-per-project and per-model tables for each cycle. Prices are checked against
-Anthropic's pages once a day as part of the same job.
+Once the repository is public, `scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost`
+followed by `scoop install claude-api-cost` will do instead.
 
-Nothing accumulates: the report is replaced in place, the job's output is
-discarded, and only the most recent failure is kept, in `last_error.txt` (deleted again
-after the next successful run).
+Scoop installs its own Python alongside. Windows 11 puts new tray icons behind the **^**
+arrow. To keep this one in view, turn it on under Settings › Personalisation › Taskbar ›
+Other system tray icons, where it is listed as `claude-api-cost-tray.exe`.
 
-`start` uses launchd on macOS and Task Scheduler on Windows (when installed with
-Homebrew or Scoop). On Linux, run `claude-api-cost refresh` every minute from cron
-(`* * * * * /full/path/to/claude-api-cost refresh`).
+### Linux and other systems
 
-## Menu bar and tray icon: usage limits and cost
+There is no packaged version yet, so you get the report and the command line, but no
+background job or tray icon. You need Python 3.10 or later:
 
-`claude-api-cost start` turns it on (and opens it at login); `claude-api-cost stop`
-turns it off. On Windows the tray icon shows the 5-hour figure on its colour, with a
-bar underneath for the weekly limit; hover for both, click for the menu below. The
-macOS menu bar shows your plan's **5-hour** and **weekly** usage limits, each with a
-coloured dot: green below 50%, yellow from 50%, orange from 75%, red from 90%. Its menu
-gives the exact percentages, when each limit resets, when the figures were last
-updated, this cycle's cost at API list prices and how that compares with your plan,
-and a link to the live report. With no limit figures yet, the menu bar shows this
-cycle's cost instead.
+```bash
+pipx install "git+ssh://git@github.com/NickUrquhart/claude-api-cost.git"   # or: python -m pip install .
+claude-api-cost init
+claude-api-cost refresh && claude-api-cost open
+```
+
+To keep the report up to date, run `claude-api-cost refresh` every minute from cron
+(`* * * * * /full/path/to/claude-api-cost refresh`). For the Claude.ai chat estimate,
+install with the `chat` extra instead (`".[chat]"`).
+
+## Using it
+
+| Command | What it does |
+|---|---|
+| `claude-api-cost start` | Starts the background job (refreshes the report every minute), the menu bar item or tray icon (also at login), and Claude Code's status line |
+| `claude-api-cost stop` | Turns all of that off again |
+| `claude-api-cost open` | Opens the live report |
+| `claude-api-cost update` | Installs a newer version (see [Updates](#updates)) |
+| `claude-api-cost uninstall` | Removes everything (see [Removing it](#removing-it)) |
+| `claude-api-cost check-sandbox` | Windows: proves the tray's sandbox works on this PC |
+
+**The menu bar item and tray icon.** On macOS, the menu bar shows the 5-hour and weekly
+limits, each with a coloured dot: green below 50%, yellow from 50%, orange from 75% and
+red from 90%. Until there are limit figures, it shows this cycle's cost instead. On
+Windows, the tray icon shows the 5-hour figure on its colour, with a bar underneath for
+the weekly limit. Hover to see both.
+
+The menu on either system shows:
+- the exact percentages and when each limit resets;
+- when the figures were last updated;
+- this cycle's cost at API prices, and how it compares with your plan;
+- a link to the report;
+- warnings when the report has stopped updating or a new version is out.
 
 **Where the limit figures come from.** Claude Code passes them to its status line
 command after each reply, so `start` sets Claude Code's status line to
-`claude-api-cost statusline`. It refuses to replace a status line you already have
-unless you add `--replace-statusline`. The status line itself shows the model, context
-use, both limits (in the same colours) and this cycle's cost. No login cookie, token or
-network request is involved. That also means:
+`claude-api-cost statusline`. It won't replace a status line you already have unless
+you add `--replace-statusline`. No login cookie, token or network request is involved.
+That also means:
+- the figures update after Claude Code replies in a terminal or IDE. Usage on
+  claude.ai counts towards the same limits, but only shows up after your next Claude
+  Code reply;
+- a limit that has reset drops off until Claude Code reports it again.
 
-* the figures update after Claude Code replies in a session that shows its status
-  line (a terminal or IDE). Usage on claude.ai counts towards the same limits but only
-  shows up after your next Claude Code reply. The menu shows when the figures were
-  last updated.
-* a limit that has reset drops off the menu bar until Claude Code reports again.
+**The report** is one file, `report.html` in the data folder. It covers the last
+`keep_cycles` billing cycles (default 2). An open tab reloads itself every minute. The
+background job rewrites the file when a Claude Code transcript changes, and at least
+every 10 minutes. Nothing accumulates: the only other file it leaves is
+`last_error.txt`, which holds the most recent failure and is deleted after the next
+successful run.
 
-## Other commands
+**Other commands:**
 
 ```bash
-claude-api-cost run                 # update prices + scan Claude Code + report in the terminal
-claude-api-cost scan                # Claude Code only
-claude-api-cost import-chat ~/Downloads/data-export.zip --account personal
-claude-api-cost report --cycles 6   # last 6 billing cycles
+claude-api-cost run                 # check prices, scan Claude Code, print the report
+claude-api-cost report --cycles 6   # the last 6 billing cycles
 claude-api-cost report --by project # one line per project folder instead of per model
 claude-api-cost report --account work --csv work.csv
-claude-api-cost prices              # prices currently in effect
-claude-api-cost update-prices
+claude-api-cost prices              # the prices currently in effect
+claude-api-cost import-chat ~/Downloads/data-export.zip --account personal   # see Claude.ai chat below
+claude-api-cost merge-db other-computer/usage.sqlite                         # combine two computers
 ```
-
-Example report:
 
 ```
 === Billing cycle 2026-11-01 to 2026-11-30 ===
@@ -301,172 +163,291 @@ Enterprise, per person: $20.00 seat + $3.61 usage = $23.61 projected
 Enterprise, whole organisation: 20 seats x $20.00 = $400.00 + usage $3.61 (x1) = $403.61
 ```
 
-Dated model ids (e.g. `claude-haiku-4-5-20251001`) are shown on their model's line.
-With `--by project`, lines are named after the folder each Claude Code session was
-started in.
-
-### What is kept
-
-The database (`usage.sqlite`) holds token counts only, never conversation text, and
-only for the last `keep_cycles` billing cycles: anything older is deleted each time it
-is updated. It exists because Claude Code can delete transcripts after 30 days
-(`cleanupPeriodDays`), and a billing cycle can be longer than what is left on disk.
-With the background job running, every request is recorded long before that.
-
-### Several computers (work laptop, home machine)
-
-Each computer only has its own Claude Code transcripts. Install the tool on
-each, with `default_account` set to `work` or `personal`. To get one combined
-report, copy one machine's `usage.sqlite` to the other and run
-`claude-api-cost merge-db /path/to/other/usage.sqlite`. Records are de-duplicated,
-so repeated merges are safe.
+**Several computers.** Each computer has only its own Claude Code transcripts. Install
+it on each, with `default_account` set to `work` or `personal`. For one combined report,
+copy one computer's `usage.sqlite` to the other and run `claude-api-cost merge-db` on
+it. Records are de-duplicated, so merging again is safe.
 
 ## Updates
 
 Once a day the background job asks this tool's own repository whether there is a newer
-release, using access your computer already has. No token or key is stored or read by
-the tool:
+release. It uses access your computer already has, and stores or reads no token or key:
+- **macOS:** the Homebrew tap's own git remote, over SSH. If you set Homebrew's SSH
+  settings (`HOMEBREW_SSH_CONFIG_PATH`), it uses those.
+- **Windows:** the GitHub CLI's sign-in, from Windows Credential Manager.
+- **Either, once the repository is public:** GitHub's public API, with no sign-in.
 
-* **macOS:** the Homebrew tap's own git remote, over SSH with your key (and Homebrew's
-  SSH settings, `HOMEBREW_SSH_CONFIG_PATH`, if you set them).
-* **Windows:** the GitHub CLI's sign-in, which it keeps in Windows Credential Manager.
-* **Either,** once the repository is public: GitHub's public API, without signing in.
+When there is a newer release, the menu and the report say *Update available: X. Run:
+claude-api-cost update*. `claude-api-cost update --check` asks straight away.
 
-If there is one, the menu bar app or tray menu shows *Update available: X. Run:
-claude-api-cost update*, and so does the report. `claude-api-cost update --check` asks
-straight away.
+`claude-api-cost update` installs it, and touches this tool only:
+- **macOS:** pulls this tap only and upgrades this formula only. No other formula is
+  upgraded or cleaned up, and Homebrew's own auto-update is off. Then it removes the
+  previous version.
+- **Windows:** downloads this release only, runs `scoop update claude-api-cost`, then
+  removes the previous version and its cached download. Like every
+  `scoop update <app>`, Scoop also refreshes its own bucket lists if they are more than 3
+  hours old. It installs nothing else.
 
-`claude-api-cost update` installs it, touching this tool only:
+The background job restarts the menu bar item or tray icon on the new version by
+itself. With `"updates": "auto"` in `config.json`, the background job installs new
+releases itself, trying at most once a day per version. If that fails, the menu says so.
 
-* **macOS:** pulls this tap only (`HOMEBREW_NO_AUTO_UPDATE`), upgrades this formula only
-  (no other formula is upgraded or cleaned up), then removes its previous version.
-* **Windows:** downloads this release only and runs `scoop update claude-api-cost`, then
-  removes its previous version and cached download. (Like any `scoop update <app>`, Scoop
-  also refreshes its own bucket lists if they are more than three hours old; it installs
-  nothing else.)
+## Removing it
 
-With `"updates": "auto"` in `config.json` the background job does this itself, at most
-once a day per version. If that fails, the menu says so and you can run the command to
-see why.
+```bash
+claude-api-cost uninstall
+```
 
-## Claude.ai chat usage (estimate)
+It lists everything it put on your computer, asks once, then removes it all:
+- the background job;
+- the menu bar item or tray icon and its sign-in entry;
+- its sandbox;
+- the status line setting (only if it is this tool's);
+- the data folder;
+- the program;
+- the package manager's cached download;
+- on macOS, the Homebrew trust entry and tap. On Windows, the bucket if it holds nothing
+  else.
 
-1. Export your data: claude.ai → **Settings → Privacy → Export data**. A link arrives
-   by email; it expires after 24 hours.
-   * **Pro (personal):** available.
-   * **Team (work):** only if an Owner has turned on *"Allow members to export their
-     own data"*. Otherwise ask them to.
-   * Exports can't be started from the iOS or Android apps, but they include chats
-     you had there.
-2. Make an Anthropic API key at <https://platform.claude.com> and set
-   `ANTHROPIC_API_KEY`. Token counting is free, though rate-limited. Counts are
-   cached, so re-importing a newer export only counts new messages.
-3. `claude-api-cost import-chat data-export.zip --account personal`
+`--keep-data` keeps your settings, usage history and report. Claude Code's own files are
+only ever read, and are left alone.
 
-Import a fresh export each cycle. Records are keyed by message id, so overlapping
-exports are not double-counted.
+**If the program is removed some other way** (`brew uninstall`,
+`scoop uninstall claude-api-cost`, or deleting it), it still cleans up after itself:
+- `scoop uninstall` runs the same clean-up straight away.
+- Homebrew can't run anything when it uninstalls a formula. Instead, the background job
+  checks each time it runs that the program is still there. Once it has been gone for 10
+  minutes, the job removes everything above, then itself. The wait means a normal
+  upgrade, which removes the program for a moment, never sets it off.
+- Only Homebrew's cache, trust entry and tap stay behind. Remove those with
+  `brew untrust --formula nickurquhart/claude-api-cost/claude-api-cost` and
+  `brew untap nickurquhart/claude-api-cost`.
 
-### How the estimate is made
+The data folder is only ever deleted if it holds nothing but the tool's own files.
+`claude-api-cost delete-data` deletes just that folder, to start afresh.
 
-For every assistant reply: **output** = the reply's text (plus any exported thinking
-text); **new input** = the message(s) you sent since the previous reply; **context**
-= all earlier messages in that branch of the conversation (edits and regenerations
-are followed via `parent_message_uuid` when the export has it). The report gives a
-range:
+## Configure
 
-* **low**: the context is a cache hit (charged at the cache-read price);
-* **high**: no caching (the context is charged at full input price).
+Settings are in `config.json` in the data folder (`claude-api-cost init` creates it):
 
-### Limits of the chat estimate
+```json
+{
+  "subscription": { "plan": "Claude Pro", "usd_per_month": 20 },
+  "cycle_start_day": 1,
+  "default_account": "personal",
+  "updates": "notify",
+  "keep_cycles": 2,
+  "timezone": "local",
+  "claude_code_sources": [],
+  "chat_default_model": "claude-sonnet-5-5",
+  "enterprise": { "seats": 20, "usage_multiplier": 1.0 },
+  "refresh_seconds": 60
+}
+```
 
-The export doesn't contain everything the model actually processed, so these are
-**not counted**: claude.ai's own system prompt and tool definitions; web search,
-research and tool traffic that isn't written into the export; reasoning that wasn't
-exported; images and PDFs whose text wasn't extracted (the import says how many);
-retries. The export's format isn't officially documented. If Anthropic changes it,
-the import reports what it skipped rather than guessing. If the export doesn't name
-the model, `chat_default_model` is used and the import says so. The true chat token
-usage is therefore likely to be **higher** than the estimate.
+- `subscription`: what you pay, so the report can compare it with your usage at API
+  prices. `init` fills in `plan` from the account Claude Code is logged in with. Set
+  `usd_per_month` yourself, for example `20` for Pro billed monthly or `17` billed
+  annually. Leave it `null` to hide the comparison.
+- `cycle_start_day`: the day of the month your billing cycle starts. In shorter months it
+  falls back to the last day of the month.
+- `default_account`: a label for this computer's usage, such as `work` or `personal`.
+- `updates`:
+  - `"notify"` (the default): the menu and report say when a new release is out;
+  - `"auto"`: the background job installs new releases itself;
+  - `"off"`: never checks.
+- `keep_cycles`: how many billing cycles to keep and show, the current one included.
+  Older usage is deleted.
+- `timezone`: `"local"` or an IANA name such as `"Europe/London"`. It decides which cycle
+  a request near midnight belongs to.
+- `claude_code_sources`: leave it empty to find Claude Code's folder automatically, or
+  list folders with labels, for example
+  `[{"path": "~/.claude/projects", "account": "work"}]`.
+- `chat_default_model`: the model assumed for chats when the export doesn't name one.
+- `enterprise`:
+  - `seats`: the number of seats to estimate with (the 20-seat minimum applies);
+  - `usage_multiplier`: scales your usage, so `25` means "25 people using Claude like
+    me".
+- `refresh_seconds`: how often an open report reloads itself.
 
-## Estimating Enterprise cost
+## Where things live
 
-The report gives two figures per cycle:
+| | macOS | Windows |
+|---|---|---|
+| Program | `$(brew --prefix)/opt/claude-api-cost` | `~\scoop\apps\claude-api-cost` |
+| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray program) |
+| Background job | `~/Library/LaunchAgents/local.claude-api-cost.refresh.plist` | Task Scheduler: `claude-api-cost refresh` (every minute, no window) |
+| Menu bar item / tray icon at login | `~/Library/LaunchAgents/local.claude-api-cost.menubar.plist` | Settings › Apps › Startup: `claude-api-cost` |
+| Sandbox | `~/Library/Containers/local.claude-api-cost.menubar` | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` |
+| Status line | `statusLine` in Claude Code's `settings.json` | the same |
 
-* **per person**: one seat + your usage at API list prices. Compare this with your
-  Pro, Max or Team price.
-* **whole organisation**: `max(seats, minimum seats) × seat price + usage at API
-  list prices × usage_multiplier`. The seat price and minimum come from claude.com/pricing (dated,
-like token prices). Enterprise seats are billed **annually**; the report shows the
-monthly equivalent.
-
-For the usage part:
-
-* **Claude Code: exact.**
-* **Chat: estimated, as above.**
-* **Assumption:** Enterprise usage is billed at exactly the published API list
-  prices, with the same cache, fast-mode and long-prompt rules. That is what
-  "usage at API rates" says, but negotiated contracts can differ.
-
-For a firm quote, contact Anthropic sales.
+On Linux the data folder is `~/.local/share/claude-api-cost`. To use another folder,
+set `CLAUDE_API_COST_HOME` or pass `--data-dir`.
 
 ## Privacy and security
 
-* **Nothing secret is stored.** The tool never reads or keeps passwords, session
-  cookies or API keys. The optional chat import uses `ANTHROPIC_API_KEY` from the
-  environment and doesn't write it anywhere.
-* **Only you can read its files.** The data folder is created `0700` and every file
-  in it `0600` (on Windows it is in your own `AppData\Local`, which only you and
-  administrators can open, and the sandboxed tray reader may read but not change it).
-* **What leaves your computer:** a daily download of Anthropic's two public pricing
-  pages over HTTPS, with no identifying details, and a daily question to GitHub for this
-  tool's newest version (see [Updates](#updates); `"updates": "off"` stops it). Chat
-  import sends the text of your exported chats to Anthropic's token-counting endpoint;
-  nothing else is sent.
-* **The report is inert.** It runs no JavaScript and loads nothing from the network
-  (a Content-Security-Policy blocks both), and every name taken from your data
-  (project folders, model ids) is escaped.
-* **The menu bar app can't go online.** It runs in Apple's App Sandbox without the
-  network entitlement and with read-only access to the data folder and nothing else,
-  so macOS itself prevents it from making connections or reading other files. It only
-  displays `limits.json` and `summary.json`. Check with
+- **Nothing secret is stored.** The tool never reads or keeps passwords, session cookies
+  or API keys. The optional chat import uses `ANTHROPIC_API_KEY` from the environment
+  and doesn't write it anywhere.
+- **Only token counts are kept.** The database (`usage.sqlite`) never holds conversation
+  text, and keeps only the last `keep_cycles` billing cycles. Of everything Claude Code
+  passes to the status line, only the two limit percentages and their reset times are
+  saved.
+- **Only you can read its files.** The data folder is `0700` and every file in it `0600`.
+  On Windows it is in your own `AppData\Local`, which only you and administrators can
+  open.
+- **What leaves your computer:**
+  - once a day, a download of Anthropic's two public pricing pages over HTTPS, with no
+    identifying details;
+  - once a day, a question to GitHub about this tool's newest version
+    (`"updates": "off"` stops it);
+  - the chat import (only if you use it) sends your exported chats' text to Anthropic's
+    token-counting endpoint.
+
+  Nothing else is sent.
+- **The report is inert.** It runs no JavaScript and loads nothing from the network: a
+  Content-Security-Policy blocks both. Every name taken from your data is escaped.
+- **The menu bar item can't go online.** It runs in Apple's App Sandbox without the
+  network entitlement, with read-only access to the data folder and nothing else. It
+  only displays `limits.json` and `summary.json`. Check with
   `codesign -d --entitlements - "$(brew --prefix)/opt/claude-api-cost/libexec/Claude API Cost.app"`.
-* **The Windows tray reads your data in a sandbox.** Windows won't let a sandboxed
-  program show a tray icon, so it is two processes. The part that reads `limits.json`
-  and `summary.json` runs in an AppContainer with no capabilities, so Windows stops it
-  going online and reading anything outside the data folder (which it can't change),
-  and in a job that stops it starting any program. It sends only the text to display
-  to a small helper outside the sandbox, which checks every line, shows the icon and
-  menu, and opens the report; the helper reads no data files and has no network code.
-  `claude-api-cost check-sandbox` proves this on your PC: from inside the sandbox it
-  tries to go online, list your user folder, Documents and `.claude`, change the data
-  folder and start a program, and reports that Windows refused each one.
-* **Only numbers are kept from Claude Code.** Of everything Claude Code passes to the
-  status line, only the two limit percentages and reset times are saved.
-* **The program runs isolated.** The `claude-api-cost` command runs Homebrew's Python in
-  isolated mode (`-I`: no `PYTHONPATH`, user site-packages or current folder), from
-  files compiled at install time, so running it never modifies the installed copy.
-  The background jobs are per-user launchd agents that run the same command. On
-  Windows the background job is a per-user scheduled task that stores no password and
-  runs only while you are signed in.
+- **The Windows tray reads your data in a sandbox.** Windows won't let a sandboxed
+  program show a tray icon, so the tray is two processes:
+  - The part that reads `limits.json` and `summary.json` runs in an AppContainer with no
+    capabilities, inside a job that stops it starting programs. It can't go online, read
+    anything outside the data folder, or change that folder.
+  - It sends only the text to display to a small helper outside the sandbox. The helper
+    checks every line, then shows the icon and menu. It reads no files and has no network
+    code.
 
-## Licence
+  `claude-api-cost check-sandbox` tries each of those forbidden actions from inside the
+  sandbox on your PC, and reports that Windows refused them.
+- **The program runs isolated.** It runs Python in isolated mode (`-I`: no `PYTHONPATH`,
+  user site-packages or current folder), from files compiled at install time. The
+  background jobs are per-user and store no password. On Windows the background job runs
+  only while you are signed in. Updates never run `gh` or `git` from the current folder.
 
-MIT; see [LICENSE](LICENSE).
+## How the cost is worked out
+
+| Source | How | Accuracy |
+|---|---|---|
+| **Claude Code** (CLI, VS Code and JetBrains extensions, Claude Code in the desktop app) | Reads Claude Code's local transcripts (`~/.claude/projects/**/*.jsonl`). Every API response records its model and exact usage, which is listed below. Advisor-tool sub-calls (`usage.iterations`), which the top-level usage leaves out, are counted at the advisor model's price. | **Exact** token counts, as reported by the API. |
+| **Claude.ai chat** (web, desktop and mobile apps) | Imports your account's data export and counts the text with Anthropic's free token-counting endpoint. | **An estimate.** Anthropic doesn't show chat token counts anywhere. |
+| Direct API usage | Not included. | – |
+
+The usage recorded for each Claude Code response is:
+- input;
+- cache writes (5-minute and 1-hour) and cache reads;
+- output, thinking included;
+- web searches;
+- fast mode and US-only inference.
+
+Costs are **API list prices**: what the usage *would* cost on the API or on Enterprise.
+They are **not** what you pay on Pro, Max or Team, which are flat prices.
+
+### Prices
+
+- Token prices come from <https://platform.claude.com/docs/en/about-claude/pricing.md>.
+  That covers every model, cache writes and reads, fast mode, the Haiku 5.5 long-prompt
+  tier, the 1.1× US-only inference multiplier, and web search at $10 per 1,000 searches.
+- The Enterprise seat price and minimum come from <https://claude.com/pricing>. On 27 Nov
+  2026 that read: *"Seat price + usage at API rates – US$20/seat/month, billed annually,
+  20 seat minimum"*.
+
+There is no official pricing API, so the background job downloads and reads these pages
+once a day (or run `claude-api-cost update-prices`). Prices are kept in
+`price_history.json`, and **every price has an `effective_from` date**:
+- When a price changes, the new price is **added** with the time the change was detected,
+  and the old one stays. Every request is costed at the price in effect at its time, and
+  the report lists any changes during each cycle.
+- If Anthropic announces a different date for a change, edit that entry's
+  `effective_from`. Costs are always recalculated from the stored tokens.
+- If a page can't be fetched, or its layout no longer matches what the tool expects,
+  **nothing is changed** and the report warns you. Prices are never guessed.
+- Models that aren't on the pricing page show as `unpriced`: their tokens are listed but
+  not costed.
+
+### Claude.ai chat (an estimate)
+
+1. Export your data: claude.ai → **Settings → Privacy → Export data**. A link arrives by
+   email and expires after 24 hours.
+   - **Pro:** available to you.
+   - **Team:** only if an Owner has turned on *"Allow members to export their own data"*.
+   - Exports can't be started from the iOS or Android apps, but they include chats you
+     had there.
+2. Make an Anthropic API key at <https://platform.claude.com> and set
+   `ANTHROPIC_API_KEY`. Token counting is free, though rate-limited. Counts are cached,
+   so re-importing a newer export only counts new messages.
+3. Install with the `chat` extra (for Linux and other systems), then run
+   `claude-api-cost import-chat data-export.zip --account personal`.
+
+Import a fresh export each cycle. Records are keyed by message id, so overlapping exports
+are never counted twice.
+
+For every reply, the estimate counts:
+- **output:** the reply's text, plus any exported thinking;
+- **new input:** what you sent since the previous reply;
+- **context:** all earlier messages in that branch of the conversation. Edits and
+  regenerations are followed when the export records them.
+
+It gives a range:
+- **low:** the context is read from the cache, at the cache-read price;
+- **high:** there is no caching, so the context is charged at the full input price.
+
+**What it can't count**, because the export doesn't contain it:
+- claude.ai's own system prompt and tool definitions;
+- web search, research and tool traffic;
+- reasoning that wasn't exported;
+- images and PDFs without extracted text (the import says how many);
+- retries.
+
+Your real chat usage is therefore likely to be **higher** than the estimate. The
+export's format isn't officially documented. If it changes, the import reports what it
+skipped rather than guessing.
+
+### Enterprise
+
+The report gives two figures for each cycle:
+- **Per person:** one seat plus your usage at API prices. Compare this with your Pro, Max
+  or Team price.
+- **The whole organisation:** `max(seats, minimum seats) × seat price + usage at API
+  prices × usage_multiplier`.
+
+Enterprise seats are billed **annually**; the report shows the monthly equivalent.
+
+Claude Code usage is exact; chat is estimated as above. The figures assume Enterprise
+usage is billed at exactly the published API prices, with the same cache, fast-mode and
+long-prompt rules. That is what "usage at API rates" says, but negotiated contracts can
+differ. For a firm quote, contact Anthropic's sales team.
 
 ## Development
 
 ```bash
 python -m pip install -e ".[dev,chat]"
-python -m pytest
+python -m pytest                                   # never touches your real setup
+cargo test --manifest-path tray/Cargo.toml         # the Windows tray's logic (runs anywhere)
 ```
+
+CI (`.github/workflows/windows.yml`) builds the tray and runs its sandbox self-test on
+Windows. It then installs the tool with Scoop and checks the full cycle on a real
+machine:
+- start, the status line and the background job;
+- an update, and the tray switching to the new version;
+- the three ways of removing it.
 
 ### Releasing a new version
 
-1. Bump `version` in `pyproject.toml` and `claude_api_cost/__init__.py`, commit,
-   then tag and push: `git tag v0.3.0 && git push origin main v0.3.0`.
-2. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to
-   its commit (`git rev-parse v0.3.0^{commit}`), then commit and push.
-3. `claude-api-cost update` on each computer (or wait for the daily check to say so).
-4. Windows: the `release` workflow builds the zip for a pushed tag and attaches it to
-   the GitHub release; copy the `hash` it prints into `bucket/claude-api-cost.json`
-   (with the new `version` and `url`), then commit and push.
+1. Set the same version in `pyproject.toml`, `claude_api_cost/__init__.py` and
+   `tray/Cargo.toml` (and `tray/Cargo.lock`). Commit, wait for CI to pass, then tag and
+   push: `git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z`.
+2. The `release` workflow builds the Windows zip and manifest and publishes the GitHub
+   release. Copy its `claude-api-cost.json` into `bucket/`.
+3. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to its
+   commit (`git rev-parse vX.Y.Z^{commit}`). Commit and push.
+4. Each computer's menu then shows the update within a day; `claude-api-cost update`
+   installs it.
+
+## Licence
+
+MIT; see [LICENSE](LICENSE).

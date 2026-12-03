@@ -204,16 +204,10 @@ def latest_from_api() -> str:
 
 
 def scoop_info(install: dict) -> dict:
-    """Scoop's record of the current install (scoop-install.json; install.json in older Scoop):
-    "url" (the manifest file) for an install from a manifest on disk, or "bucket"."""
-    current = Path(install["root"]) / "apps" / FORMULA / "current"
-    for name in ("scoop-install.json", "install.json"):
-        try:
-            info = json.loads((current / name).read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        return info if isinstance(info, dict) else {}
-    return {}
+    """Scoop's record of the current install: "url" (the manifest file) for an install from a
+    manifest on disk, or "bucket". Both checked (see windows.install_record)."""
+    from . import windows
+    return windows.install_record(Path(install["root"]) / "apps" / FORMULA / "current")
 
 
 def installed_version(install: dict) -> str | None:
@@ -227,10 +221,15 @@ def installed_version(install: dict) -> str | None:
 
 
 def _local_manifest(info: dict) -> Path | None:
+    """The manifest file Scoop installed from, if it is one: an absolute local path (no URL, no
+    network share) to a file named claude-api-cost.json, the name Scoop takes the app's name from."""
     url = info.get("url")
-    if not isinstance(url, str) or not url.lower().endswith(".json") or "://" in url:
+    if not isinstance(url, str) or "://" in url or url.startswith(("\\\\", "//")):
         return None
-    return Path(url)
+    p = Path(url)
+    if not p.is_absolute() or p.name.lower() != f"{FORMULA}.json" or ".." in p.parts:
+        return None
+    return p
 
 
 def _release_files(folder: Path) -> tuple[Path, Path]:
@@ -258,9 +257,12 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
     created: list[Path] = []
     try:
         if target is None:
-            bucket = install.get("bucket") or info.get("bucket")
-            if bucket and bucket not in ("main", "extras", "versions") and (root / "buckets" / bucket / ".git").exists():
-                _run([_git(), "-C", str(root / "buckets" / bucket), "pull", "--ff-only", "-q"],
+            bucket = info.get("bucket")  # a plain name (windows.install_record)
+            buckets = (root / "buckets").resolve()
+            folder = (buckets / bucket).resolve() if bucket else None
+            if folder and bucket not in ("main", "extras", "versions") and folder.parent == buckets \
+                    and (folder / ".git").exists():
+                _run([_git(), "-C", str(folder), "pull", "--ff-only", "-q"],
                      env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, quiet=quiet)
         else:
             work = source

@@ -70,17 +70,25 @@ def scoop_install(here: Path | None = None) -> dict | None:
     low = [p.lower() for p in parts]
     for i in range(len(parts) - 3, 0, -1):
         if low[i] == "apps" and low[i + 1] == config.APP:
-            version_dir = Path(*parts[: i + 3])
-            bucket = None
-            for name in ("scoop-install.json", "install.json"):
-                try:
-                    bucket = json.loads((version_dir / name).read_text(encoding="utf-8")).get("bucket")
-                    break
-                except (OSError, ValueError, AttributeError):
-                    continue
-            ok = isinstance(bucket, str) and re.fullmatch(r"[A-Za-z0-9._-]+", bucket or "")
-            return {"root": Path(*parts[:i]), "bucket": bucket if ok else None}
+            return {"root": Path(*parts[:i]), "bucket": install_record(Path(*parts[: i + 3]))["bucket"]}
     return None
+
+
+def install_record(version_dir: Path) -> dict:
+    """Scoop's record of an install (scoop-install.json; install.json in older Scoop), checked:
+    {"bucket": a plain bucket name or None, "url": the manifest it came from, as written, or None}."""
+    for name in ("scoop-install.json", "install.json"):
+        try:
+            info = json.loads((version_dir / name).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(info, dict):
+            break
+        bucket, url = info.get("bucket"), info.get("url")
+        return {"bucket": bucket if isinstance(bucket, str) and re.fullmatch(r"[A-Za-z0-9._-]+", bucket)
+                and bucket not in (".", "..") else None,
+                "url": url if isinstance(url, str) else None}
+    return {"bucket": None, "url": None}
 
 
 def arch() -> str:
