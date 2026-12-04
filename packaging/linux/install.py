@@ -1,0 +1,138 @@
+"""Install claude-api-cost for this user on Linux: no sudo, no pip, nothing outside your home.
+
+    python3 -I packaging/linux/install.py [--source GIT-URL]
+
+Run it from a copy of the repository (a `git clone`). It copies the program into
+~/.local/lib/claude-api-cost and writes the `claude-api-cost` command to ~/.local/bin. Running
+it again, which is what `claude-api-cost update` does with the newer release, replaces the program
+in place. `--source` is where updates come from; by default the clone's own `origin`.
+
+Needs Python 3.10 or later; the tool uses nothing outside Python's standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import compileall
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+APP = "claude-api-cost"
+INSTALLER = "claude-api-cost-linux"   # must match claude_api_cost/linux.py
+COMMAND_TAG = "# claude-api-cost command, written by packaging/linux/install.py"
+
+RUN_PY = """import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from claude_api_cost.cli import main
+raise SystemExit(main())
+"""
+
+
+def fail(msg: str) -> int:
+    print(f"Error: {msg}", file=sys.stderr)
+    return 1
+
+
+def interpreter() -> str:
+    """The Python to run the tool with: this one, or, inside a virtual environment, the one it
+    was made from (a virtual environment may be deleted)."""
+    if sys.prefix != sys.base_prefix:
+        base = getattr(sys, "_base_executable", None)
+        if base and Path(base).is_file():
+            return base
+    return sys.executable
+
+
+def origin() -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(ROOT), "remote", "get-url", "origin"], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def is_ours(path: Path) -> bool:
+    try:
+        return COMMAND_TAG in path.read_text(encoding="utf-8")[:4096]
+    except (OSError, ValueError):
+        return False
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--source", help="git URL updates come from (default: this clone's origin)")
+    ap.add_argument("--any-os", action="store_true", help=argparse.SUPPRESS)  # tests run it on macOS too
+    args = ap.parse_args(argv)
+    if not sys.platform.startswith("linux") and not args.any_os:
+        return fail("this installer is for Linux. On macOS use Homebrew and on Windows Scoop (see README).")
+    if sys.version_info < (3, 10):
+        return fail(f"Python 3.10 or later is needed; this is {sys.version.split()[0]}.")
+    m = re.search(r'__version__ = "([^"]+)"', (ROOT / "claude_api_cost" / "__init__.py").read_text(encoding="utf-8"))
+    if not m:
+        return fail("couldn't read the version")
+    version = m[1]
+    os.umask(0o077)
+
+    home = Path.home()
+    program, command = home / ".local" / "lib" / APP, home / ".local" / "bin" / APP
+    if command.exists() and not is_ours(command):
+        return fail(f"{command} exists and wasn't written by this installer (pipx or pip?). Remove that copy "
+                    "first, then run this again.")
+    if program.exists():
+        try:
+            mine = json.loads((program / "install.json").read_text(encoding="utf-8")).get("installer") == INSTALLER
+        except (OSError, ValueError, AttributeError):
+            mine = False
+        if not mine:
+            return fail(f"{program} exists and wasn't made by this installer; nothing changed.")
+
+    source = args.source or origin()
+    python = interpreter()
+    # Build the new copy next to the old one, then swap them, so a running job never sees half a program.
+    stage = program.parent / f".{APP}.{os.getpid()}.new"
+    old = program.parent / f".{APP}.{os.getpid()}.old"
+    stage.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    shutil.copytree(ROOT / "claude_api_cost", stage / "claude_api_cost",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (stage / "run.py").write_text(RUN_PY, encoding="utf-8")
+    (stage / "install.json").write_text(json.dumps(
+        {"installer": INSTALLER, "version": version, "source": source, "python": python, "command": str(command)},
+        indent=2) + "\n", encoding="utf-8")
+    # Compile now so running it never writes into the installed files.
+    if not compileall.compile_dir(str(stage), quiet=1):
+        shutil.rmtree(stage, ignore_errors=True)
+        return fail("the program didn't compile")
+    if program.exists():
+        program.rename(old)
+    stage.rename(program)
+    shutil.rmtree(old, ignore_errors=True)
+
+    command.parent.mkdir(parents=True, exist_ok=True)
+    tmp = command.with_name(f".{APP}.{os.getpid()}.tmp")
+    tmp.write_text(f"#!/bin/sh\n{COMMAND_TAG}\n"
+                   f"exec {shlex.quote(python)} -I {shlex.quote(str(program / 'run.py'))} \"$@\"\n", encoding="utf-8")
+    tmp.chmod(0o755)
+    tmp.replace(command)
+
+    print(f"Installed claude-api-cost {version} in {program}; the command is {command}.")
+    if not source:
+        print("No git source found, so `claude-api-cost update` won't be able to check for new versions.")
+    on_path = any(Path(p).expanduser() == command.parent for p in os.environ.get("PATH", "").split(os.pathsep) if p)
+    if not on_path:
+        print(f"{command.parent} isn't on your PATH yet: log out and in again (most distributions add it once "
+              f"it exists), or add it in your shell's profile. Until then, run {command} directly.")
+    print("Next: claude-api-cost init   then   claude-api-cost start")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -308,6 +308,55 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
                 pass
 
 
+# ------------------------------------------------------------------ Linux (its own installer)
+
+def plain_git_env() -> dict:
+    """Never prompt (no terminal in the background job)."""
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+            "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20"}
+
+
+def latest_from_git(source: str) -> str:
+    try:
+        r = _run([_git(), "ls-remote", "--tags", "--refs", source], env=plain_git_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CheckFailed(f"git: {exc}") from None
+    if r.returncode != 0:
+        raise CheckFailed(f"git ls-remote: {_last_line(r)}")
+    found = newest(line.rsplit("refs/tags/", 1)[-1] for line in r.stdout.splitlines() if "refs/tags/" in line)
+    if not found:
+        raise CheckFailed("no release tags found")
+    return found
+
+
+def update_linux(install: dict, version: str, quiet: bool) -> None:
+    """Fetch that release (this repository only) into a temporary folder and run its own installer,
+    which replaces the program in place. The temporary folder is deleted afterwards."""
+    import tempfile
+    from . import linux
+    if not install.get("source"):
+        raise UpdateFailed("no git source was recorded at install: install the new version the way you did before")
+    temp = Path(tempfile.mkdtemp(prefix=f"{FORMULA}-"))
+    try:
+        src = temp / "src"
+        r = _run([_git(), "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch",
+                  f"v{version}", install["source"], str(src)], env=plain_git_env(), timeout=INSTALL_TIMEOUT)
+        if r.returncode != 0:
+            raise UpdateFailed(f"git clone: {_last_line(r)}")
+        installer = src / "packaging" / "linux" / "install.py"
+        if not installer.is_file():
+            raise UpdateFailed(f"release {version} has no Linux installer")
+        r = _run([install["python"], "-I", str(installer), "--source", install["source"]],
+                 timeout=INSTALL_TIMEOUT, quiet=quiet)
+        if r.returncode != 0:
+            raise UpdateFailed(f"installer: {_last_line(r)}")
+        now = linux.read_record(Path(install["program"]))
+        if not now or now.get("version") != version:
+            raise UpdateFailed(f"the program still says {(now or {}).get('version') or 'nothing'}, not {version}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+
+
 # ------------------------------------------------------------------ both
 
 def latest_version() -> str:
@@ -322,6 +371,11 @@ def latest_version() -> str:
                 return latest_from_gh(gh)
             except CheckFailed as exc:
                 errors.append(str(exc))
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        inst = linux.linux_install()
+        if inst and inst.get("source"):
+            return latest_from_git(inst["source"])  # works for a private or a public repository
     else:
         hb = uninstall.homebrew_install()
         if hb:
@@ -342,6 +396,13 @@ def install(version: str, source: Path | None = None, quiet: bool = True) -> Non
         if inst is None:
             raise UpdateFailed("this copy wasn't installed with Scoop: update it the way you installed it")
         update_scoop(inst, version, source, quiet)
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        inst = linux.linux_install()
+        if inst is None:
+            raise UpdateFailed("this copy wasn't installed with the Linux installer: update it the way you "
+                               "installed it (e.g. pipx upgrade)")
+        update_linux(inst, version, quiet)
     else:
         hb = uninstall.homebrew_install()
         if hb is None:

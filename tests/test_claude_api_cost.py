@@ -42,6 +42,15 @@ def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
         AssertionError("a test tried to start the real tray")))
     monkeypatch.setenv("LOCALAPPDATA", str(home / "AppData" / "Local"))
 
+    from claude_api_cost import linux
+
+    def no_real_systemctl(*args):
+        raise AssertionError(f"a test tried to run the real `systemctl --user {' '.join(args)}`")
+
+    monkeypatch.setattr(linux, "_systemctl", no_real_systemctl)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+
     from claude_api_cost import updates
 
     def no_real_update(*a, **kw):
@@ -1276,3 +1285,210 @@ def test_scoops_install_record_is_checked(tmp_path):
                     ("https://example.com/claude-api-cost.json", False), ("relative/claude-api-cost.json", False),
                     ("/tmp/other.json", False), ("/tmp/../etc/claude-api-cost.json", False)]:
         assert (updates._local_manifest({"url": url}) is not None) == ok, url
+
+
+# ------------------------------------------------------------------ Linux
+
+linux_only_paths = pytest.mark.skipif(sys.platform == "win32", reason="POSIX paths and shell scripts")
+
+
+def _linux_install(tmp_path):
+    from claude_api_cost import linux
+    program = Path.home() / ".local" / "lib" / "claude-api-cost"
+    program.mkdir(parents=True)
+    (program / "run.py").write_text("x")
+    rec = {"installer": linux.INSTALLER, "version": "0.8.0", "source": "git@github.com:NickUrquhart/claude-api-cost.git",
+           "python": "/usr/bin/python3", "command": str(Path.home() / ".local" / "bin" / "claude-api-cost")}
+    (program / "install.json").write_text(json.dumps(rec))
+    command = Path(rec["command"])
+    command.parent.mkdir(parents=True)
+    command.write_text(f"#!/bin/sh\n{linux.COMMAND_TAG}\nexec x\n")
+    return linux.read_record(program)
+
+
+@linux_only_paths
+@pytest.mark.parametrize("name", ["config.json", "launcher.py", "program-missing-since", ".report.html.42.tmp",
+                                  "notes.txt", ".diary.tmp", "Launcher.py"])
+def test_linux_launcher_and_uninstall_agree_on_which_files_are_ours(tmp_path, name):
+    from claude_api_cost import linux, uninstall
+    ns = {"__name__": "launcher"}
+    exec(linux.launcher_source(_linux_install(tmp_path), tmp_path / "data"), ns)
+    assert ns["own"](name) == uninstall._own(name), name
+
+
+def _linux_launcher(tmp_path, monkeypatch, grace):
+    from claude_api_cost import background, linux
+    monkeypatch.chdir(tmp_path)
+    install = _linux_install(tmp_path)
+    ddir = tmp_path / "data"
+    ns = {"__name__": "launcher"}
+    exec(linux.launcher_source(install, ddir, grace=grace), ns)
+    calls = []
+    ns["systemctl"] = lambda *args: calls.append(args)
+    settings = background.settings_path()
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    for unit in linux.unit_paths():
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text("[Unit]\n")
+    return ns, calls, ddir, settings, install
+
+
+@linux_only_paths
+def test_linux_launcher_runs_refresh_while_installed(tmp_path, monkeypatch):
+    ns, calls, ddir, _settings, install = _linux_launcher(tmp_path, monkeypatch, grace=0)
+    out = tmp_path / "ran.json"
+    (install["program"] / "run.py").write_text(f"import json, sys\nopen({str(out)!r}, 'w').write(json.dumps(sys.argv[1:]))\n")
+    ddir.mkdir()
+    (ddir / "program-missing-since").write_text("1")
+    ns["main"]()
+    assert json.loads(out.read_text()) == ["--data-dir", str(ddir), "refresh"]
+    assert not (ddir / "program-missing-since").exists() and calls == []
+
+
+@linux_only_paths
+def test_linux_launcher_cleans_up_after_program_removed(tmp_path, monkeypatch):
+    import shutil
+    from claude_api_cost import linux
+    ns, calls, ddir, settings, install = _linux_launcher(tmp_path, monkeypatch, grace=600)
+    shutil.rmtree(install["program"])
+    ddir.mkdir()
+    for f in ("config.json", "usage.sqlite", "report.html", "launcher.py"):
+        (ddir / f).write_text("x")
+    settings.write_text(json.dumps({"statusLine": {"command": "/home/me/.local/bin/claude-api-cost statusline"},
+                                    "theme": "dark"}))
+    ns["main"]()  # within the grace period (an update in progress): nothing touched
+    assert (ddir / "program-missing-since").exists() and calls == [] and "statusLine" in settings.read_text()
+
+    from claude_api_cost import background
+    ns = {"__name__": "launcher"}
+    exec(linux.launcher_source(install, ddir, grace=0), ns)
+    ns["systemctl"] = lambda *args: calls.append(args)
+    ns["main"]()
+    assert not ddir.exists()
+    assert json.loads(settings.read_text()) == {"theme": "dark"}
+    assert not Path(install["command"]).exists()
+    assert not any(p.exists() for p in linux.unit_paths())
+    assert calls == [("disable", "--now", linux.TIMER), ("daemon-reload",)]  # never stops the running service
+
+
+@linux_only_paths
+def test_linux_launcher_spares_foreign_files_status_lines_and_commands(tmp_path, monkeypatch):
+    import shutil
+    ns, calls, ddir, settings, install = _linux_launcher(tmp_path, monkeypatch, grace=0)
+    shutil.rmtree(install["program"])
+    Path(install["command"]).write_text("#!/bin/sh\nexec pipx-thing\n")
+    ddir.mkdir()
+    (ddir / "config.json").write_text("x")
+    (ddir / "my notes.txt").write_text("mine")
+    settings.write_text(json.dumps({"statusLine": {"command": "other-tool statusline"}}))
+    ns["main"]()
+    assert (ddir / "my notes.txt").exists() and (ddir / "config.json").exists()
+    assert Path(install["command"]).exists() and "other-tool" in settings.read_text()
+
+
+def test_linux_unit_files_quote_and_escape(tmp_path):
+    from claude_api_cost import linux
+    text = linux.service_text("/usr/bin/python3", Path("/home/a b/50%/launcher.py"))
+    assert 'ExecStart=/usr/bin/python3 -I "/home/a b/50%%/launcher.py"' in text
+    assert "ExecStart=/usr/bin/python3 -I /home/me/.local/share/claude-api-cost/launcher.py" in \
+        linux.service_text("/usr/bin/python3", Path("/home/me/.local/share/claude-api-cost/launcher.py"))
+    assert "OnCalendar=*-*-* *:*:00" in linux.timer_text()
+
+
+@linux_only_paths
+def test_linux_start_and_stop(tmp_path, monkeypatch):
+    from claude_api_cost import background, linux
+    install = _linux_install(tmp_path)
+    calls = []
+    monkeypatch.setattr(linux, "_systemctl", lambda *a: calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
+    ddir = tmp_path / "data"
+    notes = linux.start(install, ddir)
+    service = (linux.units_dir() / linux.SERVICE).read_text()
+    assert f"ExecStart=/usr/bin/python3 -I {ddir / 'launcher.py'}" in service
+    assert (linux.units_dir() / linux.TIMER).exists() and (ddir / "launcher.py").exists()
+    assert calls == [("show-environment",), ("daemon-reload",), ("enable", "--now", linux.TIMER),
+                     ("start", "--no-block", linux.SERVICE)]
+    assert background.statusline_is_ours() and "systemd user timer" in notes[-1]
+    calls.clear()
+    assert linux.stop() == ["Background refresh stopped.", "Claude Code status line setting removed."]
+    assert not any(p.exists() for p in linux.unit_paths()) and ("disable", "--now", linux.TIMER) in calls
+
+
+@linux_only_paths
+def test_linux_start_without_systemd_sets_the_status_line_only(tmp_path, monkeypatch):
+    from claude_api_cost import background, linux
+    install = _linux_install(tmp_path)
+    monkeypatch.setattr(linux, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 1, "", "no bus"))
+    notes = linux.start(install, tmp_path / "data")
+    assert background.statusline_is_ours() and not any(p.exists() for p in linux.unit_paths())
+    assert "crontab -e" in notes[-1] and "claude-api-cost refresh" in notes[-1]
+
+
+@linux_only_paths
+def test_linux_uninstall_plan(tmp_path, monkeypatch):
+    from claude_api_cost import linux, uninstall
+    install = _linux_install(tmp_path)
+    monkeypatch.setattr(linux, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 0, "", ""))
+    linux.start(install, tmp_path / "data")
+    (tmp_path / "data" / "config.json").write_text("{}")
+    steps = uninstall.linux_plan(tmp_path / "data", install=install)
+    assert [d.split(" ")[1] for d, _ in steps] == ["background", "data", "program"]
+    assert len(uninstall.linux_plan(tmp_path / "data", keep_data=True, install=install)) == 2
+    assert uninstall.run(steps) == []
+    assert not install["program"].exists() and not Path(install["command"]).exists() and not (tmp_path / "data").exists()
+
+
+@linux_only_paths
+def test_linux_installer_installs_into_home_and_replaces_in_place(tmp_path):
+    from claude_api_cost import __version__, linux
+    root = Path(__file__).resolve().parents[1]
+    home = tmp_path / "home"
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+
+    def install():
+        return subprocess.run([sys.executable, "-I", str(root / "packaging" / "linux" / "install.py"), "--any-os",
+                               "--source", "/srv/claude-api-cost.git"], env=env, capture_output=True, text=True,
+                              timeout=120)
+
+    r = install()
+    assert r.returncode == 0, r.stderr
+    program, command = home / ".local" / "lib" / "claude-api-cost", home / ".local" / "bin" / "claude-api-cost"
+    rec = linux.read_record(program)
+    assert rec["version"] == __version__ and rec["source"] == "/srv/claude-api-cost.git"
+    assert rec["command"] == str(command) and linux.is_our_command(command)
+    out = subprocess.run([str(command), "--version"], env=env, capture_output=True, text=True, timeout=60)
+    assert out.stdout.strip() == f"claude-api-cost {__version__}"
+    assert linux.linux_install(program / "claude_api_cost" / "linux.py")["program"] == program
+    assert install().returncode == 0 and not list(program.parent.glob(".claude-api-cost.*"))  # swapped, nothing left
+    command.write_text("#!/bin/sh\nexec pipx-thing\n")
+    r = install()
+    assert r.returncode == 1 and "wasn't written by this installer" in r.stderr
+
+
+def test_linux_check_and_update_use_the_recorded_source_only(tmp_path, monkeypatch):
+    from claude_api_cost import linux, updates
+    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: _completed(
+        cmd, "a\trefs/tags/v0.7.0\nb\trefs/tags/v0.8.1\n"))
+    assert updates.latest_from_git("git@github.com:NickUrquhart/claude-api-cost.git") == "0.8.1"
+    install = _linux_install(tmp_path)
+    calls = []
+
+    def run(cmd, env=None, **kw):
+        calls.append(cmd)
+        if "clone" in cmd:
+            installer = Path(cmd[-1]) / "packaging" / "linux" / "install.py"
+            installer.parent.mkdir(parents=True)
+            installer.write_text("")
+        elif cmd[1] == "-I":  # the new release's installer: it rewrites the record
+            rec = json.loads((install["program"] / "install.json").read_text())
+            (install["program"] / "install.json").write_text(json.dumps({**rec, "version": "0.8.1"}))
+        return _completed(cmd)
+
+    monkeypatch.setattr(updates, "_run", run)
+    updates.update_linux(install, "0.8.1", quiet=True)
+    clone, installer = calls
+    assert clone[-4:-1] == ["--branch", "v0.8.1", install["source"]]
+    assert installer[:2] == ["/usr/bin/python3", "-I"] and installer[-2:] == ["--source", install["source"]]
+    assert not Path(clone[-1]).parent.exists()  # the temporary folder is gone
+    with pytest.raises(updates.UpdateFailed, match="still says 0.8.1"):
+        updates.update_linux(install, "0.9.0", quiet=True)

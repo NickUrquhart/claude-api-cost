@@ -209,3 +209,22 @@ def windows_plan(ddir: Path, keep_data: bool = False, install: dict | None = Non
         if scoop_bucket_is_ours(install):
             steps.append((f"the Scoop bucket {install['bucket']}", _scoop_step(install, "bucket", "rm", install["bucket"])))
     return steps
+
+
+# ------------------------------------------------------------------ Linux (its own installer)
+
+def linux_plan(ddir: Path, keep_data: bool = False, install: dict | None = None) -> list[tuple[str, object]]:
+    """The removal steps on Linux, in order. Checks everything before returning. The program goes
+    last, because this command runs from it."""
+    from . import linux
+    steps: list[tuple[str, object]] = []
+    if linux.is_running() or background.statusline_is_ours():
+        steps.append(("the background job (systemd user timer) and the Claude Code status line setting", linux.stop))
+    if not keep_data and ddir.exists():
+        check_data_folder(ddir)  # refuse up front, before anything is removed
+        steps.append((f"the data folder {ddir} (settings, usage data, price history, report)",
+                      lambda: remove_data_folder(ddir)))
+    if install:
+        steps.append((f"the program {install['program']} and the command {install['command'] or linux.command_path()}",
+                      lambda: linux.remove_program(install)))
+    return steps

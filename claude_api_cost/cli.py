@@ -270,6 +270,9 @@ def _refresh(args) -> int:
         if sys.platform == "win32":
             from . import windows
             windows.sync(windows.scoop_install(), ddir)
+        elif sys.platform.startswith("linux"):
+            from . import linux
+            linux.sync(linux.linux_install(), ddir)
         else:
             hb = uninstall.homebrew_install()
             if sys.platform == "darwin":
@@ -402,12 +405,15 @@ def cmd_start(args):
         from . import windows
         notes = windows.start(windows.scoop_install(), ddir, menubar=not args.no_menubar,
                               replace_statusline=args.replace_statusline)
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        notes = linux.start(linux.linux_install(), ddir, replace_statusline=args.replace_statusline)
     else:
         hb = uninstall.homebrew_install()
         notes = background.start(hb["prefix"] if hb else None, ddir, menubar=not args.no_menubar,
                                  replace_statusline=args.replace_statusline)
     print("\n".join(notes))
-    if not args.no_menubar:
+    if not args.no_menubar or sys.platform.startswith("linux"):
         print("Your usage limits appear after your next Claude Code reply (terminal or IDE).")
     return 0
 
@@ -416,6 +422,9 @@ def cmd_stop(args):
     if sys.platform == "win32":
         from . import windows
         print("\n".join(windows.stop()))
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        print("\n".join(linux.stop()))
     else:
         print("\n".join(background.stop()))
     return 0
@@ -425,7 +434,8 @@ def cmd_check_sandbox(args):
     """Windows: run the tray's self-test, which tries (inside its sandbox) what must be impossible."""
     if sys.platform != "win32":
         print("On macOS the menu bar app's sandbox is checked by macOS itself when it starts "
-              "(see README: Privacy and security).")
+              "(see README: Privacy and security)." if sys.platform == "darwin" else
+              "On Linux there is no tray program, so there is no sandbox to check.")
         return 0
     from . import windows
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
@@ -440,6 +450,10 @@ def cmd_uninstall(args):
         from . import windows
         hb = windows.scoop_install()
         steps = uninstall.windows_plan(ddir, keep_data=args.keep_data, install=hb, keep_program=args.keep_program)
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        hb = linux.linux_install()
+        steps = uninstall.linux_plan(ddir, keep_data=args.keep_data, install=hb)
     else:
         hb = uninstall.homebrew_install()
         steps = uninstall.plan(ddir, keep_data=args.keep_data, hb=hb or {})
@@ -463,9 +477,9 @@ def cmd_uninstall(args):
         else:
             print("Removed." + (" Nothing is left behind." if hb else ""))
     if hb is None:
-        manager = "Scoop" if sys.platform == "win32" else "Homebrew"
-        print(f"This copy wasn't installed with {manager}; remove the program with: "
-              "python -m pip uninstall claude-api-cost")
+        manager = {"win32": "Scoop", "darwin": "Homebrew"}.get(sys.platform, "the Linux installer")
+        print(f"This copy wasn't installed with {manager}; remove the program the way you installed it "
+              "(e.g. pipx uninstall claude-api-cost, or python -m pip uninstall claude-api-cost).")
     return 0
 
 

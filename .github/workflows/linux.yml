@@ -1,0 +1,120 @@
+name: linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Tests on Linux
+        run: |
+          python -m pip install --quiet pytest
+          python -m pytest -q tests
+
+  install:
+    # Install with the Linux installer and the system's own Python, then use, update and remove it
+    # for real, with a real systemd user timer.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0          # the release tags: `update` reads them from this clone
+
+      - name: A systemd user session, as on a desktop
+        run: |
+          sudo loginctl enable-linger "$USER"
+          uid=$(id -u)
+          for i in $(seq 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          /usr/bin/python3 --version
+
+      - name: Install
+        run: |
+          # As the README does, but from this checkout; updates come from it too.
+          /usr/bin/python3 -I packaging/linux/install.py --source "$GITHUB_WORKSPACE"
+          claude-api-cost --version
+          test -x ~/.local/bin/claude-api-cost && test -f ~/.local/lib/claude-api-cost/install.json
+
+      - name: Start it, and check every piece
+        run: |
+          . packaging/linux/ci-checks.sh
+          mkdir -p ~/.claude/projects
+          claude-api-cost init
+          claude-api-cost start
+          assert_installed
+          wait_for "the timer to write the report" test -f "$DATA/report.html"
+          test ! -e "$DATA/last_error.txt"
+          cmd=$(python3 -c 'import json,os; print(json.load(open(os.path.expanduser("~/.claude/settings.json")))["statusLine"]["command"])')
+          echo "status line command: $cmd"
+          reset=$(( $(date +%s) + 3600 ))
+          out=$(echo "{\"model\": {\"display_name\": \"Opus\"}, \"rate_limits\": {\"five_hour\": {\"used_percentage\": 42, \"resets_at\": $reset}}}" | sh -c "$cmd")
+          echo "status line: $out"
+          echo "$out" | grep -E '5h .*42%'
+
+      - name: claude-api-cost update checks this repository and installs a newer release
+        run: |
+          . packaging/linux/ci-checks.sh
+          claude-api-cost update --check
+          # A newer release in this clone (local only, never pushed).
+          git config user.email ci@example.invalid
+          git config user.name ci
+          sed -i 's/^__version__ = ".*"/__version__ = "99.1.0"/' claude_api_cost/__init__.py
+          git commit -qam "CI: a newer release"
+          git tag v99.1.0
+          claude-api-cost update --check | grep 'Update available: 99.1.0'
+          claude-api-cost update
+          test "$(claude-api-cost --version)" = "claude-api-cost 99.1.0"
+          assert_installed
+          test -f "$DATA/report.html"
+          if ls -A ~/.local/lib | grep -E '^\.claude-api-cost\.'; then exit 1; fi   # nothing left from the swap
+          if ls -A "${TMPDIR:-/tmp}" | grep -E '^claude-api-cost-'; then exit 1; fi  # nor from the download
+          systemctl --user start claude-api-cost-refresh.service              # the job runs the new version
+          test ! -e "$DATA/last_error.txt"
+          echo 'update: newer release installed, everything in place'
+
+      - name: claude-api-cost uninstall --keep-data keeps only the data
+        run: |
+          . packaging/linux/ci-checks.sh
+          claude-api-cost uninstall --yes --keep-data
+          for f in config.json report.html summary.json; do test -f "$DATA/$f"; done
+          assert_removed_except_data
+          rm -rf "$DATA"
+          echo 'keep-data: data folder kept, everything else removed'
+
+      - name: claude-api-cost uninstall removes everything
+        run: |
+          . packaging/linux/ci-checks.sh
+          /usr/bin/python3 -I packaging/linux/install.py --source "$GITHUB_WORKSPACE"
+          claude-api-cost start
+          assert_installed
+          wait_for "the report" test -f "$DATA/report.html"
+          claude-api-cost uninstall --yes
+          assert_removed
+
+      - name: Self-cleaning when the program disappears some other way
+        run: |
+          . packaging/linux/ci-checks.sh
+          /usr/bin/python3 -I packaging/linux/install.py --source "$GITHUB_WORKSPACE"
+          claude-api-cost start
+          wait_for "the report" test -f "$DATA/report.html"
+          rm -rf ~/.local/lib/claude-api-cost                    # as if deleted by hand
+          sed -i 's/^GRACE = .*/GRACE = 0/' "$DATA/launcher.py"   # as if gone for longer than the grace period
+          systemctl --user start claude-api-cost-refresh.service || true
+          wait_for "the background job to clean up after itself" test ! -e "$DATA"
+          assert_removed
