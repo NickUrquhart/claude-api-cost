@@ -1163,7 +1163,7 @@ def test_scoop_update_from_release_files(tmp_path, monkeypatch):
         calls.append(cmd[1:])
         if cmd[1] == "update":  # what Scoop reads at that moment, and what it then installs
             seen.update(json.loads(target.read_text()))
-            (current / "manifest.json").write_text(json.dumps({"version": seen["version"]}))
+            (current / "scoop-manifest.json").write_text(json.dumps({"version": seen["version"]}))
         return _completed(cmd)
 
     monkeypatch.setattr(updates, "_run", run)
@@ -1175,7 +1175,8 @@ def test_scoop_update_from_release_files(tmp_path, monkeypatch):
 
     # Scoop says it is up to date and installs nothing: that is a failure, not "Updated".
     monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: calls.append(cmd[1:]) or _completed(cmd))
-    (current / "manifest.json").write_text(json.dumps({"version": "98.0.0"}))
+    (current / "scoop-manifest.json").unlink()
+    (current / "manifest.json").write_text(json.dumps({"version": "98.0.0"}))  # older Scoop's name
     with pytest.raises(updates.UpdateFailed, match="still has 98.0.0"):
         updates.update_scoop(install, "99.0.0", source, quiet=True)
 

@@ -211,13 +211,16 @@ def scoop_info(install: dict) -> dict:
 
 
 def installed_version(install: dict) -> str | None:
-    """The version Scoop has installed now (its copy of the manifest)."""
-    p = Path(install["root"]) / "apps" / FORMULA / "current" / "manifest.json"
-    try:
-        v = json.loads(p.read_text(encoding="utf-8-sig")).get("version")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return v if isinstance(v, str) else None
+    """The version Scoop has installed now, from its copy of the manifest (scoop-manifest.json;
+    manifest.json in older Scoop)."""
+    current = Path(install["root"]) / "apps" / FORMULA / "current"
+    for name in ("scoop-manifest.json", "manifest.json"):
+        try:
+            v = json.loads((current / name).read_text(encoding="utf-8-sig")).get("version")
+        except (OSError, ValueError, AttributeError):
+            continue
+        return v if isinstance(v, str) else None
+    return None
 
 
 def _local_manifest(info: dict) -> Path | None:
