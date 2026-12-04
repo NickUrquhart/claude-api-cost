@@ -339,8 +339,9 @@ def cmd_update(args):
     except updates.UpdateFailed as exc:
         print(f"Update failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Updated to {latest}. The background job, the report and the "
-          f"{'tray icon' if sys.platform == 'win32' else 'menu bar app'} switch over within a minute.")
+    extra = {"win32": ", the report and the tray icon", "darwin": ", the report and the menu bar app"}.get(
+        sys.platform, " and the report")
+    print(f"Updated to {latest}. The background job{extra} switch over within a minute.")
     return 0
 
 

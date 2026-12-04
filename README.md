@@ -10,7 +10,8 @@ What you get:
 - **A live report** in your browser: this cycle's cost and projection, the comparison
   with your plan, a daily chart, and tables per model and per project.
 - **Your usage limits at a glance:** the 5-hour and weekly limits in the macOS menu bar
-  or the Windows tray, coloured green, yellow, orange or red as you use them up.
+  or the Windows tray, coloured green, yellow, orange or red as you use them up. On Linux
+  the status line shows them.
 - **Claude Code's status line**, showing the model, how much context is used, both limits
   and this cycle's cost.
 
@@ -82,26 +83,43 @@ Scoop installs its own Python alongside. Windows 11 puts new tray icons behind t
 arrow. To keep this one in view, turn it on under Settings › Personalisation › Taskbar ›
 Other system tray icons, where it is listed as `claude-api-cost-tray.exe`.
 
-### Linux and other systems
+### Linux (Python 3.10 or later, git)
 
-There is no packaged version yet, so you get the report and the command line, but no
-background job or tray icon. You need Python 3.10 or later:
+The installer puts everything in your home folder: no `sudo`, no `pip`, no other
+packages. It installs the latest release:
 
 ```bash
-pipx install "git+ssh://git@github.com/NickUrquhart/claude-api-cost.git"   # or: python -m pip install .
+repo=git@github.com:NickUrquhart/claude-api-cost.git
+tag=$(git ls-remote --tags --refs --sort=-v:refname "$repo" 'v*' | head -1 | sed 's|.*refs/tags/||')
+d=$(mktemp -d) && git clone --quiet --depth 1 --branch "$tag" "$repo" "$d" && python3 -I "$d/packaging/linux/install.py"
+rm -rf "$d"
+claude-api-cost init
+claude-api-cost start    # live report, Claude Code status line, background job (systemd user timer)
+claude-api-cost open     # or `claude-api-cost report` in the terminal
+```
+
+There is no tray icon on Linux, because desktops don't share one standard for it.
+Claude Code's status line shows your limits instead. The background job runs while
+you're logged in; `loginctl enable-linger` keeps it running when you aren't. Without
+systemd user services (for example WSL without systemd, or a container), `start` sets
+the status line and tells you the cron line to add.
+
+### Anything else, or from a checkout
+
+```bash
+python -m pip install .            # or pipx install . ; add ".[chat]" for the Claude.ai chat estimate
 claude-api-cost init
 claude-api-cost refresh && claude-api-cost open
 ```
 
-To keep the report up to date, run `claude-api-cost refresh` every minute from cron
-(`* * * * * /full/path/to/claude-api-cost refresh`). For the Claude.ai chat estimate,
-install with the `chat` extra instead (`".[chat]"`).
+That gives you the report and the commands, but no background job. Run
+`claude-api-cost refresh` every minute from cron to keep the report current.
 
 ## Using it
 
 | Command | What it does |
 |---|---|
-| `claude-api-cost start` | Starts the background job (refreshes the report every minute), the menu bar item or tray icon (also at login), and Claude Code's status line |
+| `claude-api-cost start` | Starts the background job (refreshes the report every minute), the menu bar item or tray icon (also at login; not on Linux), and Claude Code's status line |
 | `claude-api-cost stop` | Turns all of that off again |
 | `claude-api-cost open` | Opens the live report |
 | `claude-api-cost update` | Installs a newer version (see [Updates](#updates)) |
@@ -175,7 +193,8 @@ release. It uses access your computer already has, and stores or reads no token 
 - **macOS:** the Homebrew tap's own git remote, over SSH. If you set Homebrew's SSH
   settings (`HOMEBREW_SSH_CONFIG_PATH`), it uses those.
 - **Windows:** the GitHub CLI's sign-in, from Windows Credential Manager.
-- **Either, once the repository is public:** GitHub's public API, with no sign-in.
+- **Linux:** the git address it was installed from, over SSH with your key.
+- **Any of them, once the repository is public:** GitHub's public API, with no sign-in.
 
 When there is a newer release, the menu and the report say *Update available: X. Run:
 claude-api-cost update*. `claude-api-cost update --check` asks straight away.
@@ -184,6 +203,8 @@ claude-api-cost update*. `claude-api-cost update --check` asks straight away.
 - **macOS:** pulls this tap only and upgrades this formula only. No other formula is
   upgraded or cleaned up, and Homebrew's own auto-update is off. Then it removes the
   previous version.
+- **Linux:** clones that release into a temporary folder and runs its own installer,
+  which swaps the new program in. Then it deletes the temporary folder.
 - **Windows:** downloads this release only, runs `scoop update claude-api-cost`, then
   removes the previous version and its cached download. Like every
   `scoop update <app>`, Scoop also refreshes its own bucket lists if they are more than 3
@@ -208,16 +229,18 @@ It lists everything it put on your computer, asks once, then removes it all:
 - the program;
 - the package manager's cached download;
 - on macOS, the Homebrew trust entry and tap. On Windows, the bucket if it holds nothing
-  else.
+  else. On Linux, the command in `~/.local/bin`.
 
 `--keep-data` keeps your settings, usage history and report. Claude Code's own files are
 only ever read, and are left alone.
 
 **If the program is removed some other way** (`brew uninstall`,
-`scoop uninstall claude-api-cost`, or deleting it), it still cleans up after itself:
+`scoop uninstall claude-api-cost`, or deleting its folder), it still cleans up after
+itself:
 - `scoop uninstall` runs the same clean-up straight away.
-- Homebrew can't run anything when it uninstalls a formula. Instead, the background job
-  checks each time it runs that the program is still there. Once it has been gone for 10
+- Homebrew can't run anything when it uninstalls a formula, and a deleted folder can't
+  either. Instead, the background job checks each time it runs that the program is still
+  there. Once it has been gone for 10
   minutes, the job removes everything above, then itself. The wait means a normal
   upgrade, which removes the program for a moment, never sets it off.
 - Only Homebrew's cache, trust entry and tap stay behind. Remove those with
@@ -273,17 +296,16 @@ Settings are in `config.json` in the data folder (`claude-api-cost init` creates
 
 ## Where things live
 
-| | macOS | Windows |
-|---|---|---|
-| Program | `$(brew --prefix)/opt/claude-api-cost` | `~\scoop\apps\claude-api-cost` |
-| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray program) |
-| Background job | `~/Library/LaunchAgents/local.claude-api-cost.refresh.plist` | Task Scheduler: `claude-api-cost refresh` (every minute, no window) |
-| Menu bar item / tray icon at login | `~/Library/LaunchAgents/local.claude-api-cost.menubar.plist` | Settings › Apps › Startup: `claude-api-cost` |
-| Sandbox | `~/Library/Containers/local.claude-api-cost.menubar` | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` |
-| Status line | `statusLine` in Claude Code's `settings.json` | the same |
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| Program | `$(brew --prefix)/opt/claude-api-cost` | `~\scoop\apps\claude-api-cost` | `~/.local/lib/claude-api-cost`, command in `~/.local/bin` |
+| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray program) | `~/.local/share/claude-api-cost` |
+| Background job | `~/Library/LaunchAgents/local.claude-api-cost.refresh.plist` | Task Scheduler: `claude-api-cost refresh` (every minute, no window) | `~/.config/systemd/user/claude-api-cost-refresh.{service,timer}` |
+| Menu bar item / tray icon at login | `~/Library/LaunchAgents/local.claude-api-cost.menubar.plist` | Settings › Apps › Startup: `claude-api-cost` | none |
+| Sandbox | `~/Library/Containers/local.claude-api-cost.menubar` | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` | none (no tray program) |
+| Status line | `statusLine` in Claude Code's `settings.json` | the same | the same |
 
-On Linux the data folder is `~/.local/share/claude-api-cost`. To use another folder,
-set `CLAUDE_API_COST_HOME` or pass `--data-dir`.
+To use another data folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir`.
 
 ## Privacy and security
 
@@ -325,8 +347,9 @@ set `CLAUDE_API_COST_HOME` or pass `--data-dir`.
   sandbox on your PC, and reports that Windows refused them.
 - **The program runs isolated.** It runs Python in isolated mode (`-I`: no `PYTHONPATH`,
   user site-packages or current folder), from files compiled at install time. The
-  background jobs are per-user and store no password. On Windows the background job runs
-  only while you are signed in. Updates never run `gh` or `git` from the current folder.
+  background jobs are per-user and store no password: a launchd agent on macOS, a
+  scheduled task on Windows and a systemd user timer on Linux. On Windows and Linux the
+  job runs only while you are signed in. Updates never run `gh` or `git` from the current folder.
 
 ## How the cost is worked out
 
@@ -429,9 +452,10 @@ python -m pytest                                   # never touches your real set
 cargo test --manifest-path tray/Cargo.toml         # the Windows tray's logic (runs anywhere)
 ```
 
-CI (`.github/workflows/windows.yml`) builds the tray and runs its sandbox self-test on
-Windows. It then installs the tool with Scoop and checks the full cycle on a real
-machine:
+CI checks the full cycle on real machines. `.github/workflows/windows.yml` builds the
+tray, runs its sandbox self-test and installs the tool with Scoop.
+`.github/workflows/linux.yml` installs it on Ubuntu with the system's Python and a real
+systemd user timer. Both check:
 - start, the status line and the background job;
 - an update, and the tray switching to the new version;
 - the three ways of removing it.
@@ -445,8 +469,9 @@ machine:
    release. Copy its `claude-api-cost.json` into `bucket/`.
 3. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to its
    commit (`git rev-parse vX.Y.Z^{commit}`). Commit and push.
-4. Each computer's menu then shows the update within a day; `claude-api-cost update`
-   installs it.
+4. Each computer's menu (or, on Linux, the report) then shows the update within a day;
+   `claude-api-cost update` installs it. Linux installs come straight from the tag, so
+   they need no extra step.
 
 ## Licence
 

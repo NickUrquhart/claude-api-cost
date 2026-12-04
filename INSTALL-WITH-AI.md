@@ -10,7 +10,7 @@ claude-api-cost works out what the person's Claude usage would cost at Anthropic
 prices, each billing cycle. It sets up:
 - a background job that keeps a live HTML report up to date;
 - a menu bar item (macOS) or tray icon (Windows) showing their 5-hour and weekly usage
-  limits;
+  limits (on Linux, Claude Code's status line shows them);
 - Claude Code's status line, which is where those limit figures come from.
 
 It reads Claude Code's local transcripts and stores token counts only. It never needs
@@ -21,7 +21,7 @@ a password, cookie or API key.
 - **Work with the person.** Say what you are about to do before each part. Ask before
   you install a package manager, change a setting outside this tool, or remove anything.
 - **No administrator rights.** Never use `sudo`, "Run as administrator" or an elevated
-  shell. If something needs them, stop and tell the person.
+  shell, and never `pip install` into a system Python. If something needs them, stop and tell the person.
 - **Secrets never appear in your output.** Never print, open, copy, upload or quote
   tokens, passwords, cookies, Keychain items or private keys. Don't run `gh auth token`.
   Find a file that may hold one by its name or with `grep -l` (names only).
@@ -42,8 +42,9 @@ The repository `NickUrquhart/claude-api-cost` on GitHub may be private. You need
 access to it with credentials the computer already has. Try the first that works:
 - `gh api repos/NickUrquhart/claude-api-cost/contents/<path> -H "Accept: application/vnd.github.raw"`
   (the GitHub CLI, if it is signed in);
-- on macOS, the access steps at the top of [docs/ai-install/macos.md](docs/ai-install/macos.md)
-  (SSH).
+- over SSH with git, as in the access part of the macOS and Linux guides:
+  `git clone --depth 1 git@github.com:NickUrquhart/claude-api-cost.git` into a temporary
+  folder (delete it afterwards).
 
 If neither works, ask the person to open the file in their browser and paste it to you.
 
@@ -53,10 +54,10 @@ If neither works, ask the person to open the file in their browser and paste it 
 |---|---|---|
 | macOS 13 or later | [docs/ai-install/macos.md](docs/ai-install/macos.md) | Homebrew install, menu bar item, background job, status line |
 | Windows 10 or 11 | [docs/ai-install/windows.md](docs/ai-install/windows.md) | Scoop install, tray icon, background job, status line |
-| Linux | none yet | Tell the person it isn't packaged for Linux yet. The README's "Linux and other systems" section has a manual, report-only setup. |
+| Linux with Python 3.10 or later | [docs/ai-install/linux.md](docs/ai-install/linux.md) | Its own installer (no sudo), background job (systemd user timer), status line; no tray icon |
 
-Both guides check access first, then install, set up and start the tool, then check that
-everything works.
+Each guide checks access first, then installs, sets up and starts the tool, and ends by
+checking that everything works.
 
 ## Ask the person once, near the start
 
