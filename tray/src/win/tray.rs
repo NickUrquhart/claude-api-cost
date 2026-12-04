@@ -12,11 +12,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GdiFlush,
     SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FW_BOLD, HBITMAP, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DT_VCENTER, FW_SEMIBOLD, GDI_ERROR, GetGlyphOutlineW, FIXED, GGO_NATIVE, GLYPHMETRICS, HBITMAP, HDC, MAT2,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -24,7 +25,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetMenuItemCount, GetMessageW, InsertMenuItemW, LoadIconW, PostMessageW,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetMenuItemCount, GetMessageW, InsertMenuItemW, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
     HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFT_STRING, MF_SEPARATOR, MF_STRING,
     MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK, SM_CXSMICON, SW_SHOWNORMAL,
@@ -139,9 +140,16 @@ pub fn post(hwnd: isize, d: Display) {
 
 // ------------------------------------------------------------------ drawing
 
+/// The size the taskbar shows the icon at: its own scale, which can differ from the one Windows
+/// started with (scale changed since signing in), so Windows needn't stretch the icon and blur it.
 fn icon_size() -> i32 {
-    // SAFETY: simple metric queries.
-    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.clamp(16, 64)
+    // SAFETY: simple window and metric queries.
+    unsafe {
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        let dpi = if taskbar.is_null() { 0 } else { GetDpiForWindow(taskbar) };
+        GetSystemMetricsForDpi(SM_CXSMICON, if dpi == 0 { GetDpiForSystem() } else { dpi })
+    }
+    .clamp(16, 64)
 }
 
 /// A top-down 32-bit DIB section; returns (bitmap, pixel pointer).
@@ -161,18 +169,53 @@ unsafe fn dib(size: i32) -> Option<(HBITMAP, *mut u32)> {
     (!bmp.is_null() && !bits.is_null()).then_some((bmp, bits.cast()))
 }
 
-/// The number's coverage mask, drawn by Windows in its UI font.
+/// The number's coverage mask, in Segoe UI Semibold. Windows fits each glyph's outline to the
+/// pixel grid at this size and the outline is filled and smoothed here (raster::text_coverage):
+/// Windows' own smoothing is off for this font at icon sizes, which leaves hard, heavy steps.
 unsafe fn text_mask(text: &str, l: &raster::Layout) -> Vec<u8> {
-    let s = l.size;
-    let mut mask = vec![0u8; (s * s) as usize];
-    let Some((bmp, bits)) = dib(s) else { return mask };
     let dc = CreateCompatibleDC(null_mut());
-    let old_bmp = SelectObject(dc, bmp);
     let face = wide("Segoe UI");
-    let font = CreateFontW(-raster::font_px(l, text.chars().count()), 0, 0, 0, FW_BOLD as i32, 0, 0, 0,
+    let font = CreateFontW(-raster::font_px(l, text.chars().count()), 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0,
                            u32::from(DEFAULT_CHARSET), u32::from(OUT_DEFAULT_PRECIS), u32::from(CLIP_DEFAULT_PRECIS),
                            u32::from(ANTIALIASED_QUALITY), u32::from(DEFAULT_PITCH), face.as_ptr());
     let old_font = SelectObject(dc, font);
+    let mask = match outlines(dc, text).and_then(|g| raster::text_coverage(&g, l)) {
+        Some(mask) => mask,
+        None => drawn_text(dc, text, l),
+    };
+    SelectObject(dc, old_font);
+    DeleteObject(font);
+    DeleteDC(dc);
+    mask
+}
+
+/// Each character's outline as fitted to the pixel grid, with its advance, in the font selected
+/// into `dc`.
+unsafe fn outlines(dc: HDC, text: &str) -> Option<Vec<raster::Glyph>> {
+    let (one, zero) = (FIXED { fract: 0, value: 1 }, FIXED { fract: 0, value: 0 });
+    let identity = MAT2 { eM11: one, eM12: zero, eM21: zero, eM22: one };
+    let mut glyphs = Vec::new();
+    for ch in text.chars() {
+        let mut gm: GLYPHMETRICS = zeroed();
+        let n = GetGlyphOutlineW(dc, ch as u32, GGO_NATIVE, &mut gm, 0, null_mut(), &identity);
+        if n == GDI_ERROR as u32 || n > 1 << 20 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if n > 0 && GetGlyphOutlineW(dc, ch as u32, GGO_NATIVE, &mut gm, n, buf.as_mut_ptr().cast(), &identity) != n {
+            return None;
+        }
+        glyphs.push((raster::parse_outline(&buf), f32::from(gm.gmCellIncX)));
+    }
+    Some(glyphs)
+}
+
+/// Fallback: the text as Windows draws it.
+unsafe fn drawn_text(dc: HDC, text: &str, l: &raster::Layout) -> Vec<u8> {
+    let s = l.size;
+    let mut mask = vec![0u8; (s * s) as usize];
+    let Some((bmp, bits)) = dib(s) else { return mask };
+    let old_bmp = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as _);
     SetTextColor(dc, 0x00ff_ffff);
     // A dash sits low in its line; lift it to the middle like the digits.
@@ -185,10 +228,7 @@ unsafe fn text_mask(text: &str, l: &raster::Layout) -> Vec<u8> {
     for (m, p) in mask.iter_mut().zip(px) {
         *m = ((p >> 16) & 0xff).max(p & 0xff) as u8;
     }
-    SelectObject(dc, old_font);
     SelectObject(dc, old_bmp);
-    DeleteObject(font);
-    DeleteDC(dc);
     DeleteObject(bmp);
     mask
 }
@@ -465,7 +505,7 @@ mod tests {
             Icon { text: "!".into(), fill: Band::Critical.fill(), ink: Band::Critical.ink(), meter: None },
             Icon { text: "–".into(), fill: crate::model::NEUTRAL_FILL, ink: crate::model::NEUTRAL_INK, meter: None },
         ];
-        let sizes = [16, 20, 24, 32, 48];
+        let sizes = [16, 20, 24, 28, 32, 48];
         let cell = 56;
         let (w, h) = (cell * specs.len() as i32 * 2, cell * (sizes.len() as i32 + 1));
         let mut img = vec![0u32; (w * h) as usize];
