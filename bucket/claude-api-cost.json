@@ -1,11 +1,11 @@
 {
-    "version": "0.8.0",
+    "version": "0.8.1",
     "description": "What your Claude usage would cost at Anthropic API prices: a live report, a sandboxed tray icon and a Claude Code status line.",
     "homepage": "https://github.com/NickUrquhart/claude-api-cost",
     "license": "MIT",
     "depends": "main/python",
-    "url": "https://github.com/NickUrquhart/claude-api-cost/releases/download/v0.8.0/claude-api-cost-0.8.0-windows.zip",
-    "hash": "1836d62c4bd7dc1a7cdd87574cd7b431401a6ae28bc9af3769f18e5b8d0ded69",
+    "url": "https://github.com/NickUrquhart/claude-api-cost/releases/download/v0.8.1/claude-api-cost-0.8.1-windows.zip",
+    "hash": "28ed9c59a51f0a625a9a5af389356970d70797e05ed729951b26a507164e5487",
     "bin": "claude-api-cost.cmd",
     "uninstaller": {
         "script": [
