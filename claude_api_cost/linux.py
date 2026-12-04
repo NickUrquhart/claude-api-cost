@@ -29,6 +29,19 @@ LAUNCHER = "launcher.py"
 MARKER = "program-missing-since"
 GRACE_SECONDS = background.GRACE_SECONDS
 COMMAND_TAG = "# claude-api-cost command, written by packaging/linux/install.py"
+# Where updates may come from: a git address over SSH (user@host:path or ssh://), HTTPS, or a folder
+# on this computer. Nothing else: no git transport helpers (ext::), plain git:// or http://, or
+# anything that could be read as an option. The installer has the same pattern (a test checks).
+SOURCE_PATTERN = r"(?:[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/-]+|(?:ssh|https)://[A-Za-z0-9._@:-]+/[A-Za-z0-9._~/-]+|/[^\x00-\x1f\x7f]+)"
+
+
+def valid_source(source) -> bool:
+    return isinstance(source, str) and "::" not in source and re.fullmatch(SOURCE_PATTERN, source) is not None
+
+
+def _plain(text: str) -> bool:
+    """No control characters (they could start a new line in a unit file or a script)."""
+    return not any(ord(c) < 32 or ord(c) == 127 for c in text)
 
 
 def program_dir() -> Path:
@@ -56,10 +69,12 @@ def read_record(program: Path) -> dict | None:
         return None
     if not isinstance(rec, dict) or rec.get("installer") != INSTALLER:
         return None
-    text = {k: rec.get(k) if isinstance(rec.get(k), str) else None
+    text = {k: rec.get(k) if isinstance(rec.get(k), str) and _plain(rec.get(k)) else None
             for k in ("version", "source", "python", "command")}
     if not text["python"] or not Path(text["python"]).is_absolute():
         return None
+    if not valid_source(text["source"]):
+        text["source"] = None  # updates then say so, rather than fetching from somewhere odd
     return {"program": program, **text}
 
 
@@ -84,7 +99,10 @@ def systemd_available() -> bool:
 # ------------------------------------------------------------------ the job's files
 
 def _exec_arg(value: str) -> str:
-    """One ExecStart= word, with systemd's specifiers (%) neutralised; quoted only if it needs it."""
+    """One ExecStart= word, with systemd's specifiers (%) neutralised; quoted only if it needs it.
+    Control characters are refused, not quoted: a new line would start another directive."""
+    if not _plain(value):
+        raise ValueError(f"refusing a path with control characters in a unit file: {value!r}")
     value = value.replace("%", "%%")
     if re.fullmatch(r"[A-Za-z0-9_./+%-]+", value):
         return value
@@ -259,6 +277,9 @@ def start(install: dict | None, ddir: Path, replace_statusline: bool = False) ->
         raise ValueError("`start` sets up the background job when claude-api-cost is installed with its Linux "
                          "installer (see README). Otherwise run `claude-api-cost refresh` from cron every minute.")
     command = Path(install["command"] or command_path())
+    if not Path(install["python"]).is_file():
+        raise ValueError(f"The Python it was installed with ({install['python']}) is gone: run the installer again "
+                         "with the Python you have now (see README).")
     ddir.mkdir(parents=True, exist_ok=True)
     notes = [background.connect_statusline(command, replace_statusline)]
     if not systemd_available():
@@ -305,7 +326,7 @@ def stop() -> list[str]:
 def sync(install: dict | None, ddir: Path) -> list[str]:
     """After an update: bring the launcher and the job's files up to date. Never restarts the job
     from inside itself; systemd reads the new files on the next run."""
-    if install is None or not (ddir / LAUNCHER).exists():
+    if install is None or not (ddir / LAUNCHER).exists() or not Path(install["python"]).is_file():
         return []
     updated = []
     if _write(ddir / LAUNCHER, launcher_source(install, ddir)):

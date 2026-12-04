@@ -1128,7 +1128,7 @@ def test_check_asks_the_taps_own_remote_with_homebrews_ssh_settings(tmp_path, mo
         cmd, "a1\trefs/tags/v0.6.2\nb2\trefs/tags/v0.10.0\nc3\trefs/tags/not-a-version\n"))
     assert updates.latest_from_tap(hb) == "0.10.0"
     cmd, env = calls[0]
-    assert cmd[1:] == ["-C", str(tap), "ls-remote", "--tags", "--refs", "origin"]
+    assert cmd[1:] == ["-C", str(tap), "ls-remote", "--tags", "--refs", "--", "origin"]
     assert env["GIT_TERMINAL_PROMPT"] == "0"
     assert env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes -o ConnectTimeout=20 -F /Users/me/.ssh/homebrew-ssh-config"
     monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: _completed(cmd, rc=128))
@@ -1386,6 +1386,7 @@ def test_linux_launcher_spares_foreign_files_status_lines_and_commands(tmp_path,
     assert Path(install["command"]).exists() and "other-tool" in settings.read_text()
 
 
+@linux_only_paths
 def test_linux_unit_files_quote_and_escape(tmp_path):
     from claude_api_cost import linux
     text = linux.service_text("/usr/bin/python3", Path("/home/a b/50%/launcher.py"))
@@ -1393,6 +1394,8 @@ def test_linux_unit_files_quote_and_escape(tmp_path):
     assert "ExecStart=/usr/bin/python3 -I /home/me/.local/share/claude-api-cost/launcher.py" in \
         linux.service_text("/usr/bin/python3", Path("/home/me/.local/share/claude-api-cost/launcher.py"))
     assert "OnCalendar=*-*-* *:*:00" in linux.timer_text()
+    with pytest.raises(ValueError):  # a new line would start another directive
+        linux.service_text("/usr/bin/python3\nExecStartPost=/bin/evil", Path("/home/me/launcher.py"))
 
 
 @linux_only_paths
@@ -1465,6 +1468,27 @@ def test_linux_installer_installs_into_home_and_replaces_in_place(tmp_path):
     assert r.returncode == 1 and "wasn't written by this installer" in r.stderr
 
 
+@linux_only_paths
+def test_linux_update_sources_are_checked(tmp_path):
+    import importlib.util
+    from claude_api_cost import linux, updates
+    spec = importlib.util.spec_from_file_location("installer", Path(__file__).resolve().parents[1] / "packaging" / "linux" / "install.py")
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    assert installer.SOURCE_PATTERN == linux.SOURCE_PATTERN
+    for ok in ("git@github.com:NickUrquhart/claude-api-cost.git", "git@github-claude-api-cost:NickUrquhart/claude-api-cost.git",
+               "https://github.com/NickUrquhart/claude-api-cost", "ssh://git@github.com/NickUrquhart/claude-api-cost.git",
+               "/home/runner/work/claude-api-cost/claude-api-cost"):
+        assert linux.valid_source(ok), ok
+    for bad in ("ext::sh -c touch% /tmp/pwned", "--upload-pack=touch /tmp/x", "-oProxyCommand=x", "git://example.com/x",
+                "http://example.com/x", "relative/path", "file::/x", "/home/me/x\ny", "", None, 5):
+        assert not linux.valid_source(bad), bad
+    with pytest.raises(updates.CheckFailed):
+        updates.latest_from_git("ext::sh -c id")
+    assert updates.plain_git_env()["GIT_ALLOW_PROTOCOL"] == "ssh:https:file"
+
+
+@linux_only_paths
 def test_linux_check_and_update_use_the_recorded_source_only(tmp_path, monkeypatch):
     from claude_api_cost import linux, updates
     monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: _completed(
@@ -1487,7 +1511,7 @@ def test_linux_check_and_update_use_the_recorded_source_only(tmp_path, monkeypat
     monkeypatch.setattr(updates, "_run", run)
     updates.update_linux(install, "0.8.1", quiet=True)
     clone, installer = calls
-    assert clone[-4:-1] == ["--branch", "v0.8.1", install["source"]]
+    assert clone[-5:-1] == ["--branch", "v0.8.1", "--", install["source"]]
     assert installer[:2] == ["/usr/bin/python3", "-I"] and installer[-2:] == ["--source", install["source"]]
     assert not Path(clone[-1]).parent.exists()  # the temporary folder is gone
     with pytest.raises(updates.UpdateFailed, match="still says 0.8.1"):

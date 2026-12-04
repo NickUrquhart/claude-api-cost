@@ -96,13 +96,17 @@ def brew_ssh_config(prefix: Path) -> str | None:
     return value
 
 
+# Git may only use these transports here: no transport helpers (ext::), plain git:// or http://.
+ALLOWED_PROTOCOLS = "ssh:https:file"
+
+
 def git_env(prefix: Path) -> dict:
     """Never prompt (no terminal in the background job); use Homebrew's SSH settings."""
     ssh = "ssh -o BatchMode=yes -o ConnectTimeout=20"
     cfg = brew_ssh_config(prefix)
     if cfg:
         ssh += f" -F {shlex.quote(cfg)}"
-    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": ssh}
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": ssh, "GIT_ALLOW_PROTOCOL": ALLOWED_PROTOCOLS}
 
 
 def _which(name: str) -> str | None:
@@ -126,7 +130,7 @@ def latest_from_tap(hb: dict) -> str:
     if tap is None:
         raise CheckFailed("the Homebrew tap wasn't found")
     try:
-        r = _run([_git(), "-C", str(tap), "ls-remote", "--tags", "--refs", "origin"], env=git_env(hb["prefix"]))
+        r = _run([_git(), "-C", str(tap), "ls-remote", "--tags", "--refs", "--", "origin"], env=git_env(hb["prefix"]))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CheckFailed(f"git: {exc}") from None
     if r.returncode != 0:
@@ -312,13 +316,16 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
 
 def plain_git_env() -> dict:
     """Never prompt (no terminal in the background job)."""
-    return {**os.environ, "GIT_TERMINAL_PROMPT": "0",
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": ALLOWED_PROTOCOLS,
             "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20"}
 
 
 def latest_from_git(source: str) -> str:
+    from . import linux
+    if not linux.valid_source(source):
+        raise CheckFailed(f"the update source recorded at install isn't a git address this tool uses: {source!r}")
     try:
-        r = _run([_git(), "ls-remote", "--tags", "--refs", source], env=plain_git_env())
+        r = _run([_git(), "ls-remote", "--tags", "--refs", "--", source], env=plain_git_env())
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CheckFailed(f"git: {exc}") from None
     if r.returncode != 0:
@@ -334,13 +341,14 @@ def update_linux(install: dict, version: str, quiet: bool) -> None:
     which replaces the program in place. The temporary folder is deleted afterwards."""
     import tempfile
     from . import linux
-    if not install.get("source"):
-        raise UpdateFailed("no git source was recorded at install: install the new version the way you did before")
+    if not linux.valid_source(install.get("source")) or not parse(version):
+        raise UpdateFailed("no usable git source was recorded at install: install the new version the way you did "
+                           "before (see README)")
     temp = Path(tempfile.mkdtemp(prefix=f"{FORMULA}-"))
     try:
         src = temp / "src"
         r = _run([_git(), "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch",
-                  f"v{version}", install["source"], str(src)], env=plain_git_env(), timeout=INSTALL_TIMEOUT)
+                  f"v{version}", "--", install["source"], str(src)], env=plain_git_env(), timeout=INSTALL_TIMEOUT)
         if r.returncode != 0:
             raise UpdateFailed(f"git clone: {_last_line(r)}")
         installer = src / "packaging" / "linux" / "install.py"

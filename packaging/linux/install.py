@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 APP = "claude-api-cost"
 INSTALLER = "claude-api-cost-linux"   # must match claude_api_cost/linux.py
 COMMAND_TAG = "# claude-api-cost command, written by packaging/linux/install.py"
+SOURCE_PATTERN = r"(?:[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[A-Za-z0-9._~/-]+|(?:ssh|https)://[A-Za-z0-9._@:-]+/[A-Za-z0-9._~/-]+|/[^\x00-\x1f\x7f]+)"
 
 RUN_PY = """import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -95,7 +96,12 @@ def main(argv=None) -> int:
             return fail(f"{program} exists and wasn't made by this installer; nothing changed.")
 
     source = args.source or origin()
+    if source and ("::" in source or not re.fullmatch(SOURCE_PATTERN, source)):
+        return fail(f"{source!r} isn't a git address updates can come from: use git@host:path, ssh://, https:// or "
+                    "a folder's full path.")
     python = interpreter()
+    if any(ord(c) < 32 or ord(c) == 127 for c in python + str(home)):
+        return fail("the Python or home folder path has control characters in it")
     # Build the new copy next to the old one, then swap them, so a running job never sees half a program.
     stage = program.parent / f".{APP}.{os.getpid()}.new"
     old = program.parent / f".{APP}.{os.getpid()}.old"
