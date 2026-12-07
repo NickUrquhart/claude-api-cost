@@ -15,6 +15,16 @@ from claude_api_cost import chat_export, claude_code, cycles, db, pricing, repor
 SEED = json.loads((Path(pricing.__file__).parent / "price_seed.json").read_text())
 
 
+def _pretend_platform(monkeypatch, module, platform):
+    """Make one module see another platform, without changing sys.platform for everything else."""
+    class Sys:
+        def __getattr__(self, name):
+            return getattr(sys, name)
+    fake = Sys()
+    fake.platform = platform
+    monkeypatch.setattr(module, "sys", fake)
+
+
 def book():
     return pricing.PriceBook(json.loads(json.dumps(SEED)))
 
@@ -542,7 +552,7 @@ def test_statusline_strips_escape_codes_from_model_name(tmp_path):
 def _home(tmp_path, monkeypatch):
     from claude_api_cost import background
     calls = []
-    monkeypatch.setattr(background.sys, "platform", "darwin")
+    _pretend_platform(monkeypatch, background, "darwin")
     monkeypatch.setattr(background.Path, "home", staticmethod(lambda: tmp_path))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setattr(background, "_launchctl", lambda *a: calls.append(a) or type(
@@ -555,6 +565,13 @@ def _home(tmp_path, monkeypatch):
         f.chmod(0o755)
     (tmp_path / "claude").mkdir()
     return background, calls, prefix
+
+
+def test_pretending_to_be_macos_is_local_to_the_module(tmp_path, monkeypatch):
+    real = sys.platform
+    background, _calls, _prefix = _home(tmp_path, monkeypatch)
+    assert background.sys.platform == "darwin" and sys.platform == real  # not everyone else's sys
+    assert background.sys.executable == sys.executable
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
@@ -583,6 +600,12 @@ def test_start_and_stop(tmp_path, monkeypatch):
     assert json.loads(settings.read_text()) == {"theme": "dark"}
 
 
+def _assert_no_real_tools_called():
+    """Children get PATH with recording fakes first (conftest.py); none of them may have been run."""
+    calls = Path(os.environ["PATH"].split(os.pathsep)[0]) / "calls.log"
+    assert not calls.exists(), calls.read_text()
+
+
 def _run_wrapper(background, tmp_path, check, ddir, label, grace):
     import subprocess
     log = tmp_path / "launchctl.log"
@@ -592,6 +615,7 @@ def _run_wrapper(background, tmp_path, check, ddir, label, grace):
     script = background.wrapper([str(check), "refresh"], check, label, ddir,
                                 keep_alive=False, grace=grace, launchctl=str(stub))
     r = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=60)
+    _assert_no_real_tools_called()
     return r, (log.read_text() if log.exists() else "")
 
 
@@ -736,6 +760,7 @@ def test_refresh_works_like_a_launchd_job_with_minimal_path(tmp_path):
     r = subprocess.run([sys.executable, "-I", str(keg / "libexec" / "run.py"), "--data-dir", str(ddir),
                         "refresh", "--force"], env=env, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
+    _assert_no_real_tools_called()  # PATH gained the fakes' folder first; the child never ran a tool by name
     assert (ddir / "report.html").exists() and not (ddir / "last_error.txt").exists()
 
 
@@ -748,7 +773,8 @@ def test_refresh_survives_upkeep_failure(tmp_path, monkeypatch):
     (ddir / "config.json").write_text(json.dumps({"claude_code_sources": [{"path": str(proj.parent)}]}))
     monkeypatch.setattr(pricing, "update_prices", lambda d: ([], []))
     monkeypatch.setattr(background, "sync_jobs", lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
-    monkeypatch.setattr(background.sys, "platform", "darwin")
+    _pretend_platform(monkeypatch, background, "darwin")
+    _pretend_platform(monkeypatch, cli, "darwin")
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
     assert "Background job upkeep failed: boom" in (ddir / "report.html").read_text()
 
@@ -822,6 +848,7 @@ def _launcher(tmp_path, monkeypatch, grace):
     import os
     import types
     monkeypatch.chdir(tmp_path)  # the launcher changes folder; put it back afterwards
+    monkeypatch.setattr(sys, "argv", list(sys.argv))  # main() sets it; put it back afterwards
     monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
     from claude_api_cost import background, windows
     calls = []
@@ -1117,12 +1144,20 @@ def test_refresh_checks_daily_and_tells_the_menu_bar_and_tray(tmp_path, monkeypa
     assert "update" not in json.loads((ddir / "summary.json").read_text())
 
 
-def test_refresh_shows_nothing_when_up_to_date_or_the_check_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answer", ["up to date", "check fails"])
+def test_refresh_shows_nothing_when_up_to_date_or_the_check_fails(tmp_path, monkeypatch, answer):
     from claude_api_cost import __version__, updates
     cli, ddir = _refresh_dir(tmp_path, monkeypatch)
-    monkeypatch.setattr(updates, "latest_version", lambda: __version__)
+
+    def latest():
+        if answer == "check fails":
+            raise updates.CheckFailed("no network")
+        return __version__
+
+    monkeypatch.setattr(updates, "latest_version", latest)
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
     assert "update" not in json.loads((ddir / "summary.json").read_text())
+    assert "Update available" not in (ddir / "report.html").read_text()
 
 
 def test_auto_update_tries_once_a_day_and_says_when_it_failed(tmp_path, monkeypatch):
@@ -1216,6 +1251,7 @@ def test_linux_launcher_and_uninstall_agree_on_which_files_are_ours(tmp_path, na
 def _linux_launcher(tmp_path, monkeypatch, grace):
     from claude_api_cost import background, linux
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", list(sys.argv))  # main() sets it; put it back afterwards
     install = _linux_install(tmp_path)
     ddir = tmp_path / "data"
     ns = {"__name__": "launcher"}
