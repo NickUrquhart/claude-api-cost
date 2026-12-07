@@ -436,20 +436,21 @@ def cmd_start(args):
         notes = background.start(hb["prefix"] if hb else None, ddir, menubar=not args.no_menubar,
                                  replace_statusline=args.replace_statusline)
     print("\n".join(notes))
-    if not args.no_menubar or sys.platform.startswith("linux"):
+    if background.statusline_is_ours() and (not args.no_menubar or sys.platform.startswith("linux")):
         print("Your usage limits appear after your next Claude Code reply (terminal or IDE).")
     return 0
 
 
 def cmd_stop(args):
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     if sys.platform == "win32":
         from . import windows
-        print("\n".join(windows.stop()))
+        print("\n".join(windows.stop(ddir)))
     elif sys.platform.startswith("linux"):
         from . import linux
-        print("\n".join(linux.stop()))
+        print("\n".join(linux.stop(ddir)))
     else:
-        print("\n".join(background.stop()))
+        print("\n".join(background.stop(ddir)))
     return 0
 
 

@@ -143,7 +143,7 @@ _LAUNCHER = r'''# claude-api-cost background job (Linux). Written by `claude-api
 # timer runs it every minute. It runs claude-api-cost's refresh while the program is installed.
 # If the program has been missing for {grace} seconds (it was removed some other way than
 # `claude-api-cost uninstall`), it removes everything claude-api-cost set up: Claude Code's
-# status line setting (only if it is claude-api-cost's), this data folder (only if it holds
+# status line setting (only if it is claude-api-cost's; the one it replaced comes back), this data folder (only if it holds
 # nothing but claude-api-cost's files), the claude-api-cost command (only if it is the
 # installer's), and then this job.
 import json, os, re, shutil, subprocess, sys, time
@@ -157,16 +157,13 @@ UNITS = {units!r}
 TIMER = {timer!r}
 GRACE = {grace!r}
 OWN = {own!r}
+SAVED = {saved!r}
 
+{settings_code}
 
 def own(name):
     m = re.fullmatch(r'\.(.+)\.\d+\.tmp', name)
     return name in OWN or bool(m and m.group(1) in OWN)
-
-
-def ours(status_line):
-    cmd = status_line.get('command', '') if isinstance(status_line, dict) else ''
-    return 'claude-api-cost' in cmd and cmd.rstrip().endswith('statusline')
 
 
 def systemctl(*args):
@@ -178,16 +175,9 @@ def systemctl(*args):
 
 def clean_up():
     try:
-        with open(SETTINGS, encoding='utf-8') as f:
-            d = json.load(f)
-        if isinstance(d, dict) and ours(d.get('statusLine')):
-            del d['statusLine']
-            tmp = os.path.join(os.path.dirname(SETTINGS), '.%s.%d.tmp' % (os.path.basename(SETTINGS), os.getpid()))
-            with open(tmp, 'w', encoding='utf-8') as f:
-                f.write(json.dumps(d, indent=2) + '\n')
-            os.replace(tmp, SETTINGS)
-    except (OSError, ValueError):
-        pass
+        disconnect(SETTINGS, os.path.join(DATA, SAVED))
+    except Exception:
+        pass  # a settings file that can't be edited safely is left alone; the rest still goes
     try:
         with open(COMMAND, encoding='utf-8') as f:
             if COMMAND_TAG in f.read(4096):
@@ -254,7 +244,8 @@ def launcher_source(install: dict, ddir: Path, grace: int = GRACE_SECONDS) -> st
     return _LAUNCHER.format(run=str(Path(install["program"]) / "run.py"), data=str(ddir),
                             settings=str(background.settings_path()), command=str(install["command"] or command_path()),
                             command_tag=COMMAND_TAG, units=[str(p) for p in unit_paths()], timer=TIMER,
-                            grace=int(grace), own=sorted(config.DATA_FILES))
+                            grace=int(grace), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
+                            settings_code=background.settings_code())
 
 
 def _write(path: Path, text: str) -> bool:
@@ -281,7 +272,7 @@ def start(install: dict | None, ddir: Path, replace_statusline: bool = False) ->
         raise ValueError(f"The Python it was installed with ({install['python']}) is gone: run the installer again "
                          "with the Python you have now (see README).")
     ddir.mkdir(parents=True, exist_ok=True)
-    notes = [background.connect_statusline(command, replace_statusline)]
+    notes = [background.connect_statusline(command, replace_statusline, ddir)]
     if not systemd_available():
         notes.append("No background job: systemd user services aren't available here (for example WSL without "
                      "systemd, or a container). To keep the report up to date, add this line with `crontab -e`:\n"
@@ -303,7 +294,7 @@ def is_running() -> bool:
     return any(p.exists() for p in unit_paths())
 
 
-def stop() -> list[str]:
+def stop(ddir: Path | None = None) -> list[str]:
     notes = []
     if is_running():
         try:
@@ -318,8 +309,8 @@ def stop() -> list[str]:
         except (OSError, subprocess.SubprocessError):
             pass
         notes.append("Background refresh stopped.")
-    if background.disconnect_statusline():
-        notes.append("Claude Code status line setting removed.")
+    if note := background.disconnect_statusline(ddir):
+        notes.append(note)
     return notes or ["Nothing was running."]
 
 

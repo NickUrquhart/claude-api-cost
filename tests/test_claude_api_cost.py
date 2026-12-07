@@ -584,8 +584,9 @@ def test_start_and_stop(tmp_path, monkeypatch):
     legacy.parent.mkdir(parents=True)
     legacy.write_text("old")
     ddir = tmp_path / "data"
-    with pytest.raises(ValueError):
-        background.start(prefix, ddir)  # someone else's status line: left alone unless asked
+    notes = background.start(prefix, ddir)  # someone else's status line: left alone unless asked...
+    assert "--replace-statusline" in " ".join(notes) and "other.sh" in settings.read_text()
+    assert background.plist_path(background.REFRESH_LABEL).exists()  # ...but the jobs are installed anyway
     background.start(prefix, ddir, replace_statusline=True)
     refresh = plistlib.loads(background.plist_path(background.REFRESH_LABEL).read_bytes())
     menu = plistlib.loads(background.plist_path(background.MENUBAR_LABEL).read_bytes())
@@ -594,10 +595,11 @@ def test_start_and_stop(tmp_path, monkeypatch):
     assert menu["KeepAlive"] == {"SuccessfulExit": False}
     assert not legacy.exists()
     assert background.is_ours(json.loads(settings.read_text())["statusLine"])
-    background.stop()
+    background.stop(ddir)
     assert not background.plist_path(background.REFRESH_LABEL).exists()
     assert not background.plist_path(background.MENUBAR_LABEL).exists()
-    assert json.loads(settings.read_text()) == {"theme": "dark"}
+    assert json.loads(settings.read_text()) == {"statusLine": {"type": "command", "command": "other.sh"},
+                                                "theme": "dark"}  # their own status line is back
 
 
 def _assert_no_real_tools_called():
@@ -685,7 +687,8 @@ def test_uninstall_also_removes_background_pieces(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 @pytest.mark.parametrize("name", [
-    "config.json", "report.html", ".limits.lock", "app", "price_history.tmp",
+    "config.json", "report.html", ".limits.lock", "app", "price_history.tmp", "replaced-statusline.json",
+    ".replaced-statusline.json.42.tmp",
     ".report.html.42.tmp", ".usage.sqlite.7.tmp", ".config.json.123456.tmp",
     ".diary.tmp", ".tmp", "..tmp", ".report.html.tmp", ".report.html.x.tmp", ".report.html.1.2.tmp",
     ".report.html.evil.12.tmp", ".notes.txt.12.tmp", "report.html.1.tmp", "notes.txt", "Config.json", "app2",

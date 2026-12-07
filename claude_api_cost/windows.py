@@ -130,7 +130,7 @@ _LAUNCHER = r'''# claude-api-cost background job (Windows). Written by `claude-a
 # program has been missing for {grace} seconds (it was removed some other way than
 # `claude-api-cost uninstall`), it removes everything claude-api-cost set up: the tray icon and
 # its sign-in entry, the tray's sandbox profile, Claude Code's status line setting (only if it is
-# claude-api-cost's), this data folder (only if it holds nothing but claude-api-cost's files),
+# claude-api-cost's; the one it replaced comes back), this data folder (only if it holds nothing but claude-api-cost's files),
 # and then this job. `scoop update` takes far less time than that.
 import json, os, re, shutil, subprocess, sys, time
 
@@ -144,18 +144,15 @@ TRAY = {tray!r}
 SANDBOX = {sandbox!r}
 GRACE = {grace!r}
 OWN = {own!r}
+SAVED = {saved!r}
 SYSTEM32 = os.path.join(os.environ.get('SystemRoot') or 'C:\\Windows', 'System32')
 NO_WINDOW = 0x08000000
 
+{settings_code}
 
 def own(name):
     m = re.fullmatch(r'\.(.+)\.\d+\.tmp', name)
     return name in OWN or bool(m and m.group(1) in OWN)
-
-
-def ours(status_line):
-    cmd = status_line.get('command', '') if isinstance(status_line, dict) else ''
-    return 'claude-api-cost' in cmd and cmd.rstrip().endswith('statusline')
 
 
 def system(exe, *args):
@@ -168,16 +165,9 @@ def system(exe, *args):
 
 def clean_up():
     try:
-        with open(SETTINGS, encoding='utf-8') as f:
-            d = json.load(f)
-        if isinstance(d, dict) and ours(d.get('statusLine')):
-            del d['statusLine']
-            tmp = os.path.join(os.path.dirname(SETTINGS), '.%s.%d.tmp' % (os.path.basename(SETTINGS), os.getpid()))
-            with open(tmp, 'w', encoding='utf-8', newline='\n') as f:
-                f.write(json.dumps(d, indent=2) + '\n')
-            os.replace(tmp, SETTINGS)
-    except (OSError, ValueError):
-        pass
+        disconnect(SETTINGS, os.path.join(DATA, SAVED))
+    except Exception:
+        pass  # a settings file that can't be edited safely is left alone; the rest still goes
     import winreg
     for key in RUN_KEYS:
         try:
@@ -249,7 +239,8 @@ if __name__ == '__main__':
 def launcher_source(run: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
     return _LAUNCHER.format(run=str(run), data=str(ddir), settings=str(background.settings_path()), task=TASK,
                             run_value=RUN_VALUE, run_keys=(RUN_KEY, APPROVED_KEY), tray=TRAY, sandbox=SANDBOX,
-                            grace=int(grace), own=sorted(config.DATA_FILES))
+                            grace=int(grace), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
+                            settings_code=background.settings_code())
 
 
 def task_xml(pythonw: Path, launcher: Path, workdir: Path) -> str:
@@ -434,7 +425,7 @@ def start(install: dict | None, ddir: Path, menubar: bool = True, replace_status
     notes = []
     if menubar:
         notes.append(background.connect_statusline(statusline_command(paths["python"], paths["run"]),
-                                                   replace_statusline))
+                                                   replace_statusline, ddir))
     _write(ddir / LAUNCHER, launcher_source(paths["run"], ddir))
     _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home()), ddir)
     _run("schtasks.exe", "/Run", "/TN", TASK)
@@ -453,15 +444,15 @@ def start(install: dict | None, ddir: Path, menubar: bool = True, replace_status
     return notes
 
 
-def stop() -> list[str]:
+def stop(ddir: Path | None = None) -> list[str]:
     notes = []
     if _remove_run_entry() | _stop_tray():
         notes.append("Tray icon stopped and removed from sign-in.")
     if task_exists():
         _run("schtasks.exe", "/Delete", "/TN", TASK, "/F")
         notes.append("Background refresh stopped.")
-    if background.disconnect_statusline():
-        notes.append("Claude Code status line setting removed.")
+    if note := background.disconnect_statusline(ddir):
+        notes.append(note)
     return notes or ["Nothing was running."]
 
 

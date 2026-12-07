@@ -9,6 +9,8 @@ from pathlib import Path
 
 APP = "claude-api-cost"
 
+SAVED_STATUSLINE = "replaced-statusline.json"
+
 # Everything this tool ever writes in its data folder. Files being written are named
 # .<name>.<pid>.tmp until they replace <name>. Deletion (uninstall, delete-data and the
 # background jobs' self-cleaning) refuses a folder holding anything else.
@@ -16,6 +18,8 @@ DATA_FILES = frozenset({
     "config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
     "usage.sqlite-wal", "usage.sqlite-shm", "report.html", "last_error.txt", "limits.json", ".limits.lock",
     "summary.json", "app",
+    # The status line the user had before --replace-statusline put ours in its place (restored on stop).
+    SAVED_STATUSLINE,
     # Windows only: the background job's launcher, the tray program, the tray's self-test files,
     # the job definition while it is being registered, and when the program went missing.
     "launcher.py", "claude-api-cost-tray.exe", "selftest-probe.txt", "selftest-write.tmp", "task.xml",

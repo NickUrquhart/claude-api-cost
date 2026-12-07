@@ -126,7 +126,7 @@ def plan(ddir: Path, keep_data: bool = False, hb: dict | None = None) -> list[tu
     steps: list[tuple[str, object]] = []
     if background.is_running() or background.statusline_is_ours():
         steps.append(("the background jobs, the menu bar app and its login item, and the Claude Code status line "
-                      "setting", background.stop))
+                      "setting", lambda: background.stop(ddir)))
     if background.container_path().exists():
         steps.append(("the menu bar app's sandbox folder", lambda: shutil.rmtree(background.container_path())))
     if not keep_data and ddir.exists():
@@ -196,7 +196,7 @@ def windows_plan(ddir: Path, keep_data: bool = False, install: dict | None = Non
     steps: list[tuple[str, object]] = []
     if windows.is_running() or background.statusline_is_ours():
         steps.append(("the background job, the tray icon and its sign-in entry, and the Claude Code status line "
-                      "setting", windows.stop))
+                      "setting", lambda: windows.stop(ddir)))
     if windows.sandbox_profile_dir().exists():
         steps.append(("the tray's sandbox profile", windows.remove_sandbox_profile))
     if not keep_data and ddir.exists():
@@ -219,7 +219,8 @@ def linux_plan(ddir: Path, keep_data: bool = False, install: dict | None = None)
     from . import linux
     steps: list[tuple[str, object]] = []
     if linux.is_running() or background.statusline_is_ours():
-        steps.append(("the background job (systemd user timer) and the Claude Code status line setting", linux.stop))
+        steps.append(("the background job (systemd user timer) and the Claude Code status line setting",
+                      lambda: linux.stop(ddir)))
     if not keep_data and ddir.exists():
         check_data_folder(ddir)  # refuse up front, before anything is removed
         steps.append((f"the data folder {ddir} (settings, usage data, price history, report)",

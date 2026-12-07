@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config
+from . import config, settings_edit
 
 REFRESH_LABEL = "local.claude-api-cost.refresh"
 MENUBAR_LABEL = "local.claude-api-cost.menubar"
@@ -90,72 +90,116 @@ def statusline_command(command: Path) -> str:
 
 
 def is_ours(status_line) -> bool:
-    cmd = status_line.get("command", "") if isinstance(status_line, dict) else ""
-    return "claude-api-cost" in cmd and cmd.rstrip().endswith("statusline")
+    return settings_edit.is_ours(status_line)
 
 
-def _write_settings(p: Path, data: dict) -> None:
-    mode = p.stat().st_mode & 0o777 if p.exists() else 0o600
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(data, indent=2) + "\n")
-    os.replace(tmp, p)
+def settings_code() -> str:
+    """The editing code of settings_edit.py as text, for the launchers that run without this package."""
+    text = Path(settings_edit.__file__).read_text(encoding="utf-8")
+    return text.split("\n# === code below", 1)[1].split("\n", 1)[1]
+
+
+def saved_statusline_path(ddir: Path | None = None) -> Path:
+    """Where the user's own status line waits while ours replaces it (--replace-statusline)."""
+    return (ddir or config.data_dir()) / config.SAVED_STATUSLINE
 
 
 def statusline_is_ours() -> bool:
     try:
-        return is_ours(json.loads(settings_path().read_text(encoding="utf-8")).get("statusLine"))
-    except (OSError, ValueError, AttributeError):
+        return is_ours(settings_edit.load(settings_path())[1].get("statusLine"))
+    except (settings_edit.SettingsError, AttributeError):
         return False
 
 
-def connect_statusline(command: Path | str, replace: bool = False) -> str:
-    """Point Claude Code's status line at claude-api-cost (a program path, or a full command)."""
+def connect_statusline(command: Path | str, replace: bool = False, ddir: Path | None = None) -> str:
+    """Point Claude Code's status line at claude-api-cost (a program path, or a full command).
+
+    A settings file that can't be edited safely raises ValueError (nothing is changed). A different
+    status line is left alone unless `replace`: then it is saved, and `stop` puts it back."""
     cmd = command if isinstance(command, str) else statusline_command(command)
-    p = settings_path()
-    data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-    current = data.get("statusLine")
-    if current and not is_ours(current) and not replace:
-        raise ValueError("Claude Code already has a different status line "
-                         f"({current.get('command') if isinstance(current, dict) else current}). "
-                         "Run again with --replace-statusline to use claude-api-cost's instead; "
-                         "without it the menu bar can't show your usage limits.")
-    data["statusLine"] = {"type": "command", "command": cmd}
-    p.parent.mkdir(parents=True, exist_ok=True)
-    _write_settings(p, data)
-    return f"Claude Code status line set to `{data['statusLine']['command']}`."
+    try:
+        result = settings_edit.connect(settings_path(), cmd, replace, saved_statusline_path(ddir))
+    except settings_edit.SettingsError as exc:
+        raise ValueError(str(exc)) from None
+    if result == "kept":
+        return ("Claude Code already has a different status line, so it was left as it is. The menu bar app and "
+                "tray icon need claude-api-cost's to show your usage limits: run `claude-api-cost start "
+                "--replace-statusline` to use it (yours is saved and comes back on `stop`).")
+    saved = " Your previous status line is saved and comes back when you run `stop`." if result == "replaced" else ""
+    return f"Claude Code status line set to `{cmd}`.{saved}"
 
 
-def disconnect_statusline() -> bool:
-    p = settings_path()
-    if not p.exists():
-        return False
-    data = json.loads(p.read_text(encoding="utf-8"))
-    if not is_ours(data.get("statusLine")):
-        return False
-    del data["statusLine"]
-    _write_settings(p, data)
-    return True
+def disconnect_statusline(ddir: Path | None = None) -> str:
+    """Remove our status line, restoring the user's own if one was replaced. Returns what to tell
+    the user, or "" if there was nothing of ours. Never raises: an unsafe file is skipped with a note."""
+    try:
+        result = settings_edit.disconnect(settings_path(), saved_statusline_path(ddir))
+    except settings_edit.SettingsError as exc:
+        return (f"Claude Code status line setting not removed: {exc}. If its \"statusLine\" still runs "
+                "claude-api-cost, remove that entry yourself.")
+    if result == "restored":
+        return "Claude Code status line setting removed; your previous status line is back."
+    return "Claude Code status line setting removed." if result == "removed" else ""
 
 
 # ------------------------------------------------------------------ self-cleaning wrapper
 
-# Removes Claude Code's statusLine only if it runs claude-api-cost, keeping the
-# file's permissions. JavaScript for Automation ships with every Mac.
+# Removes Claude Code's statusLine only if it is the one claude-api-cost wrote, putting back the
+# one it replaced (argv[1], if any), and keeping the file's permissions and any symlink. The same
+# rules as settings_edit.py, which a test compares this with. JavaScript for Automation ships with
+# every Mac. `--ours COMMAND` just answers yes or no (for that test).
 _JXA = r"""ObjC.import('Foundation');
-function run(argv) {
-  var p = argv[0], fm = $.NSFileManager.defaultManager;
+var SAFE = /^[A-Za-z0-9@%+=:,.\/_-]$/, ABSOLUTE = /^(\/|[A-Za-z]:\/)/;
+function split(c) {
+  var words = [], word = '', started = false, quote = '', i, ch;
+  for (i = 0; i < c.length; i++) {
+    ch = c.charAt(i);
+    if (quote === "'") { if (ch === "'") quote = ''; else word += ch; }
+    else if (quote === '"') {
+      if (ch === '"') quote = '';
+      else if (ch === '\\' || ch === '$' || ch === '`') return null;
+      else word += ch;
+    }
+    else if (ch === "'" || ch === '"') { quote = ch; started = true; }
+    else if (' \t\n\r'.indexOf(ch) >= 0) { if (started) { words.push(word); word = ''; started = false; } }
+    else if (SAFE.test(ch)) { word += ch; started = true; }
+    else return null;
+  }
+  if (quote) return null;
+  if (started) words.push(word);
+  return words;
+}
+function base(p) { return p.substring(p.lastIndexOf('/') + 1); }
+function ours(sl) {
+  if (!sl || typeof sl !== 'object' || Array.isArray(sl) || typeof sl.command !== 'string') return false;
+  var w = split(sl.command);
+  if (!w || w.length < 2 || w[w.length - 1] !== 'statusline') return false;
+  if (w.length === 2) return w[0] === 'claude-api-cost' || (ABSOLUTE.test(w[0]) && base(w[0]) === 'claude-api-cost');
+  return w.length === 4 && w[1] === '-I' && ABSOLUTE.test(w[0]) && base(w[0]).toLowerCase() === 'python.exe'
+    && ABSOLUTE.test(w[2]) && base(w[2]) === 'run.py' && w[2].split('/').slice(0, -1).indexOf('claude-api-cost') >= 0;
+}
+function read(p) {
   var s = $.NSString.stringWithContentsOfFileEncodingError(p, $.NSUTF8StringEncoding, null);
-  if (s.isNil()) return;
-  var d = JSON.parse(ObjC.unwrap(s));
-  var c = (d.statusLine && d.statusLine.command) || '';
-  if (c.indexOf('claude-api-cost') < 0 || !/statusline\s*$/.test(c)) return;
-  delete d.statusLine;
-  var attrs = fm.attributesOfItemAtPathError(p, null);
-  $(JSON.stringify(d, null, 2) + '\n').writeToFileAtomicallyEncodingError(p, true, $.NSUTF8StringEncoding, null);
-  if (!attrs.isNil()) fm.setAttributesOfItemAtPathError(
-    $.NSDictionary.dictionaryWithObjectForKey(attrs.objectForKey('NSFilePosixPermissions'), 'NSFilePosixPermissions'), p, null);
+  return s.isNil() ? null : ObjC.unwrap(s).replace(/^﻿/, '');
+}
+function run(argv) {
+  if (argv[0] === '--ours') return ours({command: argv[1]}) ? 'yes' : 'no';
+  var fm = $.NSFileManager.defaultManager, saved = argv[1], d, x = null, t;
+  var p = ObjC.unwrap($(argv[0]).stringByResolvingSymlinksInPath);
+  var s = read(p);
+  if (s === null) return;
+  try { d = JSON.parse(s); } catch (e) { return; }
+  if (d === null || typeof d !== 'object' || Array.isArray(d)) return;
+  if (ours(d.statusLine)) {
+    t = saved ? read(saved) : null;
+    try { x = t === null ? null : JSON.parse(t).statusLine; } catch (e) { x = null; }
+    if (x && !ours(x)) d.statusLine = x; else delete d.statusLine;
+    var attrs = fm.attributesOfItemAtPathError(p, null);
+    if (!$(JSON.stringify(d, null, 2) + '\n').writeToFileAtomicallyEncodingError(p, true, $.NSUTF8StringEncoding, null)) return;
+    if (!attrs.isNil()) fm.setAttributesOfItemAtPathError(
+      $.NSDictionary.dictionaryWithObjectForKey(attrs.objectForKey('NSFilePosixPermissions'), 'NSFilePosixPermissions'), p, null);
+  }
+  if (saved) fm.removeItemAtPathError(saved, null);
 }"""
 
 
@@ -195,7 +239,8 @@ now=$(/bin/date +%s)
 [ -f {q(str(marker_path()))} ] || echo "$now" > {q(str(marker_path()))}
 since=$(/bin/cat {q(str(marker_path()))} 2>/dev/null); since=${{since:-$now}}
 [ $((now - since)) -ge {int(grace)} ] || {{ {wait}; }}
-{q(osascript)} -l JavaScript - {q(str(settings_path()))} >/dev/null 2>&1 <<'JXA'
+umask 077
+{q(osascript)} -l JavaScript - {q(str(settings_path()))} {q(str(saved_statusline_path(ddir)))} >/dev/null 2>&1 <<'JXA'
 {_JXA}
 JXA
 /bin/rm -f {q(str(plist_path(REFRESH_LABEL)))} {q(str(plist_path(MENUBAR_LABEL)))}
@@ -299,7 +344,7 @@ def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusl
     if _remove(LEGACY_BREW_LABEL):
         notes.append("Replaced the old `brew services` job.")
     if menubar:
-        notes.append(connect_statusline(command, replace_statusline))
+        notes.append(connect_statusline(command, replace_statusline, ddir))
     defs = jobs(prefix, ddir)
     _install(REFRESH_LABEL, defs[REFRESH_LABEL])
     notes.append(f"Report refreshes every {INTERVAL_SECONDS} seconds in the background.")
@@ -311,7 +356,7 @@ def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusl
     return notes
 
 
-def stop() -> list[str]:
+def stop(ddir: Path | None = None) -> list[str]:
     notes = []
     if _remove(LEGACY_BREW_LABEL):
         notes.append("Old `brew services` job removed.")
@@ -319,8 +364,8 @@ def stop() -> list[str]:
         notes.append("Menu bar app stopped and removed from login.")
     if _remove(REFRESH_LABEL):
         notes.append("Background refresh stopped.")
-    if disconnect_statusline():
-        notes.append("Claude Code status line setting removed.")
+    if note := disconnect_statusline(ddir):
+        notes.append(note)
     marker_path().unlink(missing_ok=True)
     return notes or ["Nothing was running."]
 
