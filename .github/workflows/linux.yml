@@ -9,25 +9,50 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces the older run; runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   python:
+    # The oldest supported Python (requires-python) and the newest.
+    name: python ${{ matrix.python }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.x"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.x"
+          python-version: ${{ matrix.python }}
       - name: Tests on Linux
         run: |
           python -m pip install --quiet pytest
           python -m pytest -q tests
 
+  tray-portable:
+    # The tray's portable modules (raster, model, json, frame) have tests that run anywhere.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tray unit tests (portable modules)
+        working-directory: tray
+        run: cargo test --locked
+
   install:
     # Install with the Linux installer and the system's own Python, then use, update and remove it
     # for real, with a real systemd user timer.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,7 +63,7 @@ jobs:
         run: |
           sudo loginctl enable-linger "$USER"
           uid=$(id -u)
-          for i in $(seq 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          for _ in $(seq 30); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
           echo "XDG_RUNTIME_DIR=/run/user/$uid" >> "$GITHUB_ENV"
           echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" >> "$GITHUB_ENV"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -82,8 +107,8 @@ jobs:
           test "$(claude-api-cost --version)" = "claude-api-cost 99.1.0"
           assert_installed
           test -f "$DATA/report.html"
-          if ls -A ~/.local/lib | grep -E '^\.claude-api-cost\.'; then exit 1; fi   # nothing left from the swap
-          if ls -A "${TMPDIR:-/tmp}" | grep -E '^claude-api-cost-'; then exit 1; fi  # nor from the download
+          if find ~/.local/lib -maxdepth 1 -name '.claude-api-cost.*' | grep -q .; then exit 1; fi   # nothing left from the swap
+          if find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'claude-api-cost-*' | grep -q .; then exit 1; fi  # nor from the download
           systemctl --user start claude-api-cost-refresh.service              # the job runs the new version
           test ! -e "$DATA/last_error.txt"
           echo 'update: newer release installed, everything in place'

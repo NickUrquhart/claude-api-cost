@@ -14,9 +14,15 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces the older run; runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   tray:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,6 +33,10 @@ jobs:
         run: |
           cargo test --locked
           cargo test --locked -- --ignored preview
+
+      - name: Lint (clippy, every module including the Windows-only ones)
+        working-directory: tray
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build (x64 and Arm64)
         working-directory: tray
@@ -58,10 +68,9 @@ jobs:
           Set-Content (Join-Path $dir 'summary.json') '{"cost": 1234.56, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max", "cycle": "1 – 30 Nov 2026"}'
           Set-Content (Join-Path $dir 'report.html') '<!doctype html><title>report</title>'
           $helper = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -PassThru
-          Start-Sleep 8
-          $procs = Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue
-          Write-Host "tray processes running: $($procs.Count)"
-          if ($procs.Count -ne 2) { exit 1 }
+          . packaging/windows/ci-checks.ps1
+          # The tray and its sandboxed reader: exactly two processes.
+          Wait-For { @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Count -eq 2 } 'the tray and its sandboxed reader' 60
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           Add-Type @"
           using System; using System.Runtime.InteropServices;
@@ -88,10 +97,8 @@ jobs:
           Start-Sleep 2
           Shot 'screen-menu.png'
           Stop-Process -Id $helper.Id -Force
-          Start-Sleep 2
-          $left = (Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Count
-          Write-Host "tray processes left after the helper was ended: $left"
-          if ($left -ne 0) { exit 1 }
+          # The reader must follow the helper out.
+          Wait-For { @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Count -eq 0 } 'the reader to end with the helper' 30
 
       # Only when asked for (Run workflow > pictures): the account's artifact storage is full, so
       # the pictures go into the log. They show only the test's own fixture figures.
@@ -113,6 +120,7 @@ jobs:
 
   python:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,8 +136,7 @@ jobs:
   scoop:
     # Install with Scoop from the release zip on disk, then use and remove it for real.
     runs-on: windows-latest
-    env:
-      DATA: ${{ github.workspace }}\..\never-used
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -157,7 +164,10 @@ jobs:
       - name: Install Scoop
         shell: pwsh
         run: |
-          # Scoop's official installer, pinned to a reviewed commit.
+          # Scoop's official installer, pinned to a reviewed commit. The installer itself fetches
+          # Scoop and its Main bucket from `master` (hard-coded URLs, no parameter to pin them), so
+          # that part follows upstream on purpose: it is what a user installing Scoop today gets,
+          # and the job should notice if a new Scoop breaks our manifest.
           $installer = Invoke-RestMethod https://raw.githubusercontent.com/ScoopInstaller/Install/1e2f334083d609986d8c8bc9e31ae8e87c39fab4/install.ps1
           iex "& {$installer} -RunAsAdmin"
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
@@ -267,7 +277,6 @@ jobs:
           . packaging/windows/ci-checks.ps1
           scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
-          Start-Sleep 8
           Assert-Installed
           claude-api-cost uninstall --yes
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
@@ -308,7 +317,7 @@ jobs:
           . packaging/windows/ci-checks.ps1
           scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
-          Start-Sleep 8
+          Assert-Installed
           # As if the program had been gone for longer than the grace period:
           $l = Join-Path $Data 'launcher.py'
           (Get-Content $l -Raw) -replace '(?m)^RUN = .*$', "RUN = r'C:\nonexistent\run.py'" -replace '(?m)^GRACE = .*$', 'GRACE = 0' |
