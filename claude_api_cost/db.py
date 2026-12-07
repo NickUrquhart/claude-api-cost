@@ -72,10 +72,10 @@ def migrate_chat_privacy(con: sqlite3.Connection) -> None:
     state = get_meta(con, "chat_privacy_v1")
     if state == "done":
         return
-    if state is None:
+    con.execute("PRAGMA secure_delete=ON")  # freed pages are zeroed even before the VACUUM runs
+    if state != "vacuum":  # anything unrecognised redoes the rewrite (fail closed)
         changed = _neutralise_chat_titles(con)
         if "sha256" in [r[1] for r in con.execute("PRAGMA table_info(token_cache)")]:
-            con.execute("PRAGMA secure_delete=ON")
             con.execute("DROP TABLE token_cache")
             con.executescript(SCHEMA)
             changed = 1
