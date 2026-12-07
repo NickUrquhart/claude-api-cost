@@ -247,6 +247,34 @@ def test_migration_purges_hashes_and_titles_once(tmp_path):
     assert db.get_meta(con, "chat_privacy_v1") == "done"
 
 
+
+class _VacuumLocked:
+    """A connection whose VACUUM fails as if another process were reading the database."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def execute(self, sql, *args):
+        if sql.strip().upper() == "VACUUM":
+            raise sqlite3.OperationalError("database is locked")
+        return self._con.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+
+def test_migration_retries_the_vacuum_when_the_database_is_busy(tmp_path):
+    path = tmp_path / "u.sqlite"
+    _old_db(path)
+    raw = sqlite3.connect(path)
+    db.migrate_chat_privacy(_VacuumLocked(raw))  # rewrite done, VACUUM refused
+    assert db.get_meta(raw, "chat_privacy_v1") == "vacuum"
+    raw.close()
+    con = db.connect(path)  # the next connection finishes the job
+    assert db.get_meta(con, "chat_privacy_v1") == "done"
+    con.close()
+    assert TITLE.encode() not in path.read_bytes() and b"deadbeef" not in path.read_bytes()
+
 def test_merge_scrubs_titles_from_other_computers(tmp_path):
     other = tmp_path / "other.sqlite"
     _old_db(other)

@@ -63,18 +63,30 @@ def _neutralise_chat_titles(con: sqlite3.Connection) -> int:
 
 
 def migrate_chat_privacy(con: sqlite3.Connection) -> None:
-    """Once: drop the old text-hash cache and replace stored chat titles with a neutral label."""
-    if get_meta(con, "chat_privacy_v1"):
+    """Once: drop the old text-hash cache and replace stored chat titles with a neutral label.
+
+    Two steps, recorded in meta, so an interruption never skips the second: the rewrite, then
+    a VACUUM so the old hashes and titles don't linger in free pages. If the VACUUM can't run
+    now (another process is reading the database), the next connection tries it again.
+    """
+    state = get_meta(con, "chat_privacy_v1")
+    if state == "done":
         return
-    changed = _neutralise_chat_titles(con)
-    if "sha256" in [r[1] for r in con.execute("PRAGMA table_info(token_cache)")]:
-        con.execute("PRAGMA secure_delete=ON")
-        con.execute("DROP TABLE token_cache")
-        con.executescript(SCHEMA)
-        changed = 1
+    if state is None:
+        changed = _neutralise_chat_titles(con)
+        if "sha256" in [r[1] for r in con.execute("PRAGMA table_info(token_cache)")]:
+            con.execute("PRAGMA secure_delete=ON")
+            con.execute("DROP TABLE token_cache")
+            con.executescript(SCHEMA)
+            changed = 1
+        set_meta(con, "chat_privacy_v1", "vacuum" if changed else "done")
+        if not changed:
+            return
+    try:
+        con.execute("VACUUM")
+    except sqlite3.OperationalError:
+        return  # e.g. "database is locked": done on a later connection
     set_meta(con, "chat_privacy_v1", "done")
-    if changed:
-        con.execute("VACUUM")  # the old hashes and titles must not linger in free pages
 
 
 def upsert_usage(con: sqlite3.Connection, records: list[dict]) -> int:
