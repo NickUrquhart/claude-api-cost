@@ -46,9 +46,24 @@ jobs:
           sed 's/VERSION/0.0.0/' menubar/Info.plist > "$app/Contents/Info.plist"
           codesign --force --sign - --options runtime --entitlements menubar/entitlements.plist "$app"
           codesign --verify --strict "$app"
-          ents=$(codesign -d --entitlements - "$app" 2>&1)
-          echo "$ents" | grep -q com.apple.security.app-sandbox
-          if echo "$ents" | grep -qi network; then echo "the menu bar app must have no network entitlement"; exit 1; fi
+          # Check the signed entitlements structurally: App Sandbox on, nothing outside the allowed
+          # set (so no network or anything else added later), and identical to the source file.
+          codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/signed-entitlements.plist"
+          python - "$RUNNER_TEMP/signed-entitlements.plist" menubar/entitlements.plist <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f:
+              signed = plistlib.load(f)
+          with open(sys.argv[2], "rb") as f:
+              source = plistlib.load(f)
+          allowed = {"com.apple.security.app-sandbox",
+                     "com.apple.security.temporary-exception.files.home-relative-path.read-only"}
+          if signed.get("com.apple.security.app-sandbox") is not True:
+              sys.exit("App Sandbox is not on in the signed app")
+          if set(signed) - allowed:
+              sys.exit(f"unexpected entitlements: {sorted(set(signed) - allowed)}")
+          if signed != source:
+              sys.exit("the signed entitlements differ from menubar/entitlements.plist")
+          PY
 
       - name: Formula syntax
         # `brew audit` and `brew style` are left out: they need the formula inside a tap, and the
