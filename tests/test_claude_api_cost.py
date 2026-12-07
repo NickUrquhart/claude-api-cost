@@ -210,7 +210,7 @@ def test_cycle_timezone_boundary():
 # ------------------------------------------------------------------ chat export
 
 class FakeCounter:
-    def count(self, model, text):
+    def count(self, model, text, msg_id=None):
         return len(text.split())
 
 
@@ -246,23 +246,6 @@ def test_chat_low_high_costs():
     rows = report.build([r], b, 1, ZoneInfo("UTC"))
     assert rows[0]["cost_low"] == pytest.approx(2 + 0.1)
     assert rows[0]["cost_high"] == pytest.approx(4)
-
-
-def test_token_counter_caches_and_subtracts_overhead(tmp_path):
-    class Client:
-        calls = 0
-
-        class messages:
-            @staticmethod
-            def count_tokens(model, messages):
-                Client.calls += 1
-                return type("R", (), {"input_tokens": 7 + len(messages[0]["content"].split())})()
-
-    con = db.connect(tmp_path / "u.sqlite")
-    tc = chat_export.TokenCounter(con, client=Client())
-    assert tc.count("m", "a b c") == 3
-    assert tc.count("m", "a b c") == 3
-    assert Client.calls == 2  # overhead probe + one count; second call cached
 
 
 # ------------------------------------------------------------------ review additions

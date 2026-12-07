@@ -27,15 +27,18 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 
 -- Token counts for chat-export text, so re-importing does not recount.
+-- Keyed by the export's message id + text length, never by anything derived from the text.
 CREATE TABLE IF NOT EXISTS token_cache (
-    sha256  TEXT NOT NULL,
+    msg_key TEXT NOT NULL,
     model   TEXT NOT NULL,
     tokens  INTEGER NOT NULL,
-    PRIMARY KEY (sha256, model)
+    PRIMARY KEY (msg_key, model)
 );
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
+
+CHAT_PROJECT_LABEL = "(Claude.ai chats)"  # chats are stored under this, never under their titles
 
 COLUMNS = [
     "id", "source", "account", "ts", "model", "input_tokens", "cache_write_5m",
@@ -50,7 +53,28 @@ def connect(path: Path) -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA trusted_schema=OFF")  # merge-db attaches files from elsewhere: run no code from them
     con.executescript(SCHEMA)
+    migrate_chat_privacy(con)
     return con
+
+
+def _neutralise_chat_titles(con: sqlite3.Connection) -> int:
+    return con.execute("UPDATE usage SET project=? WHERE source='chat' AND project IS NOT ?",
+                       (CHAT_PROJECT_LABEL, CHAT_PROJECT_LABEL)).rowcount
+
+
+def migrate_chat_privacy(con: sqlite3.Connection) -> None:
+    """Once: drop the old text-hash cache and replace stored chat titles with a neutral label."""
+    if get_meta(con, "chat_privacy_v1"):
+        return
+    changed = _neutralise_chat_titles(con)
+    if "sha256" in [r[1] for r in con.execute("PRAGMA table_info(token_cache)")]:
+        con.execute("PRAGMA secure_delete=ON")
+        con.execute("DROP TABLE token_cache")
+        con.executescript(SCHEMA)
+        changed = 1
+    set_meta(con, "chat_privacy_v1", "done")
+    if changed:
+        con.execute("VACUUM")  # the old hashes and titles must not linger in free pages
 
 
 def upsert_usage(con: sqlite3.Connection, records: list[dict]) -> int:
@@ -72,6 +96,7 @@ def merge_db(con: sqlite3.Connection, other: Path) -> int:
     try:
         cols = ",".join(COLUMNS)
         con.execute(f"INSERT OR IGNORE INTO usage ({cols}) SELECT {cols} FROM other.usage")
+        _neutralise_chat_titles(con)  # the other computer may still hold chat titles
         con.commit()
     finally:
         con.execute("DETACH DATABASE other")

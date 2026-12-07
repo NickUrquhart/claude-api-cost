@@ -7,7 +7,10 @@ ESTIMATES. How it works:
   Its schema is not officially documented, so parsing is defensive and
   unknown shapes are reported rather than guessed at.
 * Each message's text (plus extracted text of attachments) is counted with
-  Anthropic's token-counting endpoint (free, needs an Anthropic API key).
+  Anthropic's token-counting endpoint (free, needs an Anthropic API key from
+  the ANTHROPIC_API_KEY environment variable). This SENDS the text to
+  Anthropic, so the command asks first. Only the resulting token counts are
+  kept here: no text, no conversation titles and no hashes of the text.
 * For every assistant reply we record:
     input_tokens = the new human turn(s) since the previous reply
     cache_read   = all earlier messages in that branch (the context resent)
@@ -22,15 +25,31 @@ hidden reasoning, images/PDFs whose text was not extracted, and retries.
 
 from __future__ import annotations
 
-import hashlib
 import json
+import os
+import random
+import ssl
+import time
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 
+from . import __version__
+from .db import CHAT_PROJECT_LABEL
 from .timeutil import norm_ts
 
 
 MAX_EXPORT_BYTES = 4_000_000_000
+
+COUNT_URL = "https://api.anthropic.com/v1/messages/count_tokens"
+API_VERSION = "2026-10-21"
+KEY_VAR = "ANTHROPIC_API_KEY"
+TIMEOUT_S = 60
+MAX_ATTEMPTS = 6
+MAX_WAIT_S = 60                 # never sleep longer than this, whatever retry-after says
+MAX_RESPONSE_BYTES = 1_000_000  # a count is a few bytes; refuse anything bigger
+RETRY_STATUSES = {429, 500, 502, 503, 504, 529}
 
 
 def load_conversations(path: Path) -> list[dict]:
@@ -108,8 +127,122 @@ def _ordered_branch_contexts(msgs: list[dict]) -> list[tuple[dict, list[dict]]]:
     return out
 
 
+class ChatApiError(Exception):
+    """A token-counting failure. Messages never contain the API key or any message text."""
+
+
+def api_key() -> str:
+    """The key from the environment, checked but never echoed, stored or logged."""
+    key = os.environ.get(KEY_VAR, "").strip()
+    if not key:
+        raise ChatApiError(f"Set {KEY_VAR} in your environment to your own Anthropic API key "
+                           "(console.anthropic.com), then run this again. It is read only while this runs.")
+    # http.client would quote a bad header value in its error, so refuse odd keys here.
+    if not (key.isascii() and key.isprintable() and " " not in key):
+        raise ChatApiError(f"{KEY_VAR} does not look like an API key (unexpected characters).")
+    return key
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # a redirect would carry the key to another host
+
+
+def _open(req: urllib.request.Request):
+    """Seam for tests: the one place that touches the network."""
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return opener.open(req, timeout=TIMEOUT_S)
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _wait(attempt: int, retry_after: str | None) -> float:
+    try:
+        wait = float(retry_after) if retry_after else None
+    except ValueError:
+        wait = None
+    if wait is None or wait < 0:
+        wait = min(2 ** attempt, 30) + random.random()
+    return min(wait, MAX_WAIT_S)
+
+
+def _error_type(raw: bytes) -> str:
+    """The API's error type (e.g. invalid_request_error); the human message is deliberately ignored."""
+    try:
+        t = json.loads(raw.decode("utf-8", "replace"))["error"]["type"]
+        return t if isinstance(t, str) and t.isidentifier() and len(t) < 60 else ""
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
+def _fail(status: int, model: str, kind: str) -> ChatApiError:
+    if status == 401:
+        return ChatApiError(f"Anthropic rejected the API key in {KEY_VAR} (401). Check it is correct and active.")
+    if status == 403:
+        return ChatApiError(f"The API key in {KEY_VAR} is not allowed to do this (403). Check its permissions.")
+    if status == 404:
+        return ChatApiError(f"Anthropic does not know the model {model!r} (404). Use --model or chat_default_model "
+                            "to name a current model.")
+    if status == 400:
+        return ChatApiError(f"Anthropic rejected a count request (400{', ' + kind if kind else ''}). "
+                            "Check the model name; the text is not shown here.")
+    if status == 413:
+        return ChatApiError("A message was too large for the token-counting endpoint (413).")
+    return ChatApiError(f"Anthropic returned an error ({status}{', ' + kind if kind else ''}). Try again later.")
+
+
+class CountTokensClient:
+    """Minimal HTTPS client for POST /v1/messages/count_tokens (standard library only)."""
+
+    def __init__(self, key: str | None = None):
+        self._key = key or api_key()
+
+    def count_tokens(self, model: str, text: str) -> int:
+        body = json.dumps({"model": model, "messages": [{"role": "user", "content": text}]}).encode("utf-8")
+        for attempt in range(MAX_ATTEMPTS):
+            req = urllib.request.Request(COUNT_URL, data=body, method="POST", headers={
+                "content-type": "application/json",
+                "x-api-key": self._key,
+                "anthropic-version": API_VERSION,
+                "user-agent": f"claude-api-cost/{__version__}",
+            })
+            retry_after = None
+            try:
+                with _open(req) as resp:
+                    return self._parse(resp.read(MAX_RESPONSE_BYTES + 1))
+            except urllib.error.HTTPError as exc:
+                raw = exc.read(65_536)
+                if exc.code not in RETRY_STATUSES:
+                    raise _fail(exc.code, model, _error_type(raw)) from None
+                retry_after = exc.headers.get("retry-after") if exc.headers else None
+                last = _fail(exc.code, model, _error_type(raw))
+            except (urllib.error.URLError, OSError, TimeoutError):
+                last = ChatApiError("Could not reach Anthropic (network error or timeout). Check your connection.")
+            if attempt < MAX_ATTEMPTS - 1:
+                _sleep(_wait(attempt, retry_after))
+        raise last
+
+    @staticmethod
+    def _parse(raw: bytes) -> int:
+        try:
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ValueError
+            n = json.loads(raw.decode("utf-8"))["input_tokens"]
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                raise ValueError
+            return n
+        except (ValueError, KeyError, TypeError):
+            raise ChatApiError("Anthropic sent a reply that was not a token count.") from None
+
+
 class TokenCounter:
-    """Counts tokens with Anthropic's count_tokens endpoint, cached in the DB."""
+    """Counts tokens with Anthropic's count_tokens endpoint, cached in the DB.
+
+    The cache is keyed by the export's message id, the model and the text length
+    (so an edited message is recounted) and holds nothing derived from the text.
+    """
 
     def __init__(self, con, client=None):
         self.con = con
@@ -118,34 +251,40 @@ class TokenCounter:
 
     def _api(self):
         if self._client is None:
-            try:
-                import anthropic
-            except ImportError as exc:
-                raise SystemExit(
-                    "Chat import needs the Anthropic SDK: pip install \"claude-api-cost[chat]\""
-                ) from exc
-            self._client = anthropic.Anthropic(max_retries=8)
+            self._client = CountTokensClient()
         return self._client
 
     def _raw(self, model: str, text: str) -> int:
-        r = self._api().messages.count_tokens(model=model, messages=[{"role": "user", "content": text}])
-        return int(r.input_tokens)
+        return int(self._api().count_tokens(model, text))
 
-    def count(self, model: str, text: str) -> int:
+    def count(self, model: str, text: str, msg_id: str | None = None) -> int:
         if not text:
             return 0
-        h = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        row = self.con.execute("SELECT tokens FROM token_cache WHERE sha256=? AND model=?", (h, model)).fetchone()
-        if row:
-            return row[0]
+        key = f"{msg_id}:{len(text)}" if msg_id else None
+        if key:
+            row = self.con.execute("SELECT tokens FROM token_cache WHERE msg_key=? AND model=?", (key, model)).fetchone()
+            if row:
+                return row[0]
         if model not in self._overhead:
             # The endpoint counts message framing too; measure it once with a
             # one-character message and subtract it (keeping that character's token).
             self._overhead[model] = max(self._raw(model, ".") - 1, 0)
         n = max(self._raw(model, text) - self._overhead[model], 1)
-        self.con.execute("INSERT OR REPLACE INTO token_cache VALUES (?,?,?)", (h, model, n))
-        self.con.commit()
+        if key:
+            self.con.execute("INSERT OR REPLACE INTO token_cache VALUES (?,?,?)", (key, model, n))
+            self.con.commit()
         return n
+
+
+def upload_summary(convs: list[dict]) -> tuple[int, int]:
+    """(messages, characters) that counting could send, for the confirmation prompt."""
+    n = chars = 0
+    for conv in convs:
+        for m in conv.get("chat_messages") or []:
+            if isinstance(m, dict):
+                n += 1
+                chars += len(message_text(m)[0])
+    return n, chars
 
 
 def build_records(convs: list[dict], account: str, default_model: str, counter: TokenCounter,
@@ -161,14 +300,14 @@ def build_records(convs: list[dict], account: str, default_model: str, counter: 
         stats["conversations"] += 1
         model = conv.get("model") or default_model
         stats["model_from_export" if conv.get("model") else "model_assumed"] += 1
-        tok: dict[int, int] = {}
+        tok: dict[tuple[int, str], int] = {}
 
         def tokens(m, mdl):
-            k = id(m)
+            k = (id(m), mdl)  # the same message can be counted for different models
             if k not in tok:
                 text, missing = message_text(m)
                 stats["missing_attachments"] += missing
-                tok[k] = counter.count(mdl, text)
+                tok[k] = counter.count(mdl, text, m.get("uuid"))
             return tok[k]
 
         for m, context in _ordered_branch_contexts(msgs):
@@ -199,7 +338,7 @@ def build_records(convs: list[dict], account: str, default_model: str, counter: 
                 "speed": "standard",
                 "inference_geo": None,
                 "estimated": 1,
-                "project": conv.get("name"),
+                "project": CHAT_PROJECT_LABEL,  # never the title: that is conversation content
                 "session": conv.get("uuid"),
             })
             stats["assistant_replies"] += 1

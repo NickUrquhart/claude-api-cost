@@ -15,8 +15,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Needed only for estimating Claude.ai chat tokens via Anthropic's token-counting endpoint.
-chat = ["anthropic>=0.40"]
 dev = ["pytest"]
 
 [project.scripts]

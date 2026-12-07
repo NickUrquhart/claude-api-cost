@@ -112,6 +112,24 @@ def cmd_import_chat(args):
     _ddir, cfg, con = _ctx(args)
     convs = chat_export.load_conversations(Path(args.file).expanduser())
     model = args.model or cfg["chat_default_model"]
+    try:
+        chat_export.api_key()  # fail before asking anything if there is no usable key
+    except chat_export.ChatApiError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    n_msgs, n_chars = chat_export.upload_summary(convs)
+    print(f"To estimate tokens, the text of up to {n_msgs:,} messages ({n_chars:,} characters, including "
+          "attachment text in the export) will be sent to Anthropic's token-counting endpoint "
+          f"({chat_export.COUNT_URL}), using your own API key from {chat_export.KEY_VAR}.\n"
+          "Anthropic receives and processes that text; counting is free. Only token counts are kept here: "
+          "no message text, conversation titles or hashes are stored.")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("Not asking for confirmation without a terminal. Re-run with --yes to agree.", file=sys.stderr)
+            return 1
+        if not _confirm("Send this text to Anthropic?"):
+            print("Nothing sent.")
+            return 1
     counter = chat_export.TokenCounter(con)
 
     def progress(i, n):
@@ -119,8 +137,12 @@ def cmd_import_chat(args):
             print(f"  counted {i}/{n} conversations", file=sys.stderr)
 
     since = to_iso(_windows(cfg)[1][-1][0])
-    recs, stats = chat_export.build_records(convs, args.account or cfg["default_account"], model, counter,
-                                            progress, since=since)
+    try:
+        recs, stats = chat_export.build_records(convs, args.account or cfg["default_account"], model, counter,
+                                                progress, since=since)
+    except chat_export.ChatApiError as exc:
+        print(f"Stopped: {exc} Counts so far are kept; run it again to carry on.", file=sys.stderr)
+        return 1
     new = db.upsert_usage(con, recs)
     _prune(con, cfg)
     print(f"{stats['conversations']} conversations, {stats['assistant_replies']} replies, {new} new records.")
@@ -526,6 +548,8 @@ def main(argv=None) -> int:
     s.add_argument("file")
     s.add_argument("--account")
     s.add_argument("--model", help="model to assume when the export does not say")
+    s.add_argument("--yes", action="store_true", help="agree to send message text to Anthropic's token-counting "
+                   "endpoint without asking (needed when not run from a terminal)")
     s.set_defaults(fn=cmd_import_chat)
     s = sub.add_parser("merge-db", help="merge usage.sqlite copied from another computer")
     s.add_argument("file")
