@@ -16,6 +16,9 @@ use crate::frame::{self, Display};
 
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(600);
+/// How long a new tray waits for an old one to let go of the mutex: 25 x 200 ms.
+const HAND_OVER_TRIES: u32 = 25;
+const HAND_OVER_WAIT: Duration = Duration::from_millis(200);
 
 fn read_exact(pipe: HANDLE, mut buf: &mut [u8]) -> bool {
     while !buf.is_empty() {
@@ -30,26 +33,10 @@ fn read_exact(pipe: HANDLE, mut buf: &mut [u8]) -> bool {
     true
 }
 
-/// Show each update from the reader. Returns when it stops or sends anything malformed.
+/// Show each update from the reader. Returns when it stops or breaks the framing; an update
+/// with invalid content is skipped and the previous display stays (see frame::relay).
 fn relay(pipe: HANDLE, hwnd: isize) {
-    loop {
-        let mut len = [0u8; 4];
-        if !read_exact(pipe, &mut len) {
-            return;
-        }
-        let n = u32::from_le_bytes(len) as usize;
-        if n > frame::MAX_FRAME {
-            return;
-        }
-        let mut buf = vec![0u8; n];
-        if !read_exact(pipe, &mut buf) {
-            return;
-        }
-        match frame::decode(&buf) {
-            Some(d) => tray::post(hwnd, d),
-            None => return,
-        }
-    }
+    frame::relay(|buf| read_exact(pipe, buf), |d| tray::post(hwnd, d));
 }
 
 fn close(child: &sandbox::Child) {
@@ -82,6 +69,19 @@ fn supervise(exe: PathBuf, dir: PathBuf, hwnd: isize) {
         if stops.len() > MAX_RESTARTS {
             return tray::post(hwnd, Display::waiting("Stopped updating. Run: claude-api-cost start"));
         }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+/// `supervise`, started again if it ever panics (the helper unwinds rather than aborts, see
+/// win::main), so a bug there can't leave the icon frozen with nothing updating it.
+fn supervise_always(exe: PathBuf, dir: PathBuf, hwnd: isize) {
+    loop {
+        let (e, d) = (exe.clone(), dir.clone());
+        if std::panic::catch_unwind(move || supervise(e, d, hwnd)).is_ok() {
+            return;
+        }
+        tray::post(hwnd, Display::waiting("Restarting the updater"));
         std::thread::sleep(Duration::from_secs(5));
     }
 }
@@ -130,6 +130,29 @@ fn run_selftest(exe: &Path, dir: &Path) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+/// Take the one-tray-per-sign-in mutex. An older tray handing over to this build keeps the mutex
+/// until it has started us and then lets go as it exits, so a taken mutex is retried for a few
+/// seconds before concluding that another tray is really running. None if one is.
+fn take_single_instance() -> Option<HANDLE> {
+    let name = wide("Local\\claude-api-cost-tray");
+    for attempt in 0..HAND_OVER_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(HAND_OVER_WAIT);
+        }
+        // SAFETY: creating (or opening) a named mutex; the handle is closed unless we keep it.
+        unsafe {
+            let m = CreateMutexW(null(), TRUE, name.as_ptr());
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(m);
+            }
+            if !m.is_null() {
+                CloseHandle(m);
+            }
+        }
+    }
+    None
+}
+
 pub fn run(selftest: bool) -> i32 {
     let Some((exe, dir)) = locations() else {
         let _ = writeln!(std::io::stdout(),
@@ -140,21 +163,16 @@ pub fn run(selftest: bool) -> i32 {
         return run_selftest(&exe, &dir);
     }
     // One tray per sign-in; the mutex lasts as long as this process.
-    let name = wide("Local\\claude-api-cost-tray");
-    // SAFETY: creating a named mutex.
-    unsafe {
-        let m = CreateMutexW(null(), TRUE, name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return 0;
-        }
-        tray::hold_single_instance(m);
+    match take_single_instance() {
+        Some(m) => tray::hold_single_instance(m),
+        None => return 0,
     }
     let ready = sandbox::profile().and_then(|sid| sandbox::grant_read(&dir, &sid));
     let Some(hwnd) = tray::create(&exe, &dir) else { return 1 };
     match ready {
         Ok(()) => {
             let (e, d) = (exe.clone(), dir.clone());
-            std::thread::spawn(move || supervise(e, d, hwnd));
+            std::thread::spawn(move || supervise_always(e, d, hwnd));
         }
         Err(e) => tray::post(hwnd, Display::waiting(&format!("Can't start: {e}"))),
     }

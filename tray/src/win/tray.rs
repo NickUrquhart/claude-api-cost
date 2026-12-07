@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
@@ -25,12 +27,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetMenuItemCount, GetMessageW, InsertMenuItemW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-    HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFT_STRING, MF_SEPARATOR, MF_STRING,
-    MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK, SM_CXSMICON, SW_SHOWNORMAL,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WNDCLASSW,
-    WS_OVERLAPPED,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetMenuItemCount, GetMessageW, InsertMenuItemW, KillTimer, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFT_STRING,
+    MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK,
+    SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NULL, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use super::util::{copy_wide, wide, REPORT};
@@ -45,8 +47,21 @@ const ID_OPEN: u32 = 1;
 const ID_QUIT: u32 = 2;
 const ID_INFO: u32 = 100;
 const ICON_ID: u32 = 1;
+/// Posted to the window (wParam 1: re-send the icon even if nothing changed) to bring the icon
+/// up to date. Used instead of acting at once wherever the window procedure might have been
+/// re-entered while the App is borrowed (Shell_NotifyIconW can pump messages).
+const WM_REFRESH: u32 = WM_APP + 3;
 const UPDATE_TIMER: usize = 2;
+/// One-shot: look again shortly (after a failure, or once a scale or Explorer change has settled).
+const REFRESH_TIMER: usize = 3;
+/// Every minute: notice an updated build, and re-assert the icon (re-add it if Explorer lost it).
 const UPDATE_EVERY_MS: u32 = 60_000;
+const RETRY_MS: u32 = 2_000;
+const SETTLE_MS: u32 = 1_500;
+
+/// The registered "TaskbarCreated" message, kept outside the App so that it can be recognised
+/// even when the App is borrowed.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 struct App {
     hwnd: HWND,
@@ -57,7 +72,6 @@ struct App {
     display: Display,
     icon: Option<(Icon, i32, HICON)>,
     tip: String,
-    taskbar_created: u32,
     added: bool,
 }
 
@@ -111,12 +125,10 @@ fn hand_over_if_updated(app: &App) -> bool {
     let exe = wide(&app.exe);
     let mut cmd = wide(format!("\"{}\"", app.exe.display()));
     let cwd = wide(&app.dir);
-    // SAFETY: releases our mutex so the new build can take it, then starts it.
+    // SAFETY: starts the new build. Our mutex is kept until that has worked, so a failed start
+    // leaves this tray running and still guarding the sign-in; the new build waits a few seconds
+    // for the mutex (launcher::take_single_instance) while this one exits.
     unsafe {
-        let m = SINGLE.swap(0, std::sync::atomic::Ordering::SeqCst);
-        if m != 0 {
-            windows_sys::Win32::Foundation::CloseHandle(m as _);
-        }
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = zeroed();
@@ -125,6 +137,10 @@ fn hand_over_if_updated(app: &App) -> bool {
         }
         windows_sys::Win32::Foundation::CloseHandle(pi.hThread);
         windows_sys::Win32::Foundation::CloseHandle(pi.hProcess);
+        let m = SINGLE.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if m != 0 {
+            windows_sys::Win32::Foundation::CloseHandle(m as _);
+        }
     }
     true
 }
@@ -143,13 +159,19 @@ pub fn post(hwnd: isize, d: Display) {
 /// The size the taskbar shows the icon at: its own scale, which can differ from the one Windows
 /// started with (scale changed since signing in), so Windows needn't stretch the icon and blur it.
 fn icon_size() -> i32 {
-    // SAFETY: simple window and metric queries.
+    // SAFETY: simple metric query.
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, taskbar_dpi()) }.clamp(16, 64)
+}
+
+/// The scale (dots per inch) of the taskbar, which can differ from the system's (another
+/// monitor, or a scale changed since signing in); the system's if the taskbar can't be asked.
+fn taskbar_dpi() -> u32 {
+    // SAFETY: simple window queries.
     unsafe {
         let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
         let dpi = if taskbar.is_null() { 0 } else { GetDpiForWindow(taskbar) };
-        GetSystemMetricsForDpi(SM_CXSMICON, if dpi == 0 { GetDpiForSystem() } else { dpi })
+        if dpi == 0 { GetDpiForSystem() } else { dpi }
     }
-    .clamp(16, 64)
 }
 
 /// A top-down 32-bit DIB section; returns (bitmap, pixel pointer).
@@ -239,12 +261,20 @@ unsafe fn bitmap_from(pixels: &[u32], size: i32) -> HBITMAP {
     bmp
 }
 
+/// The icon, or null if Windows could not make it (the caller keeps what it had and tries again).
 unsafe fn make_icon(spec: &Icon, size: i32) -> HICON {
     let l = raster::layout(size, spec.meter.is_some());
     let mask = text_mask(&spec.text, &l);
     let colour = bitmap_from(&raster::icon_pixels(spec, &l, &mask), l.size);
+    if colour.is_null() {
+        return null_mut();
+    }
     let zeros = vec![0u8; ((l.size + 15) / 16 * 2 * l.size) as usize];
     let and_mask = CreateBitmap(l.size, l.size, 1, 1, zeros.as_ptr().cast());
+    if and_mask.is_null() {
+        DeleteObject(colour);
+        return null_mut();
+    }
     let info = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: and_mask, hbmColor: colour };
     let icon = CreateIconIndirect(&info);
     DeleteObject(colour);
@@ -263,28 +293,48 @@ fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-fn apply(app: &mut App) {
+/// Bring the notification-area icon up to date with the display and the taskbar's scale. `force`
+/// sends it again even if nothing changed (re-asserting it: after Explorer restarts the icon is
+/// gone though Windows never said so). Returns false if something failed and should be retried.
+fn apply(app: &mut App, force: bool) -> bool {
     let spec = app.display.icon();
     let size = icon_size();
     let tip = app.display.tooltip();
     let icon_changed = !matches!(&app.icon, Some((s, z, _)) if *s == spec && *z == size);
-    if !icon_changed && tip == app.tip && app.added {
-        return;
+    if !icon_changed && tip == app.tip && app.added && !force {
+        return true;
     }
     let mut nid = notify_data(app.hwnd);
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_MESSAGE;
     nid.uCallbackMessage = WM_TRAY;
+    let mut ok = true;
     // SAFETY: icon handles are owned here and destroyed once replaced.
     unsafe {
         let old = if icon_changed {
             let h = make_icon(&spec, size);
-            app.icon.replace((spec, size, h)).map(|(_, _, h)| h)
+            if h.is_null() {
+                // Keep showing the icon we have, and don't record this one as shown: the next
+                // pass (soon, see `refresh`) tries again.
+                ok = false;
+                None
+            } else {
+                app.icon.replace((spec, size, h)).map(|(_, _, h)| h)
+            }
         } else {
             None
         };
-        nid.hIcon = app.icon.as_ref().map_or(null_mut(), |(_, _, h)| *h);
+        // With no icon of ours yet (the first one failed), a stock one holds the place. It is
+        // shared, never destroyed.
+        nid.hIcon = match &app.icon {
+            Some((_, _, h)) => *h,
+            None => LoadIconW(null_mut(), IDI_APPLICATION),
+        };
         copy_wide(&mut nid.szTip, &tip);
-        if !app.added || Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+        // Modify first: it succeeds whenever the icon is there, and fails when it is not (never
+        // added, or Explorer restarted); only then add it. Adding an icon that exists would fail.
+        if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+            app.added = true;
+        } else {
             app.added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
             if app.added {
                 nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -296,6 +346,40 @@ fn apply(app: &mut App) {
         }
     }
     app.tip = tip;
+    ok && app.added
+}
+
+/// Run `apply` now if the App is free; if not (the window procedure was re-entered from inside
+/// a Shell call), or if it fails, look again shortly. Never loses an update: the display waits
+/// in PENDING until `apply_pending` takes it.
+fn refresh(hwnd: HWND, force: bool) {
+    let done = with_app(|app| {
+        apply_pending(app);
+        apply(app, force)
+    });
+    if done != Some(true) {
+        schedule(hwnd, RETRY_MS);
+    }
+}
+
+/// Take the newest display from the reader thread, if there is one.
+fn apply_pending(app: &mut App) {
+    if let Some(d) = PENDING.lock().ok().and_then(|mut p| p.take()) {
+        app.display = d;
+    }
+}
+
+/// Look again in `ms` (replacing any earlier wait).
+fn schedule(hwnd: HWND, ms: u32) {
+    // SAFETY: a timer on our own window; harmless if the window has gone.
+    unsafe { SetTimer(hwnd, REFRESH_TIMER, ms, None) };
+}
+
+/// Something about the screens or the taskbar changed (scale, monitors, Explorer): redo the icon
+/// at once, and again once things have settled, as the taskbar may take a moment to follow.
+fn rescale(hwnd: HWND, force: bool) {
+    refresh(hwnd, force);
+    schedule(hwnd, SETTLE_MS);
 }
 
 /// Self-test: can this process add an icon to the notification area?
@@ -340,8 +424,8 @@ fn open_report(dir: &Path) {
 
 fn show_menu(hwnd: HWND, x: i32, y: i32) {
     let Some((lines, dir)) = with_app(|app| (app.display.lines.clone(), app.dir.clone())) else { return };
-    // SAFETY: metric query.
-    let dot = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, GetDpiForSystem()) }.clamp(12, 64);
+    // SAFETY: metric query. At the taskbar's scale, as the menu opens from there.
+    let dot = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, taskbar_dpi()) }.clamp(12, 64);
 
     // SAFETY: a popup menu and its bitmaps, all destroyed before returning.
     unsafe {
@@ -395,7 +479,28 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
 
 // ------------------------------------------------------------------ window
 
+/// The window procedure. With the helper built to unwind, a panic below is caught here instead
+/// of crossing into Windows (which would be undefined behaviour): the message is treated as
+/// unhandled and the icon carries on. (Panicking is not expected; the one known cause, a float
+/// clamp in the dot geometry, is fixed in raster.rs.)
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| wndproc_inner(hwnd, msg, wparam, lparam))) {
+        Ok(r) => r,
+        Err(_) => {
+            if msg == WM_DESTROY {
+                PostQuitMessage(0); // never leave the message loop running with no window
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+// This is a hidden top-level window, not a message-only one (HWND_MESSAGE): message-only windows
+// are not sent broadcasts, and the ones handled below (TaskbarCreated, WM_DISPLAYCHANGE,
+// WM_SETTINGCHANGE) are broadcasts. WM_DPICHANGED is only sent to a window when the scale of its
+// own monitor changes, so the taskbar's scale is also re-read when the others arrive and on the
+// timer.
+unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => {
             let event = (lparam as u32) & 0xffff;
@@ -406,26 +511,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             0
         }
-        WM_DISPLAY => {
-            let next = PENDING.lock().ok().and_then(|mut p| p.take());
-            if let Some(d) = next {
-                with_app(|app| {
-                    app.display = d;
-                    apply(app);
-                });
-            }
+        // A new display from the reader, or a request to look again (see `refresh`).
+        WM_DISPLAY | WM_REFRESH => {
+            refresh(hwnd, wparam != 0);
             0
         }
-        windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam == UPDATE_TIMER => {
+        WM_TIMER if wparam == UPDATE_TIMER => {
             if with_app(|app| hand_over_if_updated(app)).unwrap_or(false) {
                 DestroyWindow(hwnd);
+            } else {
+                // Re-assert the icon (Explorer may have lost it without telling us) and pick up
+                // a changed taskbar scale.
+                refresh(hwnd, true);
             }
             0
         }
+        WM_TIMER if wparam == REFRESH_TIMER => {
+            KillTimer(hwnd, REFRESH_TIMER); // one-shot
+            refresh(hwnd, true);
+            0
+        }
+        // The scale or the monitors changed: draw the icon at the taskbar's new size now, not
+        // when the next frame arrives.
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            rescale(hwnd, false);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            // Remove the icon even if the App is busy (the Shell call needs only the window).
+            Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd));
+            KillTimer(hwnd, REFRESH_TIMER);
+            KillTimer(hwnd, UPDATE_TIMER);
             with_app(|app| {
-                let nid = notify_data(app.hwnd);
-                Shell_NotifyIconW(NIM_DELETE, &nid);
                 if let Some((_, _, h)) = app.icon.take() {
                     DestroyIcon(h);
                 }
@@ -434,12 +551,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         _ => {
-            // Explorer restarted: put the icon back.
-            if with_app(|app| app.taskbar_created == msg).unwrap_or(false) {
-                with_app(|app| {
-                    app.added = false;
-                    apply(app);
-                });
+            // Explorer restarted: its icons are gone, so put ours back. Done from the message
+            // loop (posted), not here, as this may be inside a Shell call with the App borrowed.
+            let created = TASKBAR_CREATED.load(Ordering::Relaxed);
+            if created != 0 && msg == created {
+                PostMessageW(hwnd, WM_REFRESH, 1, 0);
+                schedule(hwnd, SETTLE_MS); // and again once the new taskbar is ready
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -459,19 +576,19 @@ pub fn create(exe: &Path, dir: &Path) -> Option<isize> {
             return None;
         }
         let title = wide("Claude API Cost");
+        TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, null_mut(), null_mut(),
                                    hinst, null());
         if hwnd.is_null() {
             return None;
         }
-        let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         APP.with(|a| {
             *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), exe: exe.to_path_buf(), exe_id: file_id(exe),
                                          display: Display::waiting("Starting…"), icon: None, tip: String::new(),
-                                         taskbar_created, added: false });
+                                         added: false });
         });
-        with_app(apply);
-        windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(hwnd, UPDATE_TIMER, UPDATE_EVERY_MS, None);
+        refresh(hwnd, false);
+        SetTimer(hwnd, UPDATE_TIMER, UPDATE_EVERY_MS, None);
         Some(hwnd as isize)
     }
 }

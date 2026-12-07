@@ -38,12 +38,21 @@ pub fn font_px(l: &Layout, chars: usize) -> i32 {
     h.round().max(6.0) as i32
 }
 
+/// `v` limited to lo..=hi. Unlike `f32::clamp` this never panics: float rounding can leave
+/// lo an ulp above hi (a circle whose radius is exactly half its width, at some sizes), and
+/// a panic here would abort the whole tray. When lo > hi the result is hi.
+fn pin(v: f32, lo: f32, hi: f32) -> f32 {
+    v.max(lo).min(hi)
+}
+
 fn inside_rounded(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> bool {
     if x < x0 || x > x1 || y < y0 || y > y1 {
         return false;
     }
-    let cx = x.clamp(x0 + r, x1 - r);
-    let cy = y.clamp(y0 + r, y1 - r);
+    // The corner radius can't exceed half the shorter side (NaN or negative counts as square).
+    let r = r.max(0.0).min((x1 - x0).min(y1 - y0) / 2.0).max(0.0);
+    let cx = pin(x, x0 + r, x1 - r);
+    let cy = pin(y, y0 + r, y1 - r);
     (x - cx).powi(2) + (y - cy).powi(2) <= r * r
 }
 
@@ -85,6 +94,9 @@ const TRACK_ALPHA: f32 = 0.55;
 /// Windows expects for icons. `text` is the number's coverage (0-255) per pixel, same size.
 pub fn icon_pixels(spec: &Icon, l: &Layout, text: &[u8]) -> Vec<u32> {
     let s = l.size;
+    if s <= 0 {
+        return Vec::new();
+    }
     let fill = rgb(spec.fill);
     let ink = rgb(spec.ink);
     let sq = l.square as f32;
@@ -136,6 +148,7 @@ pub fn dot_pixels(colour: u32, size: i32) -> Vec<u32> {
 /// One glyph's outline as GDI returns it (GetGlyphOutline with GGO_NATIVE): closed contours of
 /// points in pixels, y up from the baseline. Curves are split into short straight lines.
 pub fn parse_outline(buf: &[u8]) -> Vec<Contour> {
+    // Never panics, whatever the bytes: every read below is bounds-checked first.
     fn fixed(b: &[u8]) -> f32 {
         let fract = u16::from_le_bytes([b[0], b[1]]) as f32 / 65536.0;
         i16::from_le_bytes([b[2], b[3]]) as f32 + fract
@@ -148,7 +161,7 @@ pub fn parse_outline(buf: &[u8]) -> Vec<Contour> {
     let mut at = 0;
     while at + 16 <= buf.len() {
         let cb = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
-        if cb < 16 || at + cb > buf.len() {
+        if cb < 16 || cb > buf.len() - at {
             break;
         }
         let end = at + cb;
@@ -240,12 +253,16 @@ pub fn text_coverage(glyphs: &[Glyph], l: &Layout) -> Option<Vec<u8>> {
 /// non-zero winding. 16 rows of samples per pixel, exact across each row.
 pub fn fill(contours: &[Contour], w: i32, h: i32) -> Vec<f32> {
     const SUB: usize = 16;
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
     let mut out = vec![0f32; (w * h) as usize];
     let mut edges = Vec::new();
     for c in contours {
         for k in 0..c.len() {
             let (a, b) = (c[k], c[(k + 1) % c.len()]);
-            if a.1 != b.1 {
+            // Level edges cover nothing; edges with a non-finite end would poison the sums.
+            if a.1 != b.1 && [a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
                 edges.push((a, b));
             }
         }
@@ -285,8 +302,8 @@ pub fn fill(contours: &[Contour], w: i32, h: i32) -> Vec<f32> {
 
 fn add_span(row: &mut [f32], a: f32, b: f32, weight: f32) {
     let w = row.len() as f32;
-    let (a, b) = (a.clamp(0.0, w), b.clamp(0.0, w));
-    if b <= a {
+    let (a, b) = (pin(a, 0.0, w), pin(b, 0.0, w));
+    if b <= a { // pin never returns NaN, so NaN input ends up here too
         return;
     }
     let (ia, ib) = (a.floor() as usize, b.floor() as usize);
@@ -402,7 +419,7 @@ mod tests {
         assert_eq!(*c[0].last().unwrap(), (0.0, 4.0));
         assert_eq!(c[0].len(), 2 + 8);
         // Cut short: nothing read past the end.
-        assert!(parse_outline(&buf[..buf.len() - 3]).len() <= 1);
+        assert!(parse_outline(&buf[..buf.len() - 3]).is_empty(), "a contour cut short is dropped whole");
         assert!(parse_outline(&[0u8; 7]).is_empty());
     }
     #[test]
@@ -419,5 +436,328 @@ mod tests {
         assert!(ink.iter().all(|&(x, y)| cov[(y * 16 + x) as usize] == 255), "whole pixels only");
         assert!(cov[(12 * 16) as usize..].iter().all(|&c| c == 0), "nothing below the square");
         assert_eq!(text_coverage(&[(vec![], 5.0)], &l), None);
+    }
+
+    // ---------------------------------------------------------------- robustness sweeps
+
+    /// A small deterministic generator (xorshift64*), so failures reproduce.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 11) as usize % n.max(1)
+        }
+    }
+
+    fn fx(v: f32) -> Vec<u8> {
+        let whole = v.floor();
+        let mut b = (((v - whole) * 65536.0) as u16).to_le_bytes().to_vec();
+        b.extend_from_slice(&(whole as i16).to_le_bytes());
+        b
+    }
+    fn pt(x: f32, y: f32) -> Vec<u8> {
+        [fx(x), fx(y)].concat()
+    }
+    /// One TTPOLYGONHEADER with its curves: (kind, points).
+    fn contour(start: (f32, f32), curves: &[(u16, &[(f32, f32)])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (kind, pts) in curves {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&(pts.len() as u16).to_le_bytes());
+            for p in *pts {
+                body.extend(pt(p.0, p.1));
+            }
+        }
+        let mut out = (16 + body.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend(pt(start.0, start.1));
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn dot_never_panics_at_any_size() {
+        // Reproduced abort: f32::clamp panicked (min > max by an ulp) at 13, 21, 26, 31, 42, ...
+        for size in 0..=200 {
+            let px = dot_pixels(0xdc3c3d, size);
+            let s = size.clamp(8, 128) as usize;
+            assert_eq!(px.len(), s * s, "size {size}");
+            let centre = px[(s / 2) * s + s / 2];
+            assert_eq!(centre, 0xffdc3c3d, "size {size}: opaque centre");
+            assert_eq!(px[0], 0, "size {size}: round, so the corner is empty");
+            for p in &px {
+                // Premultiplied: no channel exceeds alpha.
+                assert!(((p >> 16) & 0xff) <= p >> 24 && ((p >> 8) & 0xff) <= p >> 24 && (p & 0xff) <= p >> 24);
+            }
+            // Symmetric left to right and top to bottom (a circle centred in its square).
+            for y in 0..s {
+                for x in 0..s {
+                    assert_eq!(alpha(px[y * s + x]), alpha(px[y * s + (s - 1 - x)]), "size {size}");
+                    assert_eq!(alpha(px[y * s + x]), alpha(px[(s - 1 - y) * s + x]), "size {size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inside_rounded_survives_inverted_and_odd_bounds() {
+        // lo > hi by an ulp, by a lot, a radius too big, negative, NaN, infinite.
+        let e = f32::EPSILON;
+        for (x1, r) in [(13.0f32 * 0.6, 13.0 * 0.6 / 2.0), (1.0, 0.5 + e), (1.0, 5.0), (1.0, -1.0), (1.0, f32::NAN),
+                        (1.0, f32::INFINITY), (0.0, 1.0), (-1.0, 1.0)] {
+            for k in 0..=20 {
+                let v = k as f32 / 20.0 * x1.abs().max(1.0);
+                let _ = inside_rounded(v, v, 0.0, 0.0, x1, x1, r);
+            }
+        }
+        assert!(inside_rounded(0.5, 0.5, 0.0, 0.0, 1.0, 1.0, 0.5)); // the centre
+        assert!(!inside_rounded(0.01, 0.01, 0.0, 0.0, 1.0, 1.0, 0.5)); // the corner of a circle
+        assert!(inside_rounded(0.01, 0.01, 0.0, 0.0, 1.0, 1.0, f32::NAN)); // square
+    }
+
+    #[test]
+    fn icon_pixels_never_panic_at_any_size_or_fraction() {
+        let fracs = [0.0, 1e-9, 0.37, 1.0, 1.5, f64::NAN, f64::INFINITY, -2.0];
+        let mut text = vec![0u8; 256 * 256];
+        text[300] = 255;
+        for size in 12..=256 {
+            for meter in [false, true] {
+                let l = layout(size, meter);
+                assert_eq!(l.size, size);
+                assert!(l.square > 0 && l.square <= size);
+                assert!(font_px(&l, 1) > 0 && font_px(&l, 2) > 0);
+                // A few fractions per size keeps this quick; every fraction runs at several sizes.
+                let which: Vec<f64> = if meter {
+                    if size % 17 == 12 { fracs.to_vec() } else { vec![fracs[size as usize % fracs.len()]] }
+                } else {
+                    vec![0.0]
+                };
+                for frac in which {
+                    let spec = Icon { text: "17".into(), fill: 0x2ecc71, ink: 0, meter: meter.then_some((frac, 0xdc3c3d)) };
+                    let px = icon_pixels(&spec, &l, &text[..(size * size) as usize]);
+                    assert_eq!(px.len(), (size * size) as usize);
+                    if meter && frac >= 1.0 && frac.is_finite() {
+                        // Full: the bar's middle is all the limit's colour.
+                        let (top, h) = l.bar.unwrap();
+                        assert_eq!(px[((top + h / 2) * size + size / 2) as usize] & 0xffffff, 0xdc3c3d, "{size}");
+                    }
+                }
+            }
+        }
+        // Fewer or shorter text bytes than pixels, and a layout that is not real.
+        let spec = Icon { text: "1".into(), fill: 0, ink: 0, meter: None };
+        assert_eq!(icon_pixels(&spec, &layout(16, false), &[]).len(), 256);
+        assert!(icon_pixels(&spec, &Layout { size: 0, square: 0, bar: None }, &[]).is_empty());
+        assert!(icon_pixels(&spec, &Layout { size: -4, square: 2, bar: None }, &[]).is_empty());
+    }
+
+    #[test]
+    fn meter_fraction_sets_the_used_width() {
+        let l = layout(32, true);
+        let (top, h) = l.bar.unwrap();
+        let row = (top + h / 2) * 32;
+        let used = |frac: f64| {
+            let spec = Icon { text: "1".into(), fill: 0, ink: 0, meter: Some((frac, 0xdc3c3d)) };
+            let px = icon_pixels(&spec, &l, &[]);
+            (4..28).filter(|&x| px[(row + x) as usize] & 0xffffff == 0xdc3c3d).count()
+        };
+        assert_eq!(used(0.0), 0);
+        assert_eq!(used(f64::NAN), 0);
+        assert_eq!(used(-1.0), 0);
+        assert!(used(1e-9) <= 1);
+        assert_eq!(used(0.5), 12); // columns 4..16
+        assert_eq!(used(1.0), 24);
+        assert_eq!(used(7.0), 24);
+    }
+
+    // ---------------------------------------------------------------- outline parser
+
+    #[test]
+    fn outline_line_cubic_and_contour_shapes() {
+        // Cubic (kind 3): one curve of three points, from (0, 0): 8 steps, ending on the last point.
+        let cubic = contour((0.0, 0.0), &[(3, &[(0.0, 4.0), (4.0, 4.0), (4.0, 0.0)])]);
+        let c = parse_outline(&cubic);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].len(), 1 + 8);
+        assert_eq!(c[0][0], (0.0, 0.0));
+        assert_eq!(*c[0].last().unwrap(), (4.0, 0.0));
+        // Symmetric curve: its midpoint (t = 0.5) is (2, 3).
+        assert!((c[0][4].0 - 2.0).abs() < 1e-4 && (c[0][4].1 - 3.0).abs() < 1e-4, "{:?}", c[0][4]);
+        // Two cubics in one curve record: six points.
+        let two = contour((0.0, 0.0), &[(3, &[(1.0, 1.0), (2.0, 1.0), (3.0, 0.0), (4.0, -1.0), (5.0, -1.0), (6.0, 0.0)])]);
+        assert_eq!(parse_outline(&two)[0].len(), 1 + 16);
+        // A cubic record with leftover points ignores the remainder (4 points: one curve).
+        let ragged = contour((0.0, 0.0), &[(3, &[(1.0, 1.0), (2.0, 1.0), (3.0, 0.0), (9.0, 9.0)])]);
+        assert_eq!(parse_outline(&ragged)[0].len(), 1 + 8);
+        // Several contours back to back, then a trailing partial header (ignored).
+        let mut buf = contour((0.0, 0.0), &[(1, &[(1.0, 0.0), (1.0, 1.0)])]);
+        buf.extend(contour((5.0, 5.0), &[(1, &[(6.0, 5.0)])]));
+        buf.extend(contour((7.0, 7.0), &[]));
+        buf.extend_from_slice(&[16, 0, 0, 0, 24, 0, 0, 0, 1, 2]); // 10 bytes: not a whole header
+        let c = parse_outline(&buf);
+        assert_eq!(c, vec![vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], vec![(5.0, 5.0), (6.0, 5.0)], vec![(7.0, 7.0)]]);
+        // An unknown curve kind is read as straight lines; zero points adds nothing.
+        let odd = contour((0.0, 0.0), &[(9, &[(2.0, 2.0)]), (1, &[]), (2, &[]), (3, &[]), (1, &[(3.0, 3.0)])]);
+        assert_eq!(parse_outline(&odd), vec![vec![(0.0, 0.0), (2.0, 2.0), (3.0, 3.0)]]);
+        // A quadratic with one point (no control and end pair) adds nothing and does not panic.
+        assert_eq!(parse_outline(&contour((0.0, 0.0), &[(2, &[(1.0, 1.0)])])), vec![vec![(0.0, 0.0)]]);
+    }
+
+    #[test]
+    fn outline_rejects_bad_sizes() {
+        // cb < 16: stops there (and does not loop).
+        for cb in [0u32, 1, 15] {
+            let mut b = cb.to_le_bytes().to_vec();
+            b.extend_from_slice(&[0; 28]);
+            assert!(parse_outline(&b).is_empty(), "cb {cb}");
+        }
+        // Huge cb, including ones that would overflow an addition.
+        for cb in [u32::MAX, u32::MAX - 15, 1 << 31, 33, 1000] {
+            let mut b = cb.to_le_bytes().to_vec();
+            b.extend_from_slice(&[0; 28]);
+            assert!(parse_outline(&b).is_empty(), "cb {cb}");
+        }
+        // A curve record claiming more points than the contour holds: the contour keeps its start.
+        let mut b = contour((1.0, 2.0), &[(1, &[(3.0, 3.0)])]);
+        let at = 16 + 2;
+        b[at] = 50; // n = 50 points, but only one is there
+        assert_eq!(parse_outline(&b), vec![vec![(1.0, 2.0)]]);
+        // Exactly 16 bytes: a start point and nothing else.
+        assert_eq!(parse_outline(&contour((1.0, 2.0), &[])), vec![vec![(1.0, 2.0)]]);
+        assert!(parse_outline(&[]).is_empty());
+    }
+
+    #[test]
+    fn outline_parser_never_panics_on_random_or_truncated_input() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let ok_points = |c: &[Contour]| c.iter().flatten().all(|p| p.0.is_finite() && p.1.is_finite());
+        // Pure noise, with sizes and kinds biased toward the interesting small values.
+        for _ in 0..20_000 {
+            let n = rng.below(160);
+            let mut buf: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+            if n >= 16 && rng.below(2) == 0 {
+                buf[0] = (16 + rng.below(100)) as u8;
+                buf[1..4].fill(0);
+            }
+            assert!(ok_points(&parse_outline(&buf)));
+        }
+        // Valid outlines, cut at every length and with random bytes flipped.
+        let valid = {
+            let mut b = contour((0.0, 0.0), &[(1, &[(4.0, 0.0)]), (2, &[(4.0, 4.0), (0.0, 4.0)]), (3, &[(0.0, 2.0), (1.0, 1.0), (0.0, 0.0)])]);
+            b.extend(contour((1.0, 1.0), &[(2, &[(2.0, 1.0), (2.0, 2.0), (1.0, 2.0)])]));
+            b
+        };
+        assert_eq!(parse_outline(&valid).len(), 2);
+        for len in 0..=valid.len() {
+            let c = parse_outline(&valid[..len]);
+            // Exactly the contours that are whole: the first ends at its own cb.
+            let first = u32::from_le_bytes(valid[0..4].try_into().unwrap()) as usize;
+            let expect = usize::from(len >= first) + usize::from(len == valid.len());
+            assert_eq!(c.len(), expect, "cut at {len}");
+        }
+        for _ in 0..20_000 {
+            let mut b = valid.clone();
+            for _ in 0..1 + rng.below(4) {
+                let i = rng.below(b.len());
+                b[i] = rng.next() as u8;
+            }
+            b.truncate(rng.below(b.len() + 1));
+            assert!(ok_points(&parse_outline(&b)));
+        }
+    }
+
+    // ---------------------------------------------------------------- fill and text
+
+    fn area(cov: &[f32]) -> f32 {
+        cov.iter().sum()
+    }
+
+    #[test]
+    fn fill_area_of_diagonal_and_curved_shapes() {
+        // Right triangle, legs 4: area 8, exact because each sample row is integrated exactly.
+        let tri = vec![(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)];
+        let c = fill(std::slice::from_ref(&tri), 4, 4);
+        assert!((area(&c) - 8.0).abs() < 1e-3, "{}", area(&c));
+        // The diagonal pixel is half covered; the one above it fully, the one below not at all.
+        assert!((c[2 * 4 + 1] - 0.5).abs() < 0.02 && c[4 + 1] == 1.0 && c[3 * 4 + 3] == 0.0);
+        // The same triangle wound the other way round fills the same.
+        let mut rev = tri;
+        rev.reverse();
+        assert!((area(&fill(&[rev], 4, 4)) - 8.0).abs() < 1e-3);
+        // A circle of radius 6 as a 720-gon: area close to pi r^2.
+        let circle: Contour = (0..720).map(|k| {
+            let a = k as f32 / 720.0 * std::f32::consts::TAU;
+            (8.0 + 6.0 * a.cos(), 8.0 + 6.0 * a.sin())
+        }).collect();
+        let a = area(&fill(&[circle], 16, 16));
+        assert!((a - std::f32::consts::PI * 36.0).abs() < 0.2, "{a}");
+        // A parsed quadratic outline (a half disc-like bump) has the analytic area of its curve:
+        // from (0, 4) with control (4, -4) to (8, 4), closed by the straight line back: the
+        // parabola's area is 2/3 of the base times the height: 2/3 * 8 * 4 = 21.33 (control at 4
+        // above the chord means the curve peaks halfway, at 4).
+        let q = parse_outline(&contour((0.0, 4.0), &[(2, &[(4.0, -4.0), (8.0, 4.0)])]));
+        let a = area(&fill(&q, 8, 8));
+        assert!((a - 64.0 / 3.0).abs() < 0.5, "{a}"); // 8 straight pieces fall a little short
+    }
+
+    #[test]
+    fn fill_overlap_and_out_of_bounds() {
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        // Two overlapping contours wound the same way (winding 2): the union, never double.
+        let c = fill(&[rect(0.0, 0.0, 3.0, 3.0), rect(2.0, 0.0, 5.0, 3.0)], 6, 3);
+        assert!((area(&c) - 15.0).abs() < 1e-3, "{}", area(&c));
+        assert!(c.iter().all(|&v| v <= 1.0));
+        // The very same square twice is just that square.
+        assert!((area(&fill(&[rect(1.0, 1.0, 3.0, 3.0), rect(1.0, 1.0, 3.0, 3.0)], 4, 4)) - 4.0).abs() < 1e-3);
+        // Winding +1, -1 and +1 again over one square nets +1: still filled.
+        let mut rev = rect(1.0, 1.0, 3.0, 3.0);
+        rev.reverse();
+        let c = fill(&[rect(0.0, 0.0, 4.0, 4.0), rev.clone(), rect(1.0, 1.0, 3.0, 3.0)], 4, 4);
+        assert!((area(&c) - 16.0).abs() < 1e-3, "{}", area(&c)); // +1 -1 +1 = 1 inside
+        // Negative and oversize coordinates are clipped to the image.
+        assert!((area(&fill(&[rect(-10.0, -10.0, 100.0, 100.0)], 4, 4)) - 16.0).abs() < 1e-3);
+        assert!((area(&fill(&[rect(-2.0, -2.0, 1.0, 1.0)], 4, 4)) - 1.0).abs() < 1e-3);
+        assert_eq!(area(&fill(&[rect(10.0, 10.0, 12.0, 12.0)], 4, 4)), 0.0);
+        assert_eq!(area(&fill(&[rect(-9.0, -9.0, -1.0, -1.0)], 4, 4)), 0.0);
+        assert!((area(&fill(&[rect(3.5, 0.0, 1e9, 4.0)], 4, 4)) - 2.0).abs() < 1e-3);
+        // NaN and infinite points are skipped; the good shape beside them still draws.
+        let bad = vec![(f32::NAN, 0.0), (1.0, f32::NAN), (f32::INFINITY, 2.0), (f32::NEG_INFINITY, f32::INFINITY)];
+        let c = fill(&[bad, rect(1.0, 1.0, 3.0, 3.0)], 4, 4);
+        assert!(c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!((area(&c) - 4.0).abs() < 1e-3);
+        // Degenerate input.
+        assert!(fill(&[], 4, 4).iter().all(|&v| v == 0.0));
+        assert!(fill(&[vec![(1.0, 1.0)]], 4, 4).iter().all(|&v| v == 0.0));
+        assert!(fill(&[rect(0.0, 0.0, 1.0, 1.0)], 0, 5).is_empty());
+        assert!(fill(&[rect(0.0, 0.0, 1.0, 1.0)], 5, -1).is_empty());
+    }
+
+    #[test]
+    fn text_larger_than_its_square_is_clipped_not_fatal() {
+        let l = layout(16, true); // a 12-pixel square
+        let big = |x: f32, y: f32, w: f32, h: f32| vec![vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]];
+        // Taller and wider than the whole icon.
+        let cov = text_coverage(&[(big(0.0, 0.0, 40.0, 40.0), 41.0)], &l).unwrap();
+        assert_eq!(cov.len(), 16 * 16);
+        assert!(cov[(12 * 16) as usize..].iter().all(|&c| c == 0), "nothing below the square");
+        assert!(cov[..(12 * 16) as usize].iter().all(|&c| c == 255), "the square is all ink");
+        // Wide only; and a huge advance; and a glyph with an infinite point (ignored, no panic).
+        assert!(text_coverage(&[(big(0.0, 0.0, 100.0, 5.0), 1e9)], &l).is_some());
+        let inf = vec![vec![(0.0, 0.0), (f32::INFINITY, 0.0), (0.0, 3.0)]];
+        let _ = text_coverage(&[(inf, 4.0), (big(0.0, 0.0, 3.0, 5.0), 4.0)], &l);
+        // The same at every icon size.
+        for size in 12..=256 {
+            for meter in [false, true] {
+                let l = layout(size, meter);
+                let cov = text_coverage(&[(big(-3.0, -3.0, 2.0 * size as f32, 2.0 * size as f32), 1.0)], &l).unwrap();
+                assert_eq!(cov.len(), (size * size) as usize);
+                assert!(cov[(l.square * size) as usize..].iter().all(|&c| c == 0));
+            }
+        }
     }
 }

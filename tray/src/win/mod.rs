@@ -18,6 +18,10 @@ mod tray;
 mod util;
 
 pub fn main() -> i32 {
+    // A panic is caught where it matters (tray::wndproc, launcher::supervise_always) or ends
+    // the process. Either way, print nothing: there is no console, and a message could quote
+    // display text.
+    std::panic::set_hook(Box::new(|_| {}));
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => launcher::run(false),

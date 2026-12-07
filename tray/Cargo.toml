@@ -36,5 +36,7 @@ features = [
 opt-level = "s"
 lto = true
 codegen-units = 1
-panic = "abort"
 strip = true
+# Unwinding (not abort) on purpose: the helper catches a panic in its window procedure and
+# supervisor thread and carries on, rather than the icon vanishing with nothing to restart it.
+panic = "unwind"

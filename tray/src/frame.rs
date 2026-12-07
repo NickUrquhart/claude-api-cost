@@ -152,6 +152,31 @@ pub fn decode(bytes: &[u8]) -> Option<Display> {
     Some(Display { icon_text, icon_tone, meter, tip, lines })
 }
 
+/// Helper side: pass on each frame a reader sends. `read` fills a buffer completely from the
+/// pipe, or says false when the pipe ended or failed. Returns when the reader has stopped or
+/// broken the framing (a length over the limit, or a frame cut short): the stream can't be
+/// trusted after that. A frame that is complete but has invalid content is just skipped, so
+/// the previous display stays up; one bad update doesn't cost the reader its restart budget.
+pub fn relay(mut read: impl FnMut(&mut [u8]) -> bool, mut show: impl FnMut(Display)) {
+    loop {
+        let mut len = [0u8; 4];
+        if !read(&mut len) {
+            return;
+        }
+        let n = u32::from_le_bytes(len) as usize;
+        if n > MAX_FRAME {
+            return;
+        }
+        let mut buf = vec![0u8; n];
+        if !read(&mut buf) {
+            return;
+        }
+        if let Some(d) = decode(&buf) {
+            show(d);
+        }
+    }
+}
+
 impl Display {
     pub fn icon(&self) -> Icon {
         let (fill, ink) = match self.icon_tone {
@@ -222,6 +247,66 @@ mod tests {
         }
         assert_eq!(decode(&vec![b'a'; MAX_FRAME + 1]), None);
         assert_eq!(decode(&[0xff, 0xfe]), None);
+    }
+
+    /// The pipe as `relay` sees it: frames laid end to end, read a buffer at a time.
+    fn run_relay(stream: &[u8]) -> Vec<Display> {
+        let (mut at, mut shown) = (0, Vec::new());
+        relay(
+            |buf| {
+                let Some(src) = stream.get(at..at + buf.len()) else { return false };
+                buf.copy_from_slice(src);
+                at += buf.len();
+                true
+            },
+            |d| shown.push(d),
+        );
+        shown
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut v = (payload.len() as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn one_bad_frame_is_skipped_and_the_next_still_shows() {
+        let (icon, tip, lines) = sample();
+        let good = encode(&icon, &tip, &lines);
+        let other = Display::waiting("Starting…");
+        let other = encode(&other.icon(), &other.tooltip(), &other.lines);
+        let mut stream = framed(&good);
+        stream.extend(framed(b"v9\nnonsense")); // complete, but not valid content
+        stream.extend(framed(&[0xff, 0xfe])); // not even text
+        stream.extend(framed(b"")); // empty
+        stream.extend(framed(&other));
+        let shown = run_relay(&stream);
+        assert_eq!(shown.len(), 2, "both valid frames shown, the bad ones skipped");
+        assert_eq!(shown[0].icon(), icon);
+        assert_eq!(shown[1].icon_text, "–");
+    }
+
+    #[test]
+    fn broken_framing_ends_the_relay() {
+        let (icon, tip, lines) = sample();
+        let good = encode(&icon, &tip, &lines);
+        // A length over the limit: stop there, even though a valid frame follows.
+        let mut stream = framed(&good);
+        stream.extend_from_slice(&((MAX_FRAME as u32) + 1).to_le_bytes());
+        stream.extend(framed(&good));
+        assert_eq!(run_relay(&stream).len(), 1);
+        // A frame cut short, or a cut-short length, ends it too.
+        let mut stream = framed(&good);
+        stream.extend_from_slice(&framed(&good)[..10]);
+        assert_eq!(run_relay(&stream).len(), 1);
+        assert_eq!(run_relay(&[1, 0]).len(), 0);
+        assert_eq!(run_relay(&[]).len(), 0);
+        // The largest allowed length is accepted as framing (its content is judged separately).
+        let mut stream = (MAX_FRAME as u32).to_le_bytes().to_vec();
+        stream.extend(vec![b'a'; MAX_FRAME]);
+        stream.extend(framed(&good));
+        assert_eq!(run_relay(&stream).len(), 1);
     }
 
     #[test]
