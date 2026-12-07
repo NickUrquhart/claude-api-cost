@@ -46,23 +46,21 @@ jobs:
           sed 's/VERSION/0.0.0/' menubar/Info.plist > "$app/Contents/Info.plist"
           codesign --force --sign - --options runtime --entitlements menubar/entitlements.plist "$app"
           codesign --verify --strict "$app"
-          # Check the signed entitlements structurally: App Sandbox on, nothing outside the allowed
-          # set (so no network or anything else added later), and identical to the source file.
+          # Check the signed entitlements exactly, values included: App Sandbox on and nothing granted
+          # but read-only access to the data folder (no network, no wider path, nothing added later).
           codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/signed-entitlements.plist"
           python - "$RUNNER_TEMP/signed-entitlements.plist" menubar/entitlements.plist <<'PY'
           import plistlib, sys
-          with open(sys.argv[1], "rb") as f:
-              signed = plistlib.load(f)
-          with open(sys.argv[2], "rb") as f:
-              source = plistlib.load(f)
-          allowed = {"com.apple.security.app-sandbox",
-                     "com.apple.security.temporary-exception.files.home-relative-path.read-only"}
-          if signed.get("com.apple.security.app-sandbox") is not True:
-              sys.exit("App Sandbox is not on in the signed app")
-          if set(signed) - allowed:
-              sys.exit(f"unexpected entitlements: {sorted(set(signed) - allowed)}")
-          if signed != source:
-              sys.exit("the signed entitlements differ from menubar/entitlements.plist")
+          expected = {
+              "com.apple.security.app-sandbox": True,
+              "com.apple.security.temporary-exception.files.home-relative-path.read-only":
+                  ["/Library/Application Support/claude-api-cost/"],
+          }
+          for path, what in ((sys.argv[1], "signed app"), (sys.argv[2], "menubar/entitlements.plist")):
+              with open(path, "rb") as f:
+                  got = plistlib.load(f)
+              if got != expected:
+                  sys.exit(f"unexpected entitlements in the {what}: {got}")
           PY
 
       - name: Formula syntax

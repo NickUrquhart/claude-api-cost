@@ -66,14 +66,14 @@ class ClaudeApiCost < Formula
     assert_match "No usage recorded", shell_output("#{bin}/claude-api-cost --data-dir #{testpath}/data report")
     if OS.mac?
       app = libexec/"Claude API Cost.app"
-      # The signed entitlements, checked structurally: App Sandbox on and nothing else granted
-      # except reading the data folder (no network, nor anything added later).
+      # The signed entitlements, exactly (values included): App Sandbox on and nothing else granted
+      # but read-only access to the data folder (no network, no wider path, nothing added later).
+      require "json"
       plist = shell_output("codesign -d --entitlements - --xml '#{app}' 2>/dev/null | plutil -convert json -o - -")
-      entitlements = JSON.parse(plist)
-      assert_equal true, entitlements["com.apple.security.app-sandbox"]
-      assert_equal %w[com.apple.security.app-sandbox
-                      com.apple.security.temporary-exception.files.home-relative-path.read-only],
-                   entitlements.keys.sort
+      assert_equal({ "com.apple.security.app-sandbox"                                            => true,
+                     "com.apple.security.temporary-exception.files.home-relative-path.read-only" =>
+                       ["/Library/Application Support/claude-api-cost/"] },
+                   JSON.parse(plist))
     end
   end
 end
