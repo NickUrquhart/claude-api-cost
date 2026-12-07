@@ -210,7 +210,7 @@ def test_cycle_timezone_boundary():
 # ------------------------------------------------------------------ chat export
 
 class FakeCounter:
-    def count(self, model, text, msg_id=None):
+    def count(self, model, text, msg_id=None, version=None):
         return len(text.split())
 
 

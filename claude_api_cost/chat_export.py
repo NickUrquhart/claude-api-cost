@@ -240,8 +240,9 @@ class CountTokensClient:
 class TokenCounter:
     """Counts tokens with Anthropic's count_tokens endpoint, cached in the DB.
 
-    The cache is keyed by the export's message id, the model and the text length
-    (so an edited message is recounted) and holds nothing derived from the text.
+    The cache is keyed by the export's message id, the message's own updated_at
+    timestamp (so a changed message is recounted) and the model: nothing derived from
+    the text is kept except the token count itself.
     """
 
     def __init__(self, con, client=None):
@@ -257,10 +258,10 @@ class TokenCounter:
     def _raw(self, model: str, text: str) -> int:
         return int(self._api().count_tokens(model, text))
 
-    def count(self, model: str, text: str, msg_id: str | None = None) -> int:
+    def count(self, model: str, text: str, msg_id: str | None = None, version: str | None = None) -> int:
         if not text:
             return 0
-        key = f"{msg_id}:{len(text)}" if msg_id else None
+        key = f"{msg_id}@{version or ''}" if msg_id else None
         if key:
             row = self.con.execute("SELECT tokens FROM token_cache WHERE msg_key=? AND model=?", (key, model)).fetchone()
             if row:
@@ -307,7 +308,8 @@ def build_records(convs: list[dict], account: str, default_model: str, counter: 
             if k not in tok:
                 text, missing = message_text(m)
                 stats["missing_attachments"] += missing
-                tok[k] = counter.count(mdl, text, m.get("uuid"))
+                version = m.get("updated_at") or m.get("created_at")
+                tok[k] = counter.count(mdl, text, m.get("uuid"), version if isinstance(version, str) else None)
             return tok[k]
 
         for m, context in _ordered_branch_contexts(msgs):

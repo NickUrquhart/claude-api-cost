@@ -107,8 +107,11 @@ def merge_db(con: sqlite3.Connection, other: Path) -> int:
     con.execute("ATTACH DATABASE ? AS other", (str(other),))
     try:
         cols = ",".join(COLUMNS)
-        con.execute(f"INSERT OR IGNORE INTO usage ({cols}) SELECT {cols} FROM other.usage")
-        _neutralise_chat_titles(con)  # the other computer may still hold chat titles
+        # The other computer may still hold chat titles: replace them while copying, so they are
+        # never written here (not even into pages a later UPDATE would free).
+        picks = ",".join("CASE WHEN source='chat' THEN ? ELSE project END" if c == "project" else c
+                         for c in COLUMNS)
+        con.execute(f"INSERT OR IGNORE INTO usage ({cols}) SELECT {picks} FROM other.usage", (CHAT_PROJECT_LABEL,))
         con.commit()
     finally:
         con.execute("DETACH DATABASE other")

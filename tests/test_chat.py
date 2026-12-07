@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import sqlite3
 import sys
 import urllib.error
@@ -154,17 +155,18 @@ def test_cache_keys_hold_no_text_and_separate_models_and_edits(tmp_path):
     con = db.connect(tmp_path / "u.sqlite")
     cl = Counting()
     tc = chat_export.TokenCounter(con, client=cl)
-    assert tc.count("m1", "a b c", "msg1") == 3
-    assert tc.count("m1", "a b c", "msg1") == 3
+    assert tc.count("m1", "a b c", "msg1", "2026-11-01T10:00:00Z") == 3
+    assert tc.count("m1", "a b c", "msg1", "2026-11-01T10:00:00Z") == 3
     assert len(cl.calls) == 2  # overhead probe + one count; second from cache
-    tc.count("m2", "a b c", "msg1")  # another model is counted again
-    tc.count("m1", "a b c d", "msg1")  # edited (different length) is counted again
+    tc.count("m2", "a b c", "msg1", "2026-11-01T10:00:00Z")  # another model is counted again
+    tc.count("m1", "a b c d", "msg1", "2026-11-02T09:00:00Z")  # changed (newer updated_at): counted again
     n = len(cl.calls)
     tc.count("m1", "x y", None)  # no id: counted, never cached
     tc.count("m1", "x y", None)
     assert len(cl.calls) == n + 2
     rows = con.execute("SELECT msg_key, model FROM token_cache").fetchall()
-    assert {tuple(r) for r in rows} == {("msg1:5", "m1"), ("msg1:5", "m2"), ("msg1:7", "m1")}
+    assert {tuple(r) for r in rows} == {("msg1@2026-11-01T10:00:00Z", "m1"), ("msg1@2026-11-01T10:00:00Z", "m2"),
+                                        ("msg1@2026-11-02T09:00:00Z", "m1")}
     assert [c[1] for c in con.execute("PRAGMA table_info(token_cache)")] == ["msg_key", "model", "tokens"]
 
 
@@ -172,7 +174,7 @@ def test_per_message_memo_is_per_model(tmp_path):
     seen = []
 
     class C:
-        def count(self, model, text, msg_id=None):
+        def count(self, model, text, msg_id=None, version=None):
             seen.append(model)
             return 1
 
@@ -183,7 +185,7 @@ def test_per_message_memo_is_per_model(tmp_path):
     got = []
 
     class C:
-        def count(self, model, text, msg_id=None):
+        def count(self, model, text, msg_id=None, version=None):
             got.append((model, msg_id))
             return 1
 
@@ -200,7 +202,7 @@ def test_records_do_not_carry_the_title():
         {"uuid": "a", "sender": "assistant", "created_at": "2026-11-01T10:00:05Z", "text": "yo"}]}
 
     class C:
-        def count(self, model, text, msg_id=None):
+        def count(self, model, text, msg_id=None, version=None):
             return 1
 
     recs, _ = chat_export.build_records([conv], "p", "m", C())
@@ -239,7 +241,7 @@ def test_migration_purges_hashes_and_titles_once(tmp_path):
     assert TITLE.encode() not in path.read_bytes() and b"deadbeef" not in path.read_bytes()
     # Second connect: nothing changes, new cache rows survive.
     con = db.connect(path)
-    con.execute("INSERT INTO token_cache VALUES ('m1:3','m',2)")
+    con.execute("INSERT INTO token_cache VALUES ('m1@2026-11-01T10:00:00Z','m',2)")
     con.commit()
     con.close()
     con = db.connect(path)
@@ -281,6 +283,9 @@ def test_merge_scrubs_titles_from_other_computers(tmp_path):
     con = db.connect(tmp_path / "u.sqlite")
     db.merge_db(con, other)
     assert con.execute("SELECT project FROM usage WHERE id='c1'").fetchone()[0] == db.CHAT_PROJECT_LABEL
+    assert con.execute("SELECT project FROM usage WHERE id='k1'").fetchone()[0] == "myproj"
+    con.close()
+    assert TITLE.encode() not in (tmp_path / "u.sqlite").read_bytes()  # never written, not even freed
 
 
 # ------------------------------------------------------------------ the command
@@ -348,7 +353,8 @@ def test_yes_imports_and_stores_no_text_title_hash_or_key(tmp_path, monkeypatch,
                 assert secret.encode() not in data, f
     con = sqlite3.connect(ddir / "usage.sqlite")
     assert con.execute("SELECT project FROM usage").fetchall() == [(db.CHAT_PROJECT_LABEL,)]
-    assert all(len(k) < 40 for (k,) in con.execute("SELECT msg_key FROM token_cache"))
+    # Keys are the export's message id and its timestamp: nothing derived from the text.
+    assert all(re.fullmatch(r"[A-Za-z0-9-]+@[0-9T:.Z+-]*", k) for (k,) in con.execute("SELECT msg_key FROM token_cache"))
 
 
 def test_interactive_yes_proceeds(tmp_path, monkeypatch):
