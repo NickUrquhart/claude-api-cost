@@ -7,8 +7,8 @@ every file, with nothing to import or remember:
 * Process creation is blocked where all of it passes: `subprocess.Popen.__init__` (which run,
   call and check_output all use), `os.system/popen/exec*/spawn*/posix_spawn*/startfile`.
 * `webbrowser.open*`, `ctypes.WinDLL/OleDLL/windll` and the Windows registry writers are blocked.
-* The network is blocked: `socket.connect/connect_ex/create_connection/getaddrinfo` and
-  `urllib.request.urlopen`.
+* The network is blocked: creating any internet socket, `socket.connect/connect_ex/bind/sendto/
+  sendmsg/create_connection/create_server/getaddrinfo`, `urllib.request.urlopen` and `OpenerDirector.open`.
 * The environment is a made-up one: HOME, USERPROFILE, APPDATA, LOCALAPPDATA, the XDG folders and
   the temp folders all point into the test's own folders; Homebrew, git, GitHub, ssh, Anthropic,
   Claude and Scoop variables are removed; git ignores every config file of the real user.
@@ -25,8 +25,9 @@ Allowlist: a process may be started only if its program is one of
   - a file inside the test's own temporary folders (a program the test generated).
 Anything else, any `shell=True`, and any name looked up through PATH is refused. Every allowed child
 gets PATH with the fakes first, so even it cannot reach the real launchctl, brew and so on by name.
-(A child that uses an absolute path such as /bin/launchctl is out of reach of this guard: the
-tests keep such children away from it by giving them nothing installed under the test home.)
+On macOS every allowed child also runs under sandbox-exec, which stops it starting /bin/launchctl,
+open, brew and the like even by absolute path, and writing in the real home's LaunchAgents, .claude,
+data and config folders (see SANDBOX_DENIED_*).
 
 To allow one more program in a legitimate test, use the `allow_process` fixture:
 
@@ -36,6 +37,8 @@ To allow one more program in a legitimate test, use the `allow_process` fixture:
 Fakes' calls are recorded: `fake_tool_calls()` (a fixture) lists "tool args" lines.
 A test that provokes a violation on purpose (tests/test_isolation.py) calls `guard.forgive()`.
 """
+import functools
+import importlib
 import inspect
 import os
 import socket
@@ -49,8 +52,33 @@ from pathlib import Path
 import pytest
 
 
-# Taken at import, before any guard replaces __init__ (a nested run, such as the self-tests', would see ours).
-POPEN_SIGNATURE = inspect.signature(subprocess.Popen.__init__)
+
+def _real_home() -> str:
+    """The real user's home, from the account database (HOME may already be redirected)."""
+    try:
+        import pwd
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        return os.path.realpath(os.path.expanduser("~"))
+
+
+# macOS: every allowed child runs inside a sandbox (sandbox-exec) that cannot start these programs
+# or write in these folders of the real home, even by absolute path, which a PATH of fakes can't stop.
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SANDBOX_DENIED_PROGRAMS = ("/bin/launchctl", "/usr/bin/open", "/usr/bin/defaults", "/opt/homebrew/bin/brew",
+                           "/usr/local/bin/brew", "/usr/bin/git", "/usr/bin/curl")
+SANDBOX_DENIED_FOLDERS = ("Library/LaunchAgents", "Library/Application Support/claude-api-cost", ".claude",
+                          ".local", ".config", ".ssh")
+
+
+def _sb_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sandbox_profile(home: str) -> str:
+    programs = " ".join(f"(literal {_sb_string(p)})" for p in SANDBOX_DENIED_PROGRAMS)
+    folders = " ".join(f"(subpath {_sb_string(os.path.join(home, f))})" for f in SANDBOX_DENIED_FOLDERS)
+    return f"(version 1)(allow default)(deny process-exec {programs})(deny file-write* {folders})"
 
 
 class RealSystemTouched(BaseException):
@@ -128,18 +156,33 @@ def _first_program(args, executable):
     return args[0] if args else None
 
 
+def _sandboxed(call) -> None:
+    """On macOS, run the allowed child inside the sandbox (see SANDBOX_DENIED_*)."""
+    if sys.platform != "darwin" or not os.path.exists(SANDBOX_EXEC):
+        return
+    args = call["args"]
+    args = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+    if call.get("executable"):
+        args[0] = call.pop("executable")
+    call["args"] = [SANDBOX_EXEC, "-p", sandbox_profile(_real_home()), *args]
+
+
 def _patch_processes(monkeypatch, guard: Guard):
     real_init = subprocess.Popen.__init__
+    # The signature of the real __init__, even when another guard (a nested run's) is in the way.
+    signature = inspect.signature(inspect.unwrap(real_init))
 
+    @functools.wraps(real_init)
     def guarded_init(self, *args, **kwargs):
-        bound = POPEN_SIGNATURE.bind(self, *args, **kwargs)
+        bound = signature.bind(self, *args, **kwargs)
         call = bound.arguments
         program = _first_program(call.get("args"), call.get("executable"))
         text = f"{call.get('args')!r}"
-        if call.get("shell") or program is None or not guard.program_allowed(program):
+        if call.get("shell") or kwargs.get("shell") or program is None or not guard.program_allowed(program):
             guard.violation(f"a test tried to start the real process {text}")
-        call["env"] = guard.child_env(call.get("env"))
-        bound.arguments.update(call)
+        call["env"] = env = guard.child_env(call.get("env"))
+        _sandboxed(call)
+        assert bound.arguments["env"] is env  # the child really gets the fakes-first PATH
         guard.in_popen = True
         try:
             return real_init(*bound.args, **bound.kwargs)
@@ -171,13 +214,25 @@ def _patch_network_and_desktop(monkeypatch, guard: Guard):
         return refused
 
     for owner, owner_name, names in [
-        (socket.socket, "socket.socket", ("connect", "connect_ex")),
-        (socket, "socket", ("create_connection", "getaddrinfo")),
+        (socket.socket, "socket.socket", ("connect", "connect_ex", "bind", "sendto", "sendmsg")),
+        (socket, "socket", ("create_connection", "create_server", "getaddrinfo")),
         (urllib.request, "urllib.request", ("urlopen",)),
+        (urllib.request.OpenerDirector, "urllib.request.OpenerDirector", ("open",)),
         (webbrowser, "webbrowser", ("open", "open_new", "open_new_tab")),
     ]:
         for name in names:
-            monkeypatch.setattr(owner, name, refuse(f"{owner_name}.{name}"))
+            if hasattr(owner, name):
+                monkeypatch.setattr(owner, name, refuse(f"{owner_name}.{name}"))
+
+    real_socket_init = socket.socket.__init__
+
+    def socket_init(self, family=-1, type=-1, proto=-1, fileno=None):
+        # Any internet socket, whatever it would be used for (an unset family means AF_INET).
+        if fileno is None and family in (-1, socket.AF_INET, getattr(socket, "AF_INET6", None)):
+            guard.violation("a test tried to open an internet socket")
+        return real_socket_init(self, family, type, proto, fileno)
+
+    monkeypatch.setattr(socket.socket, "__init__", socket_init)
     _patch_windows_apis(monkeypatch, guard)
 
 
@@ -186,10 +241,14 @@ def _patch_windows_apis(monkeypatch, guard: Guard):
     for name in ("WinDLL", "OleDLL", "windll", "oledll"):
         if hasattr(ctypes, name):
             monkeypatch.setattr(ctypes, name, _Refuser(guard, f"ctypes.{name}"))
-    winreg = sys.modules.get("winreg")
+    # Loaded here on Windows (not only if something imported it first), so it is always guarded.
+    winreg = importlib.import_module("winreg") if sys.platform == "win32" else sys.modules.get("winreg")
+    if winreg is None:
+        return
+    missing = [name for name in REG_WRITERS if not hasattr(winreg, name)]
+    assert not missing, f"the registry guard would miss winreg.{missing}"
     for name in REG_WRITERS:
-        if winreg is not None and hasattr(winreg, name):
-            monkeypatch.setattr(winreg, name, _Refuser(guard, f"winreg.{name}"))
+        monkeypatch.setattr(winreg, name, _Refuser(guard, f"winreg.{name}"))
 
 
 class _Refuser:

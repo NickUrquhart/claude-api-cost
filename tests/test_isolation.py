@@ -35,6 +35,10 @@ def _attempts():
         ("socket.create_connection", lambda: socket.create_connection(("127.0.0.1", 9))),
         ("socket.getaddrinfo", lambda: socket.getaddrinfo("example.invalid", 443)),
         ("urlopen", lambda: urllib.request.urlopen("https://example.invalid/")),
+        ("OpenerDirector.open", lambda: urllib.request.build_opener().open("https://example.invalid/")),
+        ("internet socket", lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)),
+        ("default socket", lambda: socket.socket()),
+        ("socket.create_server", lambda: socket.create_server(("127.0.0.1", 0))),
     ]
     if hasattr(os, "startfile"):
         items.append(("os.startfile", lambda: os.startfile("x")))
@@ -146,3 +150,25 @@ def test_the_registry_is_not_shared_between_tests_1():
 
 def test_the_registry_is_not_shared_between_tests_2():
     assert FakeRegistry.store == {}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec")
+def test_allowed_children_cannot_reach_real_tools_by_absolute_path(guard):
+    # /bin/sh is allowed, but inside the sandbox it cannot start the real launchctl (here only
+    # `version`, which changes nothing, in case the sandbox were missing) nor write to the real ~/.claude.
+    from conftest import _real_home
+    probe = os.path.join(_real_home(), ".claude", ".claude-api-cost-isolation-probe")
+    r = subprocess.run(["/bin/sh", "-c", f'/bin/launchctl version; echo "rc=$?"; : > "{probe}"; echo "w=$?"'],
+                       capture_output=True, text=True)
+    assert "rc=0" not in r.stdout and "w=0" not in r.stdout
+    assert not os.path.exists(probe)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
+def test_every_registry_writer_is_guarded(guard):
+    import winreg
+    from conftest import REG_WRITERS
+    for name in REG_WRITERS:
+        with pytest.raises(RealSystemTouched):
+            getattr(winreg, name)(winreg.HKEY_CURRENT_USER, "Software")
+    assert len(guard.forgive()) == len(REG_WRITERS)
