@@ -77,6 +77,15 @@ SANDBOX_PROGRAMS = ("/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/echo"
                     "/usr/bin/id", "/usr/bin/true", "/usr/bin/false", "/usr/bin/env", "/usr/bin/touch",
                     "/usr/bin/osascript")  # JXA edits files; Apple events are denied below
 SANDBOX_DEVICES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper")
+# macOS's bash 3.2 writes here-document text to /tmp/sh-thd-<number> whatever TMPDIR says; only those.
+SANDBOX_HEREDOC = r"^/private/tmp/sh-thd-[0-9]+$"
+# Denied last, so no computed allow can ever cover them: the real home's private folders, and the
+# tools that change the computer (also absent from SANDBOX_PROGRAMS; this is the backstop).
+SANDBOX_PRIVATE_FOLDERS = (".claude", ".ssh", ".gnupg", ".aws", ".config", ".netrc", "Library/Keychains",
+                           "Library/LaunchAgents", "Library/Cookies", "Library/Application Support/claude-api-cost")
+SANDBOX_DENIED_TOOLS = ("/bin/launchctl", "/usr/bin/open", "/usr/bin/defaults", "/usr/bin/git", "/usr/bin/curl",
+                        "/usr/bin/security", "/usr/bin/crontab", "/usr/bin/tccutil", "/usr/bin/sfltool",
+                        "/opt/homebrew/bin/brew", "/usr/local/bin/brew")
 _CS_DARWIN_USER_TEMP_DIR = 65537  # confstr name: /var/folders/../T, where Foundation stages atomic writes
 REPO = Path(__file__).resolve().parents[1]
 
@@ -96,6 +105,12 @@ def _user_temp_dir() -> list[str]:
         return []
 
 
+def _not_above(paths, home: str) -> list[str]:
+    """Drop the home folder itself and anything above it: an allow there would undo the deny."""
+    home = _real(home)
+    return [p for p in paths if not (home == _real(p) or home.startswith(_real(p).rstrip(os.sep) + os.sep))]
+
+
 def python_locations() -> list[str]:
     """Where this Python and the code it imports live (which may be inside the real home)."""
     places = {sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(sys.executable), REPO}
@@ -103,21 +118,34 @@ def python_locations() -> list[str]:
     return sorted({_real(p) for p in places})
 
 
+def python_programs() -> list[str]:
+    """This Python's interpreter binaries, and nothing else from its folders (no pip, no scripts)."""
+    found = [sys.executable, getattr(sys, "_base_executable", sys.executable),
+             os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", "Python")]  # framework
+    return [p for p in found if p and os.path.isfile(p)]
+
+
 def sandbox_profile(home: str, writable, programs, runnable) -> str:
-    """The sandbox-exec profile (later rules win, so each allow list follows its deny). `runnable`:
-    folders whose files may be started (the test's own); `programs`: single programs."""
+    """The sandbox-exec profile. Later rules win: each allow list follows its deny, and the private
+    folders and dangerous tools are denied once more at the very end. `runnable`: folders whose
+    files may be started (the test's own); `programs`: single programs."""
     def rules(kind, paths):  # each path as given and resolved: either may be what the sandbox checks
         forms = dict.fromkeys(f for p in paths for f in (os.path.abspath(os.fspath(p)), _real(p)))
         return " ".join(f"({kind} {_sb_string(f)})" for f in forms)
-    readable = python_locations()
+    writable = _not_above(writable, home)
+    readable = _not_above(python_locations(), home)
+    runnable = _not_above(runnable, home)
+    private = [os.path.join(_real(home), f) for f in SANDBOX_PRIVATE_FOLDERS]
     return ("(version 1)(allow default)"
             "(deny network*)(deny appleevent-send)(deny lsopen)(deny user-preference-write)"
             f"(deny file-write*)(allow file-write* {rules('subpath', writable)} {rules('literal', SANDBOX_DEVICES)}"
-            f" {rules('subpath', ['/dev/fd'])})"
+            f" {rules('subpath', ['/dev/fd'])} (literal \"/private/tmp\") (regex #\"{SANDBOX_HEREDOC}\"))"
             f"(deny file-read-data (subpath {_sb_string(_real(home))}))"
             f"(allow file-read-data {rules('subpath', [*readable, *writable])})"
-            f"(deny process-exec*)(allow process-exec* {rules('literal', [*programs, sys.executable])}"
-            f" {rules('subpath', [sys.base_prefix, sys.prefix, *runnable])})")
+            f"(deny process-exec*)(allow process-exec* {rules('literal', [*programs, *python_programs()])}"
+            f" {rules('subpath', runnable)})"
+            f"(deny file-read-data file-write* {rules('subpath', private)})"
+            f"(deny process-exec* {rules('literal', SANDBOX_DENIED_TOOLS)})")
 
 
 class RealSystemTouched(BaseException):

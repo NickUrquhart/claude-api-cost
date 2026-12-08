@@ -228,7 +228,35 @@ def test_sandbox_profile_quotes_paths_and_lists_only_what_is_allowed(tmp_path):
     for rule in ("(deny network*)", "(deny appleevent-send)", "(deny file-write*)", "(deny process-exec*)",
                  '(deny file-read-data (subpath "/Users/someone"))'):
         assert rule in profile
-    assert "launchctl" not in profile and "brew" not in profile
+    # The tools and private folders are denied after every allow (later rules win), never allowed.
+    allows_end = profile.index("(deny file-read-data file-write*")
+    assert "launchctl" not in profile[:allows_end] and "brew" not in profile[:allows_end]
+    assert '(literal "/bin/launchctl")' in profile[allows_end:]
+    assert '(subpath "/Users/someone/.claude")' in profile[allows_end:]
+
+
+def test_no_computed_allow_can_cover_the_home_folder(tmp_path):
+    import conftest
+    home = tmp_path / "home"
+    (home / "work").mkdir(parents=True)
+    kept = conftest._not_above([tmp_path, home, home / "work", "/", tmp_path / "elsewhere"], str(home))
+    assert [str(p) for p in kept] == [str(home / "work"), str(tmp_path / "elsewhere")]
+    profile = conftest.sandbox_profile(str(home), [tmp_path], [], [tmp_path])
+    assert f'(subpath "{os.path.realpath(tmp_path)}")' not in profile
+
+
+def test_only_the_interpreter_itself_may_run_from_pythons_folders():
+    import conftest
+    programs = conftest.python_programs()
+    assert programs and all(os.path.isfile(p) for p in programs)
+    assert not any(os.path.basename(p).startswith(("pip", "idle", "pydoc")) for p in programs)
+
+
+@macos_only
+def test_here_documents_still_work_in_the_sandbox(guard):
+    # macOS's bash writes here-document text to /tmp/sh-thd-N; the wrapper scripts rely on it.
+    r = subprocess.run(["/bin/sh", "-c", "/bin/cat <<EOF\nfrom a here-document\nEOF"], capture_output=True, text=True)
+    assert r.stdout.strip() == "from a here-document", r.stderr
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
