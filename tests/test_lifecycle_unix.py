@@ -79,6 +79,68 @@ def test_swap_puts_the_old_program_back_when_it_fails(tmp_path):
     assert (program / "run.py").read_text() == "old" and not old.exists()
 
 
+def _two_programs(tmp_path):
+    program, stage, old = tmp_path / "prog", tmp_path / "stage", tmp_path / "old"
+    for folder, text in ((program, "old"), (stage, "new")):
+        folder.mkdir()
+        (folder / "run.py").write_text(text)
+        (folder / "install.json").write_text("{}")
+    return program, stage, old
+
+
+@posix
+def test_swap_removes_the_old_copy_only_once_the_new_program_is_in_place(tmp_path):
+    installer = _installer()
+    program, stage, old = _two_programs(tmp_path)
+    installer.swap(stage, program, old)
+    assert (program / "run.py").read_text() == "new" and not old.exists() and not stage.exists()
+
+
+@posix
+def test_swap_keeps_the_only_copy_when_it_cannot_put_it_back(tmp_path, monkeypatch):
+    """Both renames fail: the old program must survive, and say where it is."""
+    installer = _installer()
+    program, stage, old = _two_programs(tmp_path)
+    real = Path.rename
+
+    def rename(self, target):
+        if self in (stage, old):   # the new copy can't go in, and the old one can't come back
+            raise PermissionError("denied")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(installer.SwapFailed) as caught:
+        installer.swap(stage, program, old)
+    assert str(old) in str(caught.value) and caught.value.kept == old
+    assert (old / "run.py").read_text() == "old" and not program.exists()
+
+
+@posix
+def test_install_keeps_the_old_program_when_the_swap_fails_both_ways_and_the_next_run_restores_it(tmp_path, monkeypatch):
+    installer = _installer()
+    monkeypatch.setattr(installer, "commit", lambda: None)
+    monkeypatch.setattr(installer, "runs", lambda *a: None)
+    program = Path.home() / ".local" / "lib" / "claude-api-cost"
+    command = Path.home() / ".local" / "bin" / "claude-api-cost"
+    program.mkdir(parents=True)
+    (program / "run.py").write_text("old")
+    (program / "install.json").write_text("{}")
+    real = Path.rename
+
+    def rename(self, target):
+        if self.name.endswith((".new", ".old")):
+            raise PermissionError("denied")
+        return real(self, target)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", rename)
+        assert installer.install_program(program, command, "9.9.9", sys.executable, None) == 1
+    kept = [p for p in program.parent.iterdir() if p.name.endswith(".old")]
+    assert len(kept) == 1 and (kept[0] / "run.py").read_text() == "old" and not program.exists()
+    assert not [p for p in program.parent.iterdir() if p.name.endswith(".new")]   # the staging copy is cleaned
+    assert linux.restore_old(program) and (program / "run.py").read_text() == "old"   # what the next run does
+
+
 @posix
 def test_a_new_program_that_does_not_run_never_replaces_the_old_one(tmp_path, monkeypatch):
     installer = _installer()

@@ -365,12 +365,12 @@ _WRAPPER = r"""' claude-api-cost background job (Windows). Written by `claude-ap
 ' {grace} seconds (`scoop uninstall python`, Scoop's folder deleted) it runs cleanup.ps1, which removes
 ' everything claude-api-cost set up (and this job) with PowerShell alone.
 Option Explicit
-Const PYTHONW = "{pythonw}"
-Const LAUNCHER = "{launcher}"
-Const MARKER = "{marker}"
-Const CLEANUP = "{cleanup}"
 Const GRACE = {grace}
-Dim sh, fso, Q
+Dim PYTHONW, LAUNCHER, MARKER, CLEANUP, sh, fso, Q
+PYTHONW = {pythonw}
+LAUNCHER = {launcher}
+MARKER = {marker}
+CLEANUP = {cleanup}
 Q = Chr(34)
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -390,14 +390,44 @@ End If
 """
 
 
+def _vbs(text: str) -> str:
+    """A VBScript expression whose value is `text`. A path can't be written into a string literal
+    safely: VBScript ends one at U+201C and U+201D as well as at ", and there may be other quirks
+    like it. So only plain printable ASCII (but never ") goes into a literal; every other character
+    is built with ChrW, one UTF-16 unit at a time, which doesn't depend on the file's encoding either."""
+    parts: list[str] = []
+    literal = ""
+    data = text.encode("utf-16-le", errors="surrogatepass")
+    for i in range(0, len(data), 2):
+        unit = int.from_bytes(data[i:i + 2], "little")
+        if 0x20 <= unit < 0x7F and unit != 0x22:
+            literal += chr(unit)
+            continue
+        if literal:
+            parts.append(f'"{literal}"')
+            literal = ""
+        parts.append(f"ChrW({unit})")
+    if literal or not parts:
+        parts.append(f'"{literal}"')
+    return " & ".join(parts)
+
+
 def wrapper_source(pythonw: Path, launcher: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
-    q = lambda p: str(p).replace('"', '""')  # noqa: E731  (a double quote can't be in a Windows path, but be exact)
-    return _WRAPPER.format(pythonw=q(pythonw), launcher=q(launcher), marker=q(ddir / PY_MARKER),
-                           cleanup=q(ddir / CLEANUP), grace=int(grace))
+    return _WRAPPER.format(pythonw=_vbs(str(pythonw)), launcher=_vbs(str(launcher)), marker=_vbs(str(ddir / PY_MARKER)),
+                           cleanup=_vbs(str(ddir / CLEANUP)), grace=int(grace))
+
+
+# PowerShell ends a single-quoted string at any of these, not just at ': U+2018, U+2019, U+201A and
+# U+201B are single quotes to its tokenizer too (Word and chat apps turn ' into them, and a Windows
+# user name may contain one: O’Brien). Inside a string, two single-quote characters in a row make one
+# literal character (the second of the two), so doubling each one gives back the same character.
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 
 def _ps(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"
+    """A PowerShell single-quoted string whose value is `text`: nothing in it is special except the
+    quote characters, which are doubled ($, the backtick, % and \\ are plain in this kind of string)."""
+    return "'" + "".join(c * 2 if c in _PS_QUOTES else c for c in text) + "'"
 
 
 def cleanup_lines() -> list[str]:
@@ -440,10 +470,15 @@ def cleanup_lines() -> list[str]:
     ]
 
 
-def cleanup_script(ddir: Path) -> str:
+def cleanup_script() -> str:
+    """cleanup.ps1. It lives in the data folder, so the folder is its own ($PSScriptRoot) and no
+    path is written into it: there is then nothing in it to quote wrongly."""
     return "\n".join(["# claude-api-cost: remove everything it set up, with PowerShell alone (no Python needed).",
                       "# Written by `claude-api-cost start`; launcher.vbs runs it if Scoop's Python has gone.",
-                      f"$data = {_ps(str(ddir))}", *cleanup_lines()]) + "\n"
+                      "# It cleans up the folder it is in (the data folder).",
+                      "$data = $PSScriptRoot",
+                      "if (-not $data) { exit 1 }",
+                      *cleanup_lines()]) + "\n"
 
 
 def uninstaller_script() -> list[str]:
@@ -514,7 +549,7 @@ def write_job_files(paths: dict[str, Path], ddir: Path) -> tuple[bool, list[str]
     wrapped = wsh_enabled()
     if wrapped:
         files += [(WRAPPER, wrapper_source(paths["pythonw"], ddir / LAUNCHER, ddir), "utf-16"),
-                  (CLEANUP, cleanup_script(ddir), "utf-8-sig")]
+                  (CLEANUP, cleanup_script(), "utf-8-sig")]
     return wrapped, [name for name, text, enc in files if _write(ddir / name, text, enc)]
 
 

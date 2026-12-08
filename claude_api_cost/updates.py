@@ -4,22 +4,32 @@ Only this tool's own repository is asked, and no sign-in is needed anywhere (the
 - macOS: the Homebrew tap's own git remote (HTTPS; a tap added over SSH earlier keeps working, with
   Homebrew's SSH settings).
 - Linux: the git address the installer recorded (HTTPS, or SSH for an older install).
-- Windows: GitHub's public HTTPS API and release downloads, with Python's own urllib (no gh, no token).
+- Windows: GitHub's public HTTPS API (the bucket file on main) and release downloads, with Python's own
+  urllib (no gh, no token).
 - Anywhere else, "what is the latest version" is answered by that same public API.
 Nothing is stored apart from the answer (a version number). No token or key is ever read,
 copied or printed by this module.
 
 What an update trusts ("updates": "auto" included): whoever can push to this repository's main
 branch and publish its releases, no more. A release is installed only if its tag's commit is on
-main, and (Windows) the manifest is rebuilt here from the running program's own template, taking
-only the version and the zip's SHA-256 from the release. Signed tags are not checked yet:
+main. On Windows the zip's SHA-256 is taken from `bucket/claude-api-cost.json` on main (committed
+by the release procedure after the tag, the same trust as the formula that pins a tag and commit on
+macOS), never from the release itself, so editing a release's files without pushing to main
+changes nothing: a swapped zip fails the hash. The Scoop manifest is rebuilt here from the running
+program's own template with that version and hash. Signed tags are not checked yet:
 `verify_release` is the one place to add that.
+
+GitHub's API allows 60 requests an hour without a sign-in. Asking for the latest version on
+Windows takes 2; installing takes 4 (one more for each annotated-tag level), the zip itself comes
+from github.com and isn't counted.
 
 Installing an update touches this tool only: its tap or bucket, and its own formula or app.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import json
 import os
@@ -251,7 +261,10 @@ def update_homebrew(hb: dict, quiet: bool, version: str) -> None:
 API = "https://api.github.com"
 MAX_JSON = 1 << 20           # bytes: an answer from the API
 MAX_ZIP = 200 * (1 << 20)    # bytes: a release's zip (the real one is far smaller)
-MAX_MANIFEST = 1 << 16
+MAX_MANIFEST = 1 << 16       # bytes: the bucket's manifest, decoded
+BUCKET_FILE = "bucket/claude-api-cost.json"   # the release procedure commits each release's manifest here
+_SHA1 = re.compile(r"[0-9a-f]{40}", re.ASCII)
+MAX_TAG_DEPTH = 3            # annotated tags pointing at annotated tags: more than this is not a release
 
 
 def _github_host(url: str) -> bool:
@@ -293,15 +306,18 @@ def _get_json(path: str):
     return json.loads(data)
 
 
-def _download(url: str, dest: Path, limit: int) -> None:
-    """Save a release file; refuse one larger than `limit`."""
+def _download(url: str, dest: Path, limit: int) -> str:
+    """Save a release file and return its SHA-256, worked out as it arrives; refuse one larger than `limit`."""
     size = 0
+    digest = hashlib.sha256()
     with _open(url, "application/octet-stream") as resp, open(dest, "wb") as out:
         for chunk in iter(lambda: resp.read(1 << 20), b""):
             size += len(chunk)
             if size > limit:
                 raise UpdateFailed(f"{dest.name} is larger than {limit >> 10} KB: not downloading it")
+            digest.update(chunk)
             out.write(chunk)
+    return digest.hexdigest()
 
 
 def latest_from_api() -> str:
@@ -358,32 +374,114 @@ def _release_files(folder: Path, version: str | None = None) -> tuple[Path, Path
     return manifest, zips[0]
 
 
-def verify_tag_on_main(version: str) -> str:
-    """The release tag's commit, if it is on main (asked of GitHub's public API, nothing is downloaded)."""
-    def api(path: str) -> dict:
-        try:
-            got = _get_json(path)
-        except urllib.error.HTTPError as exc:
-            raise UpdateFailed(f"GitHub: HTTP {exc.code} for v{version}") from None
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            raise UpdateFailed(f"GitHub: {_why(exc)}") from None
-        return got if isinstance(got, dict) else {}
-    sha = api(f"repos/{REPO}/commits/v{version}").get("sha")
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise UpdateFailed(f"GitHub gave no commit for v{version}")
-    # Comparing main with the tag's commit: "behind" or "identical" mean that commit is on main.
-    status = api(f"repos/{REPO}/compare/main...{sha}?per_page=1").get("status")
-    if status not in ("behind", "identical"):
-        raise UpdateFailed(f"release v{version} is at commit {sha[:12]}, which isn't on main: not installing it")
+def _failure(exc: BaseException, what: str) -> str:
+    """Why a GitHub question went unanswered, in words for the user."""
+    if isinstance(exc, urllib.error.HTTPError):
+        remaining = exc.headers.get("X-RateLimit-Remaining") if exc.headers is not None else None
+        if exc.code == 429 or (exc.code == 403 and remaining == "0"):
+            return "GitHub's limit for requests without a sign-in (60 an hour) is used up: try again later"
+        return f"GitHub: HTTP {exc.code} for {what}"
+    return f"GitHub: {_why(exc)}"
+
+
+def _api(path: str, what: str, fail=UpdateFailed) -> dict:
+    """One call to GitHub's public API; the answer must be a JSON object. `fail` is the exception to raise."""
+    try:
+        got = _get_json(path)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise fail(_failure(exc, what)) from None
+    if not isinstance(got, dict):
+        raise fail(f"GitHub gave an unexpected answer for {what}")
+    return got
+
+
+def _commit_of(ref: dict, what: str, fail=UpdateFailed) -> tuple[str, str]:
+    """(object type, sha) of a git ref answer, checked."""
+    obj = ref.get("object")
+    kind, sha = (obj.get("type"), obj.get("sha")) if isinstance(obj, dict) else (None, None)
+    if kind not in ("commit", "tag") or not isinstance(sha, str) or not _SHA1.fullmatch(sha):
+        raise fail(f"GitHub gave no commit for {what}")
+    return kind, sha
+
+
+def main_commit(fail=UpdateFailed) -> str:
+    """The commit main points at now. Later calls name this commit, not "main", so they can't see
+    different states of the branch, and no tag called "main" can be taken for it."""
+    ref = _api(f"repos/{REPO}/git/ref/heads/main", "main", fail)
+    kind, sha = _commit_of(ref, "main", fail)
+    if ref.get("ref") != "refs/heads/main" or kind != "commit":
+        raise fail("GitHub gave no commit for main")
     return sha
 
 
-def download_release(work: Path, version: str) -> None:
-    """The release's zip and manifest, from their public download addresses into `work`."""
-    base = f"https://github.com/{REPO}/releases/download/v{version}"
+def verify_tag_on_main(version: str) -> tuple[str, str]:
+    """(the release tag's commit, the commit main points at), if the tag is on main. Asked of
+    GitHub's public API; nothing is downloaded. Only a real tag counts (`git/ref/tags/`, not
+    `commits/<name>`, which would take a branch of that name too), and an annotated tag is followed
+    to the commit it points at."""
+    what = f"v{version}"
+    ref = _api(f"repos/{REPO}/git/ref/tags/{what}", what)
+    if ref.get("ref") != f"refs/tags/{what}":
+        raise UpdateFailed(f"GitHub gave no tag {what}")
+    kind, sha = _commit_of(ref, what)
+    for _ in range(MAX_TAG_DEPTH):
+        if kind == "commit":
+            break
+        kind, sha = _commit_of(_api(f"repos/{REPO}/git/tags/{sha}", what), what)
+    if kind != "commit":
+        raise UpdateFailed(f"tag {what} doesn't lead to a commit")
+    main = main_commit()
+    # Comparing main with the tag's commit: "behind" or "identical" mean that commit is on main.
+    status = _api(f"repos/{REPO}/compare/{main}...{sha}?per_page=1", what).get("status")
+    if status not in ("behind", "identical"):
+        raise UpdateFailed(f"release {what} is at commit {sha[:12]}, which isn't on main: not installing it")
+    return sha, main
+
+
+def release_url(version: str) -> str:
+    return f"https://github.com/{REPO}/releases/download/v{version}/{FORMULA}-{version}-windows.zip"
+
+
+def bucket_release(main: str, fail=UpdateFailed) -> tuple[str, str]:
+    """(version, zip SHA-256) that `bucket/claude-api-cost.json` names at commit `main`. The file must
+    name a version, the one public release address for it, and a hash. The answer is the file as
+    base64 in a JSON wrapper (what the API sends), or the manifest itself (the raw form)."""
+    got = _api(f"repos/{REPO}/contents/{BUCKET_FILE}?ref={main}", BUCKET_FILE, fail)
     try:
-        _download(f"{base}/{FORMULA}-{version}-windows.zip", work / f"{FORMULA}-{version}-windows.zip", MAX_ZIP)
-        _download(f"{base}/{FORMULA}.json", work / f"{FORMULA}.json", MAX_MANIFEST)
+        if "content" in got or "encoding" in got:
+            if got.get("type") != "file" or got.get("path") != BUCKET_FILE or got.get("encoding") != "base64":
+                raise ValueError("it isn't the file")
+            text = got.get("content")
+            if not isinstance(text, str) or len(text) > 2 * MAX_MANIFEST:
+                raise ValueError("the file is too long")
+            raw = base64.b64decode("".join(text.split()), validate=True)
+            if len(raw) > MAX_MANIFEST:
+                raise ValueError("the file is too long")
+            got = json.loads(raw.decode("utf-8-sig"))
+        version, want, url = (got.get(k) if isinstance(got, dict) else None for k in ("version", "hash", "url"))
+        if not isinstance(version, str) or not scoop_manifest.VERSION.fullmatch(version):
+            raise ValueError("it names no version")
+        if not isinstance(want, str) or not scoop_manifest.SHA256.fullmatch(want):
+            raise ValueError("it has no SHA-256 hash")
+        if url != release_url(version):
+            raise ValueError(f"it doesn't point at the public release address of v{version}")
+    except (ValueError, UnicodeDecodeError) as exc:  # includes bad base64 and bad JSON
+        raise fail(f"{BUCKET_FILE} on main can't be used: {_why(exc)}") from None
+    return version, want.lower()
+
+
+def latest_from_bucket() -> str:
+    """Windows: the version `bucket/claude-api-cost.json` on main names. The release procedure commits
+    it after tagging, so a release is offered only once that is done: between the tag and that commit
+    the older version is still the answer, which is no error. Two API calls."""
+    return bucket_release(main_commit(CheckFailed), CheckFailed)[0]
+
+
+def download_release(work: Path, version: str) -> str:
+    """The release's zip, from its public download address into `work`. Returns its SHA-256, worked
+    out as it arrives. Nothing else of the release is downloaded: its own manifest isn't trusted."""
+    try:
+        return _download(release_url(version), work / f"{FORMULA}-{version}-windows.zip", MAX_ZIP)
     except urllib.error.HTTPError as exc:
         raise UpdateFailed(f"download of release v{version}: HTTP {exc.code}") from None
     except (OSError, http.client.HTTPException) as exc:
@@ -391,8 +489,8 @@ def download_release(work: Path, version: str) -> None:
 
 
 def release_manifest(work: Path, version: str) -> tuple[dict, Path]:
-    """The manifest to install from a folder holding a release's two files. Nothing in the release's
-    own manifest is used except its version and the zip's hash, both checked (scoop_manifest)."""
+    """The manifest to install from a folder holding a release's two files (`--from`: files the user
+    gave). Nothing in that manifest is used except its version and the zip's hash, both checked."""
     manifest, zip_ = _release_files(work, version)
     try:
         return scoop_manifest.from_release(json.loads(manifest.read_text(encoding="utf-8")), version, zip_), zip_
@@ -400,12 +498,28 @@ def release_manifest(work: Path, version: str) -> tuple[dict, Path]:
         raise UpdateFailed(f"the release files can't be used: {_why(exc)}") from None
 
 
+def downloaded_manifest(version: str, work: Path) -> dict:
+    """Check the tag is on main, take the zip's hash from the bucket file on that same main commit,
+    download the zip and require that hash, and make the manifest here. Raises UpdateFailed."""
+    _tag, main = verify_tag_on_main(version)
+    named, want = bucket_release(main)
+    if named != version:
+        raise UpdateFailed(f"{BUCKET_FILE} on main names v{named}, not v{version}: not installing it "
+                           "(a release is complete once its manifest is committed there)")
+    got = download_release(work, version)
+    if got != want:
+        raise UpdateFailed(f"{FORMULA}-{version}-windows.zip doesn't match the SHA-256 in {BUCKET_FILE} on main: "
+                           "not installing it")
+    return scoop_manifest.manifest(version, (work / f"{FORMULA}-{version}-windows.zip").resolve().as_uri(), got)
+
+
 def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) -> None:
     """Update this app only, and clean up only its old version and cached download.
 
-    Installed from a manifest on disk: get the release's two files (from `source`, or downloaded
-    from GitHub into a temporary folder, after checking the tag is on main), write a manifest made here where Scoop remembers the old one, pointing at the zip, and
-    `scoop update`. Installed from a bucket: pull that bucket only, then `scoop update`.
+    Installed from a manifest on disk: get the release's zip (downloaded from GitHub into a
+    temporary folder, after checking the tag is on main and its hash is the one on main; or the
+    two files in `source`, which the user gave), write a manifest made here where Scoop remembers
+    the old one, pointing at the zip, and `scoop update`. Installed from a bucket: pull that bucket only, then `scoop update`.
     """
     import tempfile
     _check_version(version)
@@ -426,12 +540,11 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
                 if r.returncode != 0:
                     raise UpdateFailed(f"git pull of the bucket: {_last_line(r)}")
         else:
-            work = source
-            if work is None:
-                verify_tag_on_main(version)
+            if source is None:
                 work = temp = Path(tempfile.mkdtemp(prefix=f"{FORMULA}-"))
-                download_release(work, version)
-            m, _zip = release_manifest(work, version)
+                m = downloaded_manifest(version, work)
+            else:
+                m, _zip = release_manifest(source, version)
             if not target.parent.exists():
                 target.parent.mkdir(parents=True)
                 created.append(target.parent)
@@ -603,14 +716,16 @@ def latest_version() -> str:
 
 def _latest_version() -> str:
     """Linux and macOS ask the address they were installed from (HTTPS, or SSH for an older
-    install); Windows, and any other copy, asks GitHub's public API."""
+    install); Windows asks the bucket file on main; any other copy asks GitHub's public API."""
     from . import uninstall
     if sys.platform.startswith("linux"):
         from . import linux
         inst = linux.linux_install()
         if inst and inst.get("source"):
             return latest_from_git(inst["source"])
-    elif sys.platform != "win32":
+    elif sys.platform == "win32":
+        return latest_from_bucket()
+    else:
         hb = uninstall.homebrew_install()
         if hb:
             return latest_from_tap(hb)

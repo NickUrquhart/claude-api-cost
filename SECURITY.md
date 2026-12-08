@@ -46,7 +46,8 @@ already write to your home folder, and Anthropic's own services.
     or logged.
 - **Update trust.** Updates trust whoever can push to this repository's `main` branch and
   publish its releases. Only a tag whose commit is on `main` is installed. On Windows the
-  Scoop manifest is rebuilt locally, taking only the version and the zip's SHA-256 from the
-  release, and the zip is checked against that hash. Tags and releases are not
+  zip's SHA-256 is taken from `bucket/claude-api-cost.json` on `main` (not from the release,
+  whose files can be edited without pushing to `main`), the zip must match it, and the Scoop
+  manifest is rebuilt locally with only that version and hash. Tags and releases are not
   signature-checked yet. `"updates": "auto"` installs new releases unattended, so it extends
   that trust to every release; `"notify"` (the default) does not.

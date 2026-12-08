@@ -179,12 +179,115 @@ def _own_list(ps: str) -> list[str]:
 
 
 def test_the_powershell_cleanup_removes_only_what_the_python_rules_call_ours(tmp_path):
-    for ps in (_hook(), windows.cleanup_script(tmp_path)):
+    for ps in (_hook(), windows.cleanup_script()):
         assert sorted(_own_list(ps)) == sorted(config.DATA_FILES) and sorted(_own_list(ps)) == sorted(uninstall.OWN_FILES)
         assert "-ccontains" in ps and "-cmatch" in ps  # file names are compared exactly, as Python does
         assert r"'^\.(.+)\.[0-9]+\.tmp$'" in ps  # files being written: .<name>.<pid>.tmp
-    script = windows.cleanup_script(Path("C:/Users/O'Neil/AppData/Local/claude-api-cost"))
-    assert "$data = 'C:\\Users\\O''Neil" in script.replace("/", "\\") or "$data = 'C:/Users/O''Neil" in script
+
+
+
+def test_cleanup_ps1_takes_its_folder_from_where_it_is_not_from_a_written_path():
+    script = windows.cleanup_script()
+    assert "$data = $PSScriptRoot" in script and "if (-not $data) { exit 1 }" in script
+    assert not re.search(r"[A-Za-z]:[\\/]", script.replace("HKCU:\\", ""))  # no drive path in it
+
+
+# ------------------------------------------------------------------ 5. quoting in generated scripts
+
+QUOTES = ["'", "\u2018", "\u2019", "\u201a", "\u201b"]
+AWKWARD = ["C:\\Users\\O\u2019Brien\\AppData", "C:\\Users\\\u2018A\u2019 \u201aB\u201b ' C\\x", r"C:\Users\a b\$env:X\`n\%TEMP%\$(calc)",
+           "C:\\Users\\\u201cQ\u201d \u201e\\x", "C:\\Users\\\U0001F600\\x", "C:\\Users\\\u0434\u0430\\x"]
+
+
+def ps_value(literal: str) -> str:
+    """What PowerShell's tokenizer makes of a single-quoted literal (see windows._PS_QUOTES): it
+    ends at a lone quote character, and two quote characters in a row stand for the second one."""
+    assert literal[0] == "'" and literal[-1] == "'"
+    out, i, body = [], 0, literal[1:-1]
+    while i < len(body):
+        c = body[i]
+        if c in QUOTES:
+            assert i + 1 < len(body) and body[i + 1] in QUOTES, f"a lone quote ends the string early: {literal!r}"
+            c, i = body[i + 1], i + 1
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+@pytest.mark.parametrize("quote", QUOTES)
+def test_ps_doubles_every_character_powershell_takes_for_a_single_quote(quote):
+    assert windows._ps(f"a{quote}b") == f"'a{quote}{quote}b'"
+    assert ps_value(windows._ps(quote)) == quote
+
+
+@pytest.mark.parametrize("text", AWKWARD)
+def test_ps_gives_back_any_path_unchanged(text):
+    assert ps_value(windows._ps(text)) == text
+    for q in QUOTES:  # what is inside can never end the string
+        assert q not in windows._ps(text)[1:-1].replace(q + q, "")
+
+
+def vbs_value(expr: str) -> str:
+    """Evaluate what windows._vbs makes: string literals and ChrW(n), joined by &."""
+    out = []
+    for part in re.findall(r'"[^"]*"|ChrW\(\d+\)', expr):
+        out.append(part[1:-1] if part[0] == '"' else chr(int(part[5:-1])))
+    assert expr == " & ".join(re.findall(r'"[^"]*"|ChrW\(\d+\)', expr))  # nothing else in it
+    return "".join(out).encode("utf-16", "surrogatepass").decode("utf-16")
+
+
+@pytest.mark.parametrize("text", AWKWARD + ['a"b', "", "plain"])
+def test_vbs_builds_any_path_without_putting_a_quote_character_in_a_literal(text):
+    expr = windows._vbs(text)
+    assert vbs_value(expr) == text
+    for literal in re.findall(r'"([^"]*)"', expr):
+        assert all(0x20 <= ord(c) < 0x7F for c in literal)  # nothing in a literal VBScript could read as a quote
+
+
+def test_the_wrapper_has_its_paths_built_by_vbs_and_no_const_with_a_function():
+    src = windows.wrapper_source(Path("C:/Users/\u201cx\u201d/pythonw.exe"), Path("C:/d/launcher.py"), Path("C:/d"))
+    assert "ChrW(8220)" in src and "ChrW(8221)" in src
+    assert not re.search(r"^Const \w+ = .*ChrW", src, re.M)  # a Const can't call a function in VBScript
+
+
+def _parse_script(ps_exe, text, tmp_path):
+    """The string constants PowerShell's own parser finds in `text`, and its parse errors. The text is
+    only parsed (never run): Parser.ParseInput builds a syntax tree and executes nothing."""
+    script = tmp_path / "in.ps1"
+    script.write_text(text, encoding="utf-8-sig")
+    probe = tmp_path / "probe.ps1"
+    probe.write_text(
+        "$t = [IO.File]::ReadAllText($args[0])\n"
+        "$e = $null; $tokens = $null\n"
+        "$ast = [System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$tokens, [ref]$e)\n"
+        "$strings = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] "
+        "-and $n.StringConstantType -eq 'SingleQuoted' }, $true) | ForEach-Object { $_.Value })\n"
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n"
+        "ConvertTo-Json -Compress -InputObject @{ errors = @($e | ForEach-Object { $_.Message }); strings = $strings }\n",
+        encoding="utf-8-sig")
+    r = subprocess.run([ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe), str(script)],
+                       capture_output=True, encoding="utf-8-sig", timeout=120)
+    assert r.returncode == 0, r.stderr
+    import json
+    return json.loads(r.stdout)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows PowerShell's parser")
+def test_powershell_parses_the_generated_scripts_and_reads_the_values_back(tmp_path, allow_process):
+    import os
+    ps_exe = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    allow_process(ps_exe)
+    # The data folder is not written into cleanup.ps1; the other strings are fixed names.
+    got = _parse_script(ps_exe, windows.cleanup_script(), tmp_path)
+    assert got["errors"] == []
+    assert windows.TASK in got["strings"] and windows.SANDBOX in got["strings"] and windows.MARKER in got["strings"]
+    # The quoting itself, with every quote character and the awkward ones: the parser must read back exactly what went in.
+    paths = [p for p in AWKWARD + ["".join(QUOTES)]]
+    text = "\n".join(f"$p{i} = {windows._ps(p)}" for i, p in enumerate(paths))
+    got = _parse_script(ps_exe, text, tmp_path)
+    assert got["errors"] == [] and got["strings"] == paths
+    # The Scoop hook's script (in the manifest) parses too.
+    assert _parse_script(ps_exe, _hook(), tmp_path)["errors"] == []
 
 
 def test_the_wrapper_and_launcher_markers_are_data_files():

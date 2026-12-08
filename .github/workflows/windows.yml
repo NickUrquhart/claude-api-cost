@@ -247,7 +247,8 @@ jobs:
           REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           . packaging/windows/ci-checks.ps1
-          # The real check: GitHub's public API, with no sign-in. It can only answer once the
+          # The real check: the bucket file on main, through the public API with no sign-in
+          # (the install itself isn't tried against it here). It can only answer once the
           # repository is public, so a private copy (a fork, say) skips it.
           if ($env:REPO_PRIVATE -eq 'true') { Write-Host 'private repository: skipping the real update check' }
           else {

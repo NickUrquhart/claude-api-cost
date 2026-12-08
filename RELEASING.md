@@ -49,6 +49,10 @@ A release is a version tag on `main`. The `release` workflow
    It checks that the formula's tag and revision match the tag, and that the bucket
    manifest is exactly what the shared template makes for that version, with the release
    zip's URL and SHA-256. It exits 0 only if everything matches. Then push the commit.
+   Pushing this commit to `main` is what makes a Windows release available: updates read the
+   bucket file on `main` (to find the newest version, and as the one place the zip's SHA-256 is
+   trusted from), so between the tag and this push nothing new is offered, and the zip on the
+   release page can't be swapped unnoticed afterwards. Don't edit the release's files later.
 7. Each computer's menu (or, on Linux, the report) shows the update within a day, and
    `claude-api-cost update` installs it. Linux installs come straight from the tag, so they
    need no extra step.

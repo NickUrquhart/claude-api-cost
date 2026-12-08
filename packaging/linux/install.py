@@ -110,18 +110,36 @@ def runs(stage: Path, python: str, version: str) -> str | None:
     return lines[-1] if lines else f"it printed nothing (exit status {r.returncode})"
 
 
+class SwapFailed(OSError):
+    """The new program could not be put in place and the old one could not be put back either.
+    The old program is then still beside it, at `kept`: it is the only copy, so nothing may delete it."""
+
+    def __init__(self, kept: Path, program: Path, why: BaseException):
+        super().__init__(f"couldn't put the new program in place ({why}), and couldn't put the old one back. "
+                         f"The old program is safe in {kept}: rename it to {program} to restore it "
+                         f"(the next install, update or job run does this itself)")
+        self.kept = kept
+
+
 def swap(stage: Path, program: Path, old: Path) -> None:
     """Put `stage` in place of `program`. If that fails half way the old program is put back, so
-    there is never a moment's work lost or a missing program after an error."""
+    there is never a moment's work lost or a missing program after an error. The old copy is
+    deleted only once the new program is seen to be in place; if it can't be put back it is kept
+    (SwapFailed says where) and left for linux.restore_old, which the next install and the job run."""
     had = program.exists()
     if had:
         program.rename(old)
     try:
         stage.rename(program)
-    except BaseException:
+        if not (program / "run.py").is_file():   # not verifiably in place: treat it as a failed swap
+            raise OSError("the new program is missing its files")
+    except BaseException as exc:
         if had:
-            shutil.rmtree(program, ignore_errors=True)
-            old.rename(program)
+            try:
+                shutil.rmtree(program, ignore_errors=True)   # whatever the failed rename left, if anything
+                old.rename(program)
+            except OSError:
+                raise SwapFailed(old, program, exc) from exc
         raise
     shutil.rmtree(old, ignore_errors=True)
 
@@ -149,14 +167,18 @@ def install_program(program: Path, command: Path, version: str, python: str, sou
         # The old program stays until the new one has been seen to run.
         if problem := runs(stage, python, version):
             return fail(f"the new program doesn't run with {python} ({problem}); nothing changed.")
-        swap(stage, program, old)
+        try:
+            swap(stage, program, old)
+        except SwapFailed as exc:
+            return fail(str(exc))
         command.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(wrapper(python, program / "run.py"), encoding="utf-8")
         tmp.chmod(0o755)
         tmp.replace(command)
     finally:
-        for leftover in (stage, old):
-            shutil.rmtree(leftover, ignore_errors=True)
+        # `old` is not removed here: swap() removes it once the new program is in place, and keeps
+        # it when it is the only copy left.
+        shutil.rmtree(stage, ignore_errors=True)
         tmp.unlink(missing_ok=True)
     return 0
 

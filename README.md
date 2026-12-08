@@ -254,7 +254,9 @@ Once a day the background job asks this tool's own repository whether there is a
 release. It needs no sign-in, and stores or reads no token or key:
 - **macOS:** the Homebrew tap's own git remote (HTTPS; a tap added earlier over SSH keeps
   using SSH, with Homebrew's SSH settings, `HOMEBREW_SSH_CONFIG_PATH`, if you set them).
-- **Windows:** GitHub's public API over HTTPS. The GitHub CLI is not needed.
+- **Windows:** the Scoop manifest committed to this repository's `main` branch
+  (`bucket/claude-api-cost.json`), read through GitHub's public API over HTTPS. The GitHub
+  CLI is not needed. A release is offered once that file names it.
 - **Linux:** the git address it was installed from (HTTPS, or SSH for an older install).
 - **Anything else:** GitHub's public API.
 
@@ -268,8 +270,9 @@ claude-api-cost update*. `claude-api-cost update --check` asks straight away.
 - **Linux:** clones that release into a temporary folder and runs its own installer,
   which swaps the new program in. Then it deletes the temporary folder. If the update is
   stopped half way, the old program is put back.
-- **Windows:** downloads this release only (over HTTPS, from GitHub's public release
-  address, with no sign-in), runs `scoop update claude-api-cost`, then
+- **Windows:** downloads this release's zip only (over HTTPS, from GitHub's public release
+  address, with no sign-in), checks it against the hash in `bucket/claude-api-cost.json` on
+  `main`, runs `scoop update claude-api-cost`, then
   removes the previous version and its cached download. Like every
   `scoop update <app>`, Scoop also refreshes its own bucket lists if they are more than 3
   hours old. It installs nothing else. `claude-api-cost update --from FOLDER` (Windows
@@ -281,9 +284,10 @@ The background job restarts the menu bar item or tray icon on the new version by
 trust is worth stating. Updates trust whoever can push to this repository's `main` branch
 and publish its releases, and nothing else:
 - only a release tag whose commit is on `main` is installed;
-- on Windows, the Scoop manifest is rebuilt on your computer from the program's own
-  template. Only the version and the zip's SHA-256 are taken from the release, and the
-  zip is checked against that hash;
+- on Windows, the zip's SHA-256 comes from `bucket/claude-api-cost.json` on `main`, not from
+  the release, so changing a release's files without pushing to `main` changes nothing: the
+  zip must match the hash on `main`. The Scoop manifest is rebuilt on your computer from the
+  program's own template, with only that version and hash;
 - tags and releases are not signature-checked yet.
 
 With `"updates": "auto"` in `config.json`, the background job installs new releases

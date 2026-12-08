@@ -4,6 +4,8 @@ Nothing here runs git, scoop or brew, reaches the network or touches the real ho
 every program is a fake that records how it was called.
 """
 
+import base64
+import email.message
 import hashlib
 import http.client
 import importlib.util
@@ -314,33 +316,65 @@ class Resp:
         return out
 
 
-class World:
-    """GitHub (public, no sign-in), scoop and the files a release holds, as fakes."""
+TAG_OBJECT = "b" * 40   # an annotated tag's own object
+MAIN = "c" * 40
+API = f"https://api.github.com/repos/{updates.REPO}"
+BUCKET = {"version": "9.9.9", "url": updates.release_url("9.9.9"), "hash": ZIP_SHA}
 
-    def __init__(self, tmp_path, monkeypatch, *, status="behind", sha=SHA, release=None, zip_data=ZIP_BYTES,
-                 download_rc=0, scoop_error=None, url=True, bucket="claude-api-cost"):
-        self.install, self.current, self.target = _scoop(tmp_path, bucket, url)
-        self.status, self.sha, self.release, self.zip_data = status, sha, release or dict(EVIL), zip_data
-        self.download_rc, self.scoop_error = download_rc, scoop_error
-        self.written = None
-        self.urls = []
+
+def contents(manifest, form="base64"):
+    """What the contents endpoint sends for the bucket file: a JSON wrapper holding base64 (60 columns,
+    with new lines, as GitHub writes it), or the file itself."""
+    if form == "raw":
+        return manifest
+    return {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64",
+            "content": base64.encodebytes(json.dumps(manifest).encode()).decode()}
+
+
+def http_error(code, **headers):
+    msg = email.message.Message()
+    for k, v in headers.items():
+        msg[k.replace("_", "-")] = v
+    return urllib.error.HTTPError("u", code, "x", msg, None)
+
+
+class World:
+    """GitHub (public, no sign-in), scoop and the files a release holds, as fakes. `answers` replaces
+    what one question gets (a dict or bytes to send, or an exception to raise), by a word in its address:
+    "ref/tags", "git/tags", "ref/heads", "compare", "contents", "zip"."""
+
+    def __init__(self, tmp_path, monkeypatch, *, status="behind", annotated=False, bucket=None, form="base64",
+                 zip_data=ZIP_BYTES, scoop_error=None, url=True, install_bucket="claude-api-cost", answers=None):
+        self.install, self.current, self.target = _scoop(tmp_path, install_bucket, url)
+        self.scoop_error, self.written, self.urls = scoop_error, None, []
+        tag = {"ref": "refs/tags/v9.9.9", "object": {"type": "tag" if annotated else "commit",
+                                                      "sha": TAG_OBJECT if annotated else SHA}}
+        self.answers = {
+            "ref/tags": tag,
+            "git/tags": {"object": {"type": "commit", "sha": SHA}},
+            "ref/heads": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": MAIN}},
+            "compare": {"status": status},
+            "contents": contents(BUCKET if bucket is None else bucket, form),
+            "zip": zip_data,
+            **(answers or {})}
         self.fake = Fake(monkeypatch, self.handle)
         monkeypatch.setattr(updates, "_open", self.open)
 
     def open(self, url, accept):
         self.urls.append(url)
-        base = f"https://github.com/{updates.REPO}/releases/download/v9.9.9/"
-        if "/commits/" in url:
-            return Resp({"sha": self.sha})
-        if "/compare/" in url:
-            return Resp({"status": self.status})
-        if self.download_rc:
-            raise urllib.error.HTTPError(url, 404, "nf", None, None)
-        if url == base + "claude-api-cost-9.9.9-windows.zip":
-            return Resp(self.zip_data)
-        if url == base + "claude-api-cost.json":
-            return Resp(self.release)
-        raise AssertionError(url)
+        if url == updates.release_url("9.9.9"):
+            key = "zip"
+        else:
+            key = next((k for k in ("ref/tags", "git/tags", "ref/heads", "compare", "contents") if f"/{k}" in url), None)
+            assert url.startswith(API + "/"), url
+        assert key, f"nothing should ask for {url}"   # e.g. the release's own claude-api-cost.json, or commits/<name>
+        answer = self.answers[key]
+        if isinstance(answer, BaseException):
+            raise answer
+        return Resp(answer)
+
+    def api_calls(self):
+        return [u.removeprefix(API + "/") for u in self.urls if u.startswith(API)]
 
     def handle(self, cmd, env):
         name = Path(cmd[0]).name
@@ -352,44 +386,202 @@ class World:
         return None
 
 
-def test_scoop_update_installs_a_manifest_made_here(tmp_path, monkeypatch, leftovers):
+def refused(w, leftovers, match, calls=None):
+    """The update was refused: nothing installed, nothing left behind."""
+    with pytest.raises(updates.UpdateFailed, match=match):
+        updates.update_scoop(w.install, "9.9.9", None, quiet=True)
+    assert not w.fake.ran("update") and leftovers() == [] and not w.target.parent.exists() and w.written is None
+    if calls is not None:
+        assert len(w.urls) == calls
+
+
+def test_scoop_update_installs_a_manifest_made_here_from_the_hash_on_main(tmp_path, monkeypatch, leftovers):
     w = World(tmp_path, monkeypatch)
     updates.update_scoop(w.install, "9.9.9", None, quiet=True)
     assert w.written["url"].startswith("file:") and w.written["hash"] == ZIP_SHA
     assert w.written == scoop_manifest.manifest("9.9.9", w.written["url"], ZIP_SHA)  # nothing from the release
-    for key in ("pre_install", "post_install", "installer"):
-        assert key not in w.written
-    assert "evil" not in json.dumps(w.written)
     assert not w.target.parent.exists() and leftovers() == []
-    assert w.urls[:2] == [f"https://api.github.com/repos/{updates.REPO}/commits/v9.9.9",
-                          f"https://api.github.com/repos/{updates.REPO}/compare/main...{SHA}?per_page=1"]
-    assert len(w.urls) == 4 and all(u.startswith("https://") for u in w.urls)  # two checks, two files
+    # The exact calls: the tag as a tag, main, the comparison by commit, the bucket file at that main commit,
+    # then the zip alone. Four API calls (60 an hour are allowed), the release's own manifest is never fetched.
+    assert w.urls == [f"{API}/git/ref/tags/v9.9.9", f"{API}/git/ref/heads/main",
+                      f"{API}/compare/{MAIN}...{SHA}?per_page=1",
+                      f"{API}/contents/bucket/claude-api-cost.json?ref={MAIN}", updates.release_url("9.9.9")]
+    assert all(u.startswith("https://") for u in w.urls)
     assert not any(Path(c[0]).name.startswith("gh") for c, _e in w.fake.calls)  # no gh, no sign-in
-    # Scoop's output is in the console code page.
-    assert w.fake.encodings and set(w.fake.encodings) == {updates.CONSOLE}
+    assert w.fake.encodings and set(w.fake.encodings) == {updates.CONSOLE}   # Scoop's output is in the console code page
+
+
+def test_an_annotated_tag_is_followed_to_its_commit(tmp_path, monkeypatch, leftovers):
+    w = World(tmp_path, monkeypatch, annotated=True)
+    updates.update_scoop(w.install, "9.9.9", None, quiet=True)
+    assert w.api_calls() == ["git/ref/tags/v9.9.9", f"git/tags/{TAG_OBJECT}", "git/ref/heads/main",
+                             f"compare/{MAIN}...{SHA}?per_page=1",
+                             f"contents/bucket/claude-api-cost.json?ref={MAIN}"]   # five, so the limit holds
+    assert w.written["hash"] == ZIP_SHA
 
 
 @pytest.mark.parametrize("status", ["ahead", "diverged", "", "weird"])
 def test_scoop_update_refuses_a_tag_that_is_not_on_main(tmp_path, monkeypatch, leftovers, status):
     w = World(tmp_path, monkeypatch, status=status)
-    with pytest.raises(updates.UpdateFailed, match="isn't on main"):
-        updates.update_scoop(w.install, "9.9.9", None, quiet=True)
-    assert len(w.urls) == 2 and not w.fake.ran("update") and leftovers() == []  # nothing downloaded
+    refused(w, leftovers, "isn't on main", calls=3)   # stops before the bucket file and the download
 
 
-def test_scoop_update_refuses_a_bad_commit_answer(tmp_path, monkeypatch):
-    w = World(tmp_path, monkeypatch, sha="not-a-sha")
-    with pytest.raises(updates.UpdateFailed, match="no commit"):
-        updates.update_scoop(w.install, "9.9.9", None, quiet=True)
+def test_a_branch_named_like_the_tag_is_not_the_tag(tmp_path, monkeypatch, leftovers):
+    # There is no tag v9.9.9, only a branch of that name: the tag lookup is the only one made, and it says no.
+    w = World(tmp_path, monkeypatch, answers={"ref/tags": http_error(404)})
+    refused(w, leftovers, "HTTP 404 for v9.9.9", calls=1)
+    assert not any("/commits/" in u for u in w.urls)
+    # And an answer that names some other ref (a branch, a different tag) is refused too.
+    for ref in ("refs/heads/v9.9.9", "refs/tags/v9.9.90", "refs/tags/v9.9.9/x", None):
+        w = World(tmp_path / ref.replace("/", "_") if ref else tmp_path / "none", monkeypatch,
+                  answers={"ref/tags": {"ref": ref, "object": {"type": "commit", "sha": SHA}}})
+        refused(w, leftovers, "no tag", calls=1)
 
 
-@pytest.mark.parametrize("kw", [{"zip_data": b"tampered"}, {"release": {**EVIL, "version": "9.9.8"}},
-                                {"release": {**EVIL, "hash": "z" * 64}}, {"download_rc": 1}])
-def test_scoop_update_cleans_up_when_the_release_is_bad(tmp_path, monkeypatch, leftovers, kw):
-    w = World(tmp_path, monkeypatch, **kw)
-    with pytest.raises(updates.UpdateFailed):
-        updates.update_scoop(w.install, "9.9.9", None, quiet=True)
-    assert not w.fake.ran("update") and leftovers() == [] and not w.target.parent.exists()
+@pytest.mark.parametrize("name, answers", [
+    ("bad sha", {"ref/tags": {"ref": "refs/tags/v9.9.9", "object": {"type": "commit", "sha": "not-a-sha"}}}),
+    ("tree", {"ref/tags": {"ref": "refs/tags/v9.9.9", "object": {"type": "tree", "sha": SHA}}}),
+    ("no object", {"ref/tags": {"ref": "refs/tags/v9.9.9"}}),
+    ("a list", {"ref/tags": [{"ref": "refs/tags/v9.9.9"}]}),
+    ("tags all the way down", {"ref/tags": {"ref": "refs/tags/v9.9.9", "object": {"type": "tag", "sha": TAG_OBJECT}},
+                               "git/tags": {"object": {"type": "tag", "sha": TAG_OBJECT}}}),
+    ("main is a tag", {"ref/heads": {"ref": "refs/heads/main", "object": {"type": "tag", "sha": MAIN}}}),
+    ("main is another ref", {"ref/heads": {"ref": "refs/tags/main", "object": {"type": "commit", "sha": MAIN}}}),
+    ("no main", {"ref/heads": http_error(404)}),
+])
+def test_scoop_update_refuses_answers_that_are_not_a_commit(tmp_path, monkeypatch, leftovers, name, answers):
+    w = World(tmp_path, monkeypatch, answers=answers)
+    refused(w, leftovers, "GitHub|doesn't lead")
+    assert w.urls[-1] != updates.release_url("9.9.9") and len(w.urls) <= 6
+
+
+@pytest.mark.parametrize("name, bucket", [
+    ("older version", {**BUCKET, "version": "9.9.8", "url": updates.release_url("9.9.8")}),
+    ("newer version", {**BUCKET, "version": "9.9.10", "url": updates.release_url("9.9.10")}),
+    ("another url", {**BUCKET, "url": "https://evil.invalid/claude-api-cost-9.9.9-windows.zip"}),
+    ("another version's url", {**BUCKET, "url": updates.release_url("9.9.8")}),
+    ("no hash", {k: v for k, v in BUCKET.items() if k != "hash"}),
+    ("short hash", {**BUCKET, "hash": ZIP_SHA[:63]}),
+    ("prefixed hash", {**BUCKET, "hash": "sha256:" + ZIP_SHA}),
+    ("no version", {k: v for k, v in BUCKET.items() if k != "version"}),
+    ("version 9", {**BUCKET, "version": 9}),
+])
+def test_scoop_update_refuses_a_bucket_that_does_not_name_this_release(tmp_path, monkeypatch, leftovers, name, bucket):
+    for form in ("base64", "raw"):
+        w = World(tmp_path / form, monkeypatch, bucket=bucket, form=form)
+        refused(w, leftovers, "bucket/claude-api-cost.json")
+        assert updates.release_url("9.9.9") not in w.urls   # the zip was never fetched
+
+
+@pytest.mark.parametrize("name, answer", [
+    ("not found", http_error(404)),
+    ("a folder", [{"name": "claude-api-cost.json"}]),
+    ("a symlink", {"type": "symlink", "path": updates.BUCKET_FILE, "encoding": "base64", "content": "e30="}),
+    ("another file", {"type": "file", "path": "Formula/claude-api-cost.rb", "encoding": "base64", "content": "e30="}),
+    ("not base64", {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64", "content": "!!!"}),
+    ("another encoding", {"type": "file", "path": updates.BUCKET_FILE, "encoding": "none", "content": "{}"}),
+    ("not json", {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64", "content": "bm90IGpzb24="}),
+    ("json list", {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64", "content": "W10="}),
+    ("oversized", {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64",
+                   "content": base64.b64encode(b'{"version": "9.9.9"}' + b" " * updates.MAX_MANIFEST).decode()}),
+])
+def test_scoop_update_refuses_a_bucket_file_that_is_not_the_manifest(tmp_path, monkeypatch, leftovers, name, answer):
+    w = World(tmp_path, monkeypatch, answers={"contents": answer})
+    refused(w, leftovers, "GitHub|bucket/claude-api-cost.json")
+    assert updates.release_url("9.9.9") not in w.urls
+
+
+def test_an_oversized_answer_from_the_api_is_refused_in_an_update_too(tmp_path, monkeypatch, leftovers):
+    monkeypatch.setattr(updates, "MAX_JSON", 50)
+    w = World(tmp_path, monkeypatch)
+    refused(w, leftovers, "too long", calls=1)
+
+
+def test_a_zip_swapped_in_the_release_fails_the_hash_from_main(tmp_path, monkeypatch, leftovers):
+    w = World(tmp_path, monkeypatch, zip_data=b"tampered")
+    refused(w, leftovers, "doesn't match the SHA-256 in bucket/claude-api-cost.json on main")
+    assert w.urls[-1] == updates.release_url("9.9.9")
+
+
+def test_a_hash_edited_in_the_release_does_not_matter_because_it_is_never_read(tmp_path, monkeypatch, leftovers):
+    # Whoever edits the release replaces the zip and its manifest; the manifest isn't asked for, and the zip is
+    # held to the hash that main has.
+    w = World(tmp_path, monkeypatch, zip_data=b"evil zip")
+    refused(w, leftovers, "doesn't match")
+    assert not any(u.endswith("claude-api-cost.json") and "releases" in u for u in w.urls)
+
+
+def test_an_oversized_zip_and_a_failed_download_are_refused(tmp_path, monkeypatch, leftovers):
+    monkeypatch.setattr(updates, "MAX_ZIP", 5)
+    refused(World(tmp_path / "a", monkeypatch), leftovers, "larger")
+    monkeypatch.setattr(updates, "MAX_ZIP", 1 << 20)
+    refused(World(tmp_path / "b", monkeypatch, answers={"zip": http_error(404)}), leftovers, "HTTP 404")
+
+
+def test_the_rate_limit_is_said_so(tmp_path, monkeypatch, leftovers):
+    for err in (http_error(403, X_RateLimit_Remaining="0"), http_error(429)):
+        w = World(tmp_path / str(err.code), monkeypatch, answers={"ref/tags": err})
+        refused(w, leftovers, "60 an hour", calls=1)
+    w = World(tmp_path / "plain", monkeypatch, answers={"ref/tags": http_error(403, X_RateLimit_Remaining="12")})
+    refused(w, leftovers, "HTTP 403")   # a refusal that isn't the limit is reported as itself
+
+
+def test_a_redirect_off_github_still_stops_an_update(tmp_path, monkeypatch, leftovers):
+    w = World(tmp_path, monkeypatch, answers={"zip": urllib.error.URLError("GitHub sent the download somewhere else: refused")})
+    refused(w, leftovers, "somewhere else")
+
+
+# ------------------------------------------------------------------ Windows: which version is offered
+
+def test_windows_is_offered_the_version_the_bucket_on_main_names(tmp_path, monkeypatch):
+    w = World(tmp_path, monkeypatch)
+    assert updates.latest_from_bucket() == "9.9.9"
+    assert w.api_calls() == ["git/ref/heads/main", f"contents/bucket/claude-api-cost.json?ref={MAIN}"]  # two calls
+
+
+@pytest.mark.parametrize("form", ["base64", "raw"])
+def test_a_release_whose_bucket_commit_has_not_landed_is_not_offered(tmp_path, monkeypatch, form):
+    # The tag v9.9.9 exists, but main's bucket file still names 9.9.8: nothing new, and no error.
+    older = {**BUCKET, "version": "9.9.8", "url": updates.release_url("9.9.8")}
+    World(tmp_path, monkeypatch, bucket=older, form=form)
+    latest = updates.latest_from_bucket()
+    assert latest == "9.9.8" and not updates.is_newer(latest, "9.9.8") and updates.is_newer("9.9.9", latest)
+
+
+@pytest.mark.parametrize("answers", [
+    {"ref/heads": http_error(404)}, {"contents": http_error(404)}, {"ref/heads": http_error(429)},
+    {"ref/heads": http_error(403, X_RateLimit_Remaining="0")}, {"contents": OSError("reset")},
+    {"contents": {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64", "content": "!"}},
+    {"ref/heads": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "x"}}},
+    {"contents": contents({**BUCKET, "url": "https://evil.invalid/x.zip"})}, {"contents": contents({})}])
+def test_a_failed_windows_check_is_a_check_failure_only(tmp_path, monkeypatch, answers):
+    World(tmp_path, monkeypatch, answers=answers)
+    with pytest.raises(updates.CheckFailed):
+        updates.latest_from_bucket()
+
+
+def test_the_rate_limit_is_said_so_in_a_check(tmp_path, monkeypatch):
+    World(tmp_path, monkeypatch, answers={"ref/heads": http_error(429)})
+    with pytest.raises(updates.CheckFailed, match="60 an hour"):
+        updates.latest_from_bucket()
+
+
+def test_windows_asks_the_bucket_and_other_systems_keep_the_public_releases_api(tmp_path, monkeypatch):
+    monkeypatch.setattr(updates, "latest_from_bucket", lambda: "9.9.9")
+    monkeypatch.setattr(updates, "latest_from_api", lambda: "1.1.1")
+    _pretend_platform(monkeypatch, updates, "win32")
+    assert updates._latest_version() == "9.9.9"
+    _pretend_platform(monkeypatch, updates, "freebsd")
+    monkeypatch.setattr("claude_api_cost.uninstall.homebrew_install", lambda: None)
+    assert updates._latest_version() == "1.1.1"
+
+
+def test_an_update_whose_bucket_commit_has_not_landed_says_so_and_installs_nothing(tmp_path, monkeypatch, leftovers):
+    # The version was offered earlier, then main's bucket names another: refused, with the reason.
+    older = {**BUCKET, "version": "9.9.8", "url": updates.release_url("9.9.8")}
+    w = World(tmp_path, monkeypatch, bucket=older)
+    refused(w, leftovers, "names v9.9.8, not v9.9.9")
+    assert updates.release_url("9.9.9") not in w.urls
 
 
 @pytest.mark.parametrize("err", [subprocess.TimeoutExpired(["scoop"], 900), OSError("gone")])
