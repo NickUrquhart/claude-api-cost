@@ -261,7 +261,9 @@ def test_stop_carries_on_with_its_other_steps_when_settings_cannot_be_edited(tmp
     for label in (background.REFRESH_LABEL, background.MENUBAR_LABEL):
         background.plist_path(label).parent.mkdir(parents=True, exist_ok=True)
         background.plist_path(label).write_text("x")
-    monkeypatch.setattr(background, "_launchctl", lambda *a: types.SimpleNamespace(returncode=0, stdout="", stderr=""))
+    # launchctl: bootout succeeds; `print` then says the job is gone (113), as launchd does.
+    monkeypatch.setattr(background, "_launchctl", lambda *a: types.SimpleNamespace(
+        returncode=113 if a[0] == "print" else 0, stdout="", stderr=""))
     notes = background.stop(tmp_path / "data")
     assert not background.plist_path(background.REFRESH_LABEL).exists()
     assert "Background refresh stopped." in notes and any(str(p) in n for n in notes)
