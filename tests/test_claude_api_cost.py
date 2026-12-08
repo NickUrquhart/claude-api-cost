@@ -864,6 +864,7 @@ def _launcher(tmp_path, monkeypatch, grace):
     ns = {"__name__": "launcher"}
     exec(windows.launcher_source(tmp_path / "app" / "run.py", ddir, grace=grace), ns)
     ns["system"] = lambda exe, *args: calls.append((exe, *args))
+    ns["remove_profile"] = lambda: calls.append(("remove_profile",))  # the real one calls Win32
     settings = background.settings_path()
     settings.parent.mkdir(parents=True, exist_ok=True)
     return ns, calls, ddir, settings
@@ -899,6 +900,7 @@ def test_windows_launcher_cleans_up_after_program_removed(tmp_path, monkeypatch)
     assert json.loads(settings.read_text()) == {"theme": "dark"}
     assert FakeRegistry.store[windows.RUN_KEY] == {"Other": "y"}
     assert calls[0][:2] == ("taskkill.exe", "/F") and calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
+    assert ("remove_profile",) in calls
     assert Path.cwd() != ddir  # it moved out of the data folder before deleting it
 
 
@@ -923,7 +925,7 @@ def test_windows_tray_is_copied_in_and_a_running_one_moved_aside(tmp_path):
     assert not windows.sync_tray(src, ddir)  # same build: nothing to do
     src.write_bytes(b"build 2")
     assert windows.sync_tray(src, ddir) and (ddir / windows.TRAY).read_bytes() == b"build 2"
-    assert sorted(p.name for p in ddir.iterdir()) == [windows.TRAY]  # the old one, no longer in use, is gone
+    assert sorted(p.name for p in ddir.iterdir()) == [windows.TRAY_LOCK, windows.TRAY]  # the old one, no longer in use, is gone
 
 
 def test_windows_start_sets_everything_up(tmp_path, monkeypatch):
@@ -940,10 +942,11 @@ def test_windows_start_sets_everything_up(tmp_path, monkeypatch):
     monkeypatch.setattr(windows, "_run", fake_run)
     monkeypatch.setattr(windows, "_start_tray", lambda exe, ddir: started.append(exe))
     FakeRegistry.store = {}
-    ddir = tmp_path / "data"
+    ddir = tmp_path / "claude-api-cost"  # the tray only runs from a folder with this name
     notes = windows.start(install, ddir)
     assert (ddir / windows.LAUNCHER).read_text().startswith("# claude-api-cost background job (Windows)")
-    assert str(ddir / windows.LAUNCHER) in xml[0] and str(paths["pythonw"]) in xml[0]
+    assert str(ddir / windows.WRAPPER) in xml[0]  # the task runs the wrapper, which runs Scoop's Python
+    assert str(paths["pythonw"]) in (ddir / windows.WRAPPER).read_text(encoding="utf-16")
     assert f"<WorkingDirectory>{ddir}</WorkingDirectory>" not in xml[0]  # never inside the data folder
     assert ("schtasks.exe", "/Run", "/TN", windows.TASK) in ran
     assert started == [ddir / windows.TRAY] and (ddir / windows.TRAY).exists()

@@ -328,3 +328,38 @@ jobs:
           Wait-For { -not (Test-Path $Data) } 'the background job to clean up after itself'
           Assert-Removed
           scoop uninstall claude-api-cost
+
+      - name: Scoop's uninstall hook cleans up when Python was removed first
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          claude-api-cost start
+          Assert-Installed
+          scoop uninstall python
+          if (-not (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost'))) { throw "claude-api-cost went with Python" }
+          # Python is gone, so the hook has to do it all in PowerShell.
+          scoop uninstall claude-api-cost
+          Assert-Removed -WithoutPython
+          scoop install main/python
+
+      - name: The job cleans up by itself when Python was removed first
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          scoop install (Resolve-Path dist/claude-api-cost.json).Path
+          claude-api-cost start
+          Assert-Installed
+          scoop uninstall python
+          # As if Python had been gone for longer than the grace period:
+          $w = Join-Path $Data 'launcher.vbs'
+          (Get-Content $w -Raw -Encoding Unicode) -replace '(?m)^Const GRACE = [^\r\n]*', 'Const GRACE = 0' |
+            Set-Content $w -NoNewline -Encoding Unicode
+          # The first run notes that Python is missing, the second cleans up.
+          schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Start-Sleep 5
+          schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Wait-For { -not (Test-Path $Data) } 'the job to clean up without Python' 150
+          Assert-Removed -WithoutPython
+          scoop uninstall claude-api-cost
+          scoop install main/python

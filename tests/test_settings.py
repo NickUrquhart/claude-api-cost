@@ -82,6 +82,7 @@ def disconnect_with(kind, tmp_path, monkeypatch):
             OpenKey=lambda *a: (_ for _ in ()).throw(OSError("no registry here"))))
         exec(windows.launcher_source(tmp_path / "prog" / "run.py", ddir, grace=0), ns)
         ns["system"] = lambda *a: None
+        ns["remove_profile"] = lambda: None  # the real one calls Win32
     ns["clean_up"]()
     return ns
 

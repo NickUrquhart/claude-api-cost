@@ -2,8 +2,9 @@
 
 `claude-api-cost start` sets up, for you only and without administrator rights:
 
-  Task Scheduler task "claude-api-cost refresh"  runs launcher.py (in the data folder) every
-                                                  minute with no window; it runs `refresh`
+  Task Scheduler task "claude-api-cost refresh"  runs launcher.vbs (in the data folder) every
+                                                  minute with no window; that runs launcher.py
+                                                  with Scoop's Python, which runs `refresh`
   sign-in entry "claude-api-cost" (HKCU Run)      starts the tray icon when you sign in
   Claude Code settings.json                       statusLine = claude-api-cost statusline
   the tray's sandbox profile                      made by the tray itself on its first start
@@ -16,11 +17,18 @@ the running tray restarts itself on it within a minute.
 Self-cleaning. launcher.py stays in the data folder when Scoop removes the program. If the program
 has been missing for GRACE_SECONDS (it was removed some other way than `claude-api-cost
 uninstall`), launcher.py removes all of the above and the data folder (only if it holds nothing
-but this tool's files), then the task. `scoop update` is far quicker than the wait.
+but this tool's files), then the task. `scoop update` is far quicker than the wait, and while
+Scoop's folder for the program still holds a version (an update running, or one that was
+interrupted and left no `current` link) the program counts as present for a week.
+
+Scoop's Python can go first (`scoop uninstall python`, or Scoop's folder deleted). launcher.vbs, the
+task's action, then notices that Python is gone and, after the same wait, runs cleanup.ps1
+(PowerShell only) to remove the same things. The Scoop uninstall hook runs the same PowerShell.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -33,7 +41,7 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from . import background, config
+from . import background, config, db, scoop_manifest
 
 TASK = "claude-api-cost refresh"
 RUN_VALUE = "claude-api-cost"
@@ -41,7 +49,17 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 TRAY = "claude-api-cost-tray.exe"
 LAUNCHER = "launcher.py"
+WRAPPER = "launcher.vbs"  # what the task runs: starts Python if it is there, else cleans up
+CLEANUP = "cleanup.ps1"  # the clean-up without Python (also the Scoop uninstall hook's text)
 MARKER = "program-missing-since"
+PY_MARKER = "python-missing-since"  # empty; its age is how long Python has been missing
+TRAY_LOCK = ".tray.lock"
+LOCK_WAIT = 30.0  # seconds to wait for another copy of the tray to be put in place
+PENDING_SECONDS = 7 * 24 * 3600  # how long a Scoop folder with a version but no `current` counts as an update
+# The task may run an automatic update (updates.INSTALL_TIMEOUT, 900 s, plus the download and the
+# refresh itself), so Task Scheduler must not kill it before that (a test keeps this above it).
+EXECUTION_LIMIT_SECONDS = 1800
+OEM = "oem" if sys.platform == "win32" else "cp437"  # the console code page; "oem" exists only on Windows
 SANDBOX = "claude-api-cost.tray"  # AppContainer profile name (the tray's own constant)
 GRACE_SECONDS = background.GRACE_SECONDS
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW: never flash a console window
@@ -53,9 +71,24 @@ def system32() -> Path:
     return Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
 
 
-def _run(exe: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([str(system32() / exe), *args], capture_output=True, text=True, timeout=60,
-                          creationflags=NO_WINDOW)
+def _decode(data: bytes | None, encoding: str) -> str:
+    """Text from a program's output. Never fails: a character that doesn't fit becomes U+FFFD."""
+    return (data or b"").decode(encoding, errors="replace")
+
+
+def _run(exe: str, *args: str, encoding: str = OEM) -> subprocess.CompletedProcess:
+    """Run a Windows program from System32 and return its output as text. schtasks, tasklist and
+    taskkill write in the console (OEM) code page, not the ANSI one `text=True` would assume: on a
+    localised Windows a message with an accented letter would raise UnicodeDecodeError."""
+    return _as_text(_capture(exe, *args), encoding)
+
+
+def _capture(exe: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([str(system32() / exe), *args], capture_output=True, timeout=60, creationflags=NO_WINDOW)
+
+
+def _as_text(r: subprocess.CompletedProcess, encoding: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(r.args, r.returncode, _decode(r.stdout, encoding), _decode(r.stderr, encoding))
 
 
 # ------------------------------------------------------------------ where things are
@@ -131,7 +164,9 @@ _LAUNCHER = r'''# claude-api-cost background job (Windows). Written by `claude-a
 # `claude-api-cost uninstall`), it removes everything claude-api-cost set up: the tray icon and
 # its sign-in entry, the tray's sandbox profile, Claude Code's status line setting (only if it is
 # claude-api-cost's; the one it replaced comes back), this data folder (only if it holds nothing but claude-api-cost's files),
-# and then this job. `scoop update` takes far less time than that.
+# and then this job. `scoop update` takes far less time than that. While Scoop's folder for the
+# program still holds a version (an update is running, or was interrupted before Scoop made its
+# `current` link again) the program is not "removed": the wait is {pending} seconds instead.
 import json, os, re, shutil, subprocess, sys, time
 
 RUN = {run!r}
@@ -143,6 +178,7 @@ RUN_KEYS = {run_keys!r}
 TRAY = {tray!r}
 SANDBOX = {sandbox!r}
 GRACE = {grace!r}
+PENDING = {pending!r}
 OWN = {own!r}
 SAVED = {saved!r}
 SYSTEM32 = os.path.join(os.environ.get('SystemRoot') or 'C:\\Windows', 'System32')
@@ -163,6 +199,27 @@ def system(exe, *args):
         pass
 
 
+def remove_profile():
+    """The tray's sandbox profile (its own function, like system(): tests replace both)."""
+    try:
+        import ctypes
+        ctypes.WinDLL('userenv').DeleteAppContainerProfile(ctypes.c_wchar_p(SANDBOX))
+    except (OSError, AttributeError):
+        pass
+
+
+def update_pending():
+    """Scoop's folder for the program (RUN is in its `current` folder) holds a version that has the
+    program in it, but `current` leads nowhere: Scoop is in the middle of an update, or one was
+    interrupted. (After a real uninstall Scoop removes the whole folder.)"""
+    apps = os.path.dirname(os.path.dirname(RUN))
+    try:
+        return any(n.lower() != 'current' and os.path.isfile(os.path.join(apps, n, 'run.py'))
+                   for n in os.listdir(apps))
+    except OSError:
+        return False
+
+
 def clean_up():
     try:
         disconnect(SETTINGS, os.path.join(DATA, SAVED))
@@ -177,20 +234,17 @@ def clean_up():
             pass
     system('taskkill.exe', '/F', '/T', '/IM', TRAY)
     time.sleep(2)
-    try:
-        import ctypes
-        ctypes.WinDLL('userenv').DeleteAppContainerProfile(ctypes.c_wchar_p(SANDBOX))
-    except (OSError, AttributeError):
-        pass
+    remove_profile()
     try:
         names = os.listdir(DATA)
     except OSError:
         names = None
     if names is not None and all(own(n) for n in names):
-        for _ in range(10):
+        for _ in range(20):  # a program that was just stopped can hold its file for a moment
             shutil.rmtree(DATA, ignore_errors=True)
             if not os.path.exists(DATA):
                 break
+            system('taskkill.exe', '/F', '/T', '/IM', TRAY)
             time.sleep(1)
     else:
         try:
@@ -227,7 +281,7 @@ def main():
                 f.write(str(int(now)))
         except OSError:
             pass
-    if now - since >= GRACE:
+    if now - since >= (max(GRACE, PENDING) if update_pending() else GRACE):
         clean_up()
 
 
@@ -239,13 +293,17 @@ if __name__ == '__main__':
 def launcher_source(run: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
     return _LAUNCHER.format(run=str(run), data=str(ddir), settings=str(background.settings_path()), task=TASK,
                             run_value=RUN_VALUE, run_keys=(RUN_KEY, APPROVED_KEY), tray=TRAY, sandbox=SANDBOX,
-                            grace=int(grace), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
+                            grace=int(grace), pending=max(int(grace), PENDING_SECONDS), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
                             settings_code=background.settings_code())
 
 
-def task_xml(pythonw: Path, launcher: Path, workdir: Path) -> str:
-    """The task's definition. `workdir` must not be the data folder (it couldn't be deleted)."""
+def task_xml(pythonw: Path, launcher: Path, workdir: Path, wrapper: Path | None = None) -> str:
+    """The task's definition. `workdir` must not be the data folder (it couldn't be deleted).
+    With `wrapper` (launcher.vbs) the task runs that with the Windows Script Host, with no window;
+    without it, Scoop's pythonw runs `launcher` directly."""
     q = lambda p: escape(str(p))  # noqa: E731
+    command, arguments = (system32() / "wscript.exe", f'//B //Nologo "{q(wrapper)}"') if wrapper \
+        else (pythonw, f'-I "{q(launcher)}"')
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -283,13 +341,13 @@ def task_xml(pythonw: Path, launcher: Path, workdir: Path) -> str:
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT{EXECUTION_LIMIT_SECONDS // 60}M</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{q(pythonw)}</Command>
-      <Arguments>-I "{q(launcher)}"</Arguments>
+      <Command>{q(command)}</Command>
+      <Arguments>{arguments}</Arguments>
       <WorkingDirectory>{q(workdir)}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -297,16 +355,172 @@ def task_xml(pythonw: Path, launcher: Path, workdir: Path) -> str:
 """
 
 
-def _write(path: Path, text: str) -> bool:
-    """Write the file if its content differs. Returns whether it changed."""
-    from .dashboard import write_atomic
+# What the task runs. Task Scheduler would otherwise start Scoop's pythonw directly, and with
+# Scoop's Python gone (`scoop uninstall python`, Scoop's folder deleted) that fails every minute
+# forever. A .vbs run by wscript.exe (//B: no prompts, and no window, unlike cmd or PowerShell,
+# which flash one) can look first. While Python is there it just runs launcher.py and passes on
+# its exit code.
+_WRAPPER = r"""' claude-api-cost background job (Windows). Written by `claude-api-cost start`; Task Scheduler runs
+' it every minute. While Scoop's Python is there it runs launcher.py. If Python has been missing for
+' {grace} seconds (`scoop uninstall python`, Scoop's folder deleted) it runs cleanup.ps1, which removes
+' everything claude-api-cost set up (and this job) with PowerShell alone.
+Option Explicit
+Const PYTHONW = "{pythonw}"
+Const LAUNCHER = "{launcher}"
+Const MARKER = "{marker}"
+Const CLEANUP = "{cleanup}"
+Const GRACE = {grace}
+Dim sh, fso, Q
+Q = Chr(34)
+Set sh = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+If fso.FileExists(PYTHONW) Then
+    On Error Resume Next
+    If fso.FileExists(MARKER) Then fso.DeleteFile MARKER, True
+    On Error GoTo 0
+    WScript.Quit sh.Run(Q & PYTHONW & Q & " -I " & Q & LAUNCHER & Q, 0, True)
+End If
+On Error Resume Next
+If Not fso.FileExists(MARKER) Then
+    fso.CreateTextFile(MARKER, True).Close
+ElseIf DateDiff("s", fso.GetFile(MARKER).DateLastModified, Now) >= GRACE Then
+    sh.Run Q & sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe" & Q & _
+        " -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " & Q & CLEANUP & Q, 0, False
+End If
+"""
+
+
+def wrapper_source(pythonw: Path, launcher: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
+    q = lambda p: str(p).replace('"', '""')  # noqa: E731  (a double quote can't be in a Windows path, but be exact)
+    return _WRAPPER.format(pythonw=q(pythonw), launcher=q(launcher), marker=q(ddir / PY_MARKER),
+                           cleanup=q(ddir / CLEANUP), grace=int(grace))
+
+
+def _ps(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def cleanup_lines() -> list[str]:
+    """PowerShell that removes everything claude-api-cost set up, with no Python: the job, the
+    sign-in entries, the tray, its sandbox profile and the data folder (only if it holds nothing but
+    this tool's files, by the rules of config.DATA_FILES). Expects $data to be set. Used by
+    cleanup.ps1 and by the Scoop uninstall hook. The status line setting in Claude Code's
+    settings.json is not edited here (that takes the Python code); a dangling one is harmless."""
+    keys = ", ".join(_ps(k) for k in (RUN_KEY, APPROVED_KEY))
+    return [
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        "$sys32 = Join-Path $env:SystemRoot 'System32'",
+        f"& (Join-Path $sys32 'schtasks.exe') /Delete /TN {_ps(TASK)} /F *> $null",
+        f"foreach ($key in @({keys})) {{",
+        f"    Remove-ItemProperty -Path ('HKCU:\\' + $key) -Name {_ps(RUN_VALUE)}",
+        "}",
+        f"& (Join-Path $sys32 'taskkill.exe') /F /T /IM {_ps(TRAY)} *> $null",
+        "Start-Sleep -Seconds 2",
+        "try {",
+        "    Add-Type -Namespace ClaudeApiCost -Name Userenv -MemberDefinition "
+        "'[DllImport(\"userenv.dll\", CharSet = CharSet.Unicode)] public static extern int "
+        "DeleteAppContainerProfile(string name);'",
+        f"    [void][ClaudeApiCost.Userenv]::DeleteAppContainerProfile({_ps(SANDBOX)})",
+        "} catch { }",
+        f"$own = @({', '.join(_ps(n) for n in sorted(config.DATA_FILES))})",
+        "if (Test-Path -LiteralPath $data -PathType Container) {",
+        "    $foreign = @(Get-ChildItem -LiteralPath $data -Force | Where-Object {",
+        "        $n = $_.Name",
+        "        -not (($own -ccontains $n) -or (($n -cmatch '^\\.(.+)\\.[0-9]+\\.tmp$') -and ($own -ccontains $Matches[1])))",
+        "    })",
+        "    if ($foreign.Count -eq 0) {",
+        "        for ($i = 0; ($i -lt 10) -and (Test-Path -LiteralPath $data); $i++) {",
+        "            Remove-Item -LiteralPath $data -Recurse -Force",
+        "            if (Test-Path -LiteralPath $data) { Start-Sleep -Seconds 1 }",
+        "        }",
+        "    } else {",
+        f"        foreach ($m in @({_ps(MARKER)}, {_ps(PY_MARKER)})) {{ Remove-Item -LiteralPath (Join-Path $data $m) -Force }}",
+        "    }",
+        "}",
+    ]
+
+
+def cleanup_script(ddir: Path) -> str:
+    return "\n".join(["# claude-api-cost: remove everything it set up, with PowerShell alone (no Python needed).",
+                      "# Written by `claude-api-cost start`; launcher.vbs runs it if Scoop's Python has gone.",
+                      f"$data = {_ps(str(ddir))}", *cleanup_lines()]) + "\n"
+
+
+def uninstaller_script() -> list[str]:
+    """The Scoop uninstall hook's PowerShell, for the manifest (scoop_manifest.manifest)."""
+    return [
+        "$scoopScripts = @(Get-PSCallStack | ForEach-Object ScriptName | Where-Object {",
+        "    $_ -and $scoopdir -and $_.StartsWith(\"$scoopdir\\\", [StringComparison]::OrdinalIgnoreCase) })",
+        f"if (-not $env:{scoop_manifest.OWN_UNINSTALL_ENV} -and",
+        "    $scoopScripts -match '\\\\(libexec\\\\scoop-uninstall|bin\\\\uninstall)\\.ps1$') {",
+        "    $py = Join-Path (appdir 'python' $global) 'current\\python.exe'",
+        "    if (Test-Path $py) {",
+        "        & $py -I \"$dir\\run.py\" uninstall --yes --keep-program",
+        "    } else {",
+        "        # Scoop's Python went first: do the clean-up in PowerShell (a child scope keeps",
+        "        # these names out of Scoop's own).",
+        "        & {",
+        "            $data = if ($env:CLAUDE_API_COST_HOME) { $env:CLAUDE_API_COST_HOME } "
+        "else { Join-Path $env:LOCALAPPDATA 'claude-api-cost' }",
+        *["            " + line for line in cleanup_lines()],
+        "        }",
+        "    }",
+        "}",
+    ]
+
+
+def _write(path: Path, text: str, encoding: str = "utf-8") -> bool:
+    """Write the file if its content differs. Returns whether it changed. `encoding` other than
+    UTF-8 is for the two scripts Windows' own interpreters read (a BOM tells them which)."""
+    from .dashboard import replace, write_atomic
+    if encoding == "utf-8":
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return False
+        except OSError:
+            pass
+        write_atomic(path, text)
+        return True
+    data = text.replace("\n", "\r\n").encode(encoding)
     try:
-        if path.read_text(encoding="utf-8") == text:
+        if path.read_bytes() == data:
             return False
     except OSError:
         pass
-    write_atomic(path, text)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(data)
+    replace(tmp, path)
     return True
+
+
+def wsh_enabled() -> bool:
+    """False if the Windows Script Host has been switched off (a policy some workplaces set): the
+    task then runs Python directly and has no Python-free clean-up of its own."""
+    w = _registry()
+    for root in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
+        try:
+            with w.OpenKey(getattr(w, root), r"Software\Microsoft\Windows Script Host\Settings") as k:
+                if int(w.QueryValueEx(k, "Enabled")[0]) == 0:
+                    return False
+        except (OSError, AttributeError, ValueError, TypeError):
+            pass
+    return True
+
+
+def write_job_files(paths: dict[str, Path], ddir: Path) -> tuple[bool, list[str]]:
+    """The launcher and, if the Script Host is on, its wrapper and the Python-free clean-up.
+    Returns whether the task should run the wrapper, and the names of the files that changed."""
+    files = [(LAUNCHER, launcher_source(paths["run"], ddir), "utf-8")]
+    wrapped = wsh_enabled()
+    if wrapped:
+        files += [(WRAPPER, wrapper_source(paths["pythonw"], ddir / LAUNCHER, ddir), "utf-16"),
+                  (CLEANUP, cleanup_script(ddir), "utf-8-sig")]
+    return wrapped, [name for name, text, enc in files if _write(ddir / name, text, enc)]
+
+
+def register_job(paths: dict[str, Path], ddir: Path) -> None:
+    wrapped, _changed = write_job_files(paths, ddir)
+    _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home(), ddir / WRAPPER if wrapped else None), ddir)
 
 
 def _register_task(xml: str, ddir: Path) -> None:
@@ -390,27 +604,81 @@ def _sha256(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+@contextlib.contextmanager
+def _tray_lock(ddir: Path):
+    """One tray copy at a time: `start` by hand can overlap the minute job. Waits up to LOCK_WAIT
+    seconds, then raises OSError (the other one is doing the same work)."""
+    fd = os.open(ddir / TRAY_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise OSError("another copy of the tray program is being put in place") from None
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":  # released on close only "eventually"
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
+STALE_TEMP_SECONDS = 300  # a half-written copy this old was left by a run that died
+
+
+def _remove_old_tray_files(ddir: Path) -> None:
+    """Earlier builds (moved aside; Windows refuses while one still runs) and copies left half
+    written by a run that died. Never a fresh one: with the lock held there is none of ours, but
+    a copy made by an older version of this program, which had no lock, may be in progress."""
+    for old in ddir.glob(f".{TRAY}.*.tmp"):
+        try:
+            if old.stat().st_mtime > time.time() - STALE_TEMP_SECONDS and not _is_aside(old):
+                continue
+            old.unlink()
+        except OSError:
+            pass
+
+
+def _is_aside(path: Path) -> bool:
+    """A moved-aside earlier build is named with a time in nanoseconds; a copy in progress, with a process number."""
+    return len(path.name.split(".")[-2]) > 10
+
+
 def sync_tray(src: Path, ddir: Path) -> bool:
     """Copy the tray program into the data folder if it isn't the same build. A running tray is
     moved aside (Windows allows renaming a running program) and restarts itself on the new one."""
     dst = ddir / TRAY
     changed = False
-    if src.is_file() and not (dst.is_file() and _sha256(src) == _sha256(dst)):
-        tmp = ddir / f".{TRAY}.{os.getpid()}.tmp"
-        shutil.copyfile(src, tmp)
-        if dst.exists():
-            os.replace(dst, ddir / f".{TRAY}.{time.time_ns()}.tmp")
-        os.replace(tmp, dst)
-        changed = True
-    for old in ddir.glob(f".{TRAY}.*.tmp"):  # earlier builds, once nothing runs them
-        try:
-            old.unlink()
-        except OSError:
-            pass
+    with _tray_lock(ddir):
+        if src.is_file() and not (dst.is_file() and _sha256(src) == _sha256(dst)):
+            tmp = ddir / f".{TRAY}.{os.getpid()}.tmp"
+            shutil.copyfile(src, tmp)
+            if dst.exists():
+                os.replace(dst, ddir / f".{TRAY}.{time.time_ns()}.tmp")
+            os.replace(tmp, dst)
+            changed = True
+        _remove_old_tray_files(ddir)
     return changed
 
 
 # ------------------------------------------------------------------ start / stop / upkeep
+
+def tray_can_run_in(ddir: Path) -> bool:
+    """The tray program only runs from a folder named claude-api-cost (tray/src/win/util.rs: that is
+    the one folder its sandbox is given), so with --data-dir elsewhere it would exit at once, unseen."""
+    return ddir.name.lower() == config.APP
+
 
 def start(install: dict | None, ddir: Path, menubar: bool = True, replace_statusline: bool = False) -> list[str]:
     if install is None:
@@ -419,15 +687,20 @@ def start(install: dict | None, ddir: Path, menubar: bool = True, replace_status
     paths = program_paths(install)
     if not paths["pythonw"].is_file():
         raise ValueError(f"Scoop's Python was not found at {paths['pythonw'].parent}. Run: scoop install main/python")
+    ddir = Path(os.path.abspath(ddir))  # the task runs from another folder: no relative paths
+    notes = []
+    leave_tray = False  # a custom data folder must not switch off the default folder's tray
+    if menubar and not tray_can_run_in(ddir):
+        notes.append(f"The tray icon was not set up: it only runs from a data folder named {config.APP}, and this "
+                     f"one is {ddir}. The background job and the report work as usual.")
+        menubar, leave_tray = False, True
     if menubar and not paths["tray"].is_file():
         raise ValueError(f"The tray program was not found at {paths['tray']}; use --no-menubar to skip it.")
     ddir.mkdir(parents=True, exist_ok=True)
-    notes = []
     if menubar:
         notes.append(background.connect_statusline(statusline_command(paths["python"], paths["run"]),
                                                    replace_statusline, ddir))
-    _write(ddir / LAUNCHER, launcher_source(paths["run"], ddir))
-    _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home()), ddir)
+    register_job(paths, ddir)
     _run("schtasks.exe", "/Run", "/TN", TASK)
     notes.append("Report refreshes every minute in the background (Task Scheduler: \"claude-api-cost refresh\").")
     if menubar:
@@ -437,20 +710,39 @@ def start(install: dict | None, ddir: Path, menubar: bool = True, replace_status
             _start_tray(ddir / TRAY, ddir)
         notes.append("Tray icon started, and starts when you sign in. Windows may hide new icons: drag it from "
                      "the ^ overflow onto the taskbar to keep it in view.")
-    else:
+    elif not leave_tray:
         _remove_run_entry()
         if _stop_tray():
             notes.append("Tray icon turned off.")
     return notes
 
 
+REFRESH_WAIT = 30.0  # seconds a refresh that was running is given to let go of the data folder
+
+
+def end_refresh(ddir: Path | None) -> None:
+    """Stop the job from starting again, end a run in progress and wait (a bounded time) for it to
+    let go of the data folder, so that files are not removed from under it."""
+    _run("schtasks.exe", "/Change", "/TN", TASK, "/DISABLE")
+    _run("schtasks.exe", "/End", "/TN", TASK)
+    if ddir is None or not ddir.is_dir():
+        return
+    deadline = time.monotonic() + REFRESH_WAIT
+    while True:
+        with db.refresh_lock(ddir) as free:  # held for as long as a refresh runs, by whoever started it
+            if free or time.monotonic() >= deadline:
+                return
+        time.sleep(0.5)
+
+
 def stop(ddir: Path | None = None) -> list[str]:
     notes = []
-    if _remove_run_entry() | _stop_tray():
-        notes.append("Tray icon stopped and removed from sign-in.")
     if task_exists():
+        end_refresh(ddir)
         _run("schtasks.exe", "/Delete", "/TN", TASK, "/F")
         notes.append("Background refresh stopped.")
+    if _remove_run_entry() | _stop_tray():
+        notes.append("Tray icon stopped and removed from sign-in.")
     if note := background.disconnect_statusline(ddir):
         notes.append(note)
     return notes or ["Nothing was running."]
@@ -473,9 +765,16 @@ def sync(install: dict | None, ddir: Path) -> list[str]:
         return []
     paths = program_paths(install)
     updated = []
-    if (ddir / LAUNCHER).exists() and _write(ddir / LAUNCHER, launcher_source(paths["run"], ddir)):
-        updated.append(LAUNCHER)
-    if run_entry() is not None and sync_tray(paths["tray"], ddir):
+    if (ddir / LAUNCHER).exists():
+        had_wrapper = (ddir / WRAPPER).exists()
+        wrapped, changed = write_job_files(paths, ddir)
+        if wrapped != had_wrapper or WRAPPER in changed:  # a job from before the wrapper, or its text changed
+            _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home(), ddir / WRAPPER if wrapped else None), ddir)
+            if not wrapped:  # the Script Host was switched off: the task no longer uses these
+                for name in (WRAPPER, CLEANUP):
+                    (ddir / name).unlink(missing_ok=True)
+        updated += changed
+    if run_entry() is not None and tray_can_run_in(ddir) and sync_tray(paths["tray"], ddir):
         updated.append(TRAY)
     return updated
 
@@ -484,5 +783,5 @@ def check_sandbox(ddir: Path) -> tuple[int, str]:
     exe = ddir / TRAY
     if not exe.is_file():
         return 1, f"The tray program isn't in {ddir} yet; run `claude-api-cost start` first."
-    r = subprocess.run([str(exe), "--selftest"], capture_output=True, text=True, timeout=120, creationflags=NO_WINDOW)
-    return r.returncode, r.stdout.strip()
+    r = subprocess.run([str(exe), "--selftest"], capture_output=True, timeout=120, creationflags=NO_WINDOW)
+    return r.returncode, _decode(r.stdout, "utf-8").strip()  # the tray writes UTF-8, not the console's code page

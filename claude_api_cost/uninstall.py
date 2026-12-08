@@ -168,9 +168,11 @@ def _scoop_step(install: dict, *args: str, ok_if: tuple[str, ...] = ()):
 
     def run():
         scoop = windows.program_paths(install)["scoop"]
-        r = subprocess.run([str(scoop), *args], capture_output=True, text=True, timeout=900,
+        # Bytes, decoded here: `text=True` would use the ANSI code page strictly, and Scoop's
+        # messages (on a localised Windows, or with a path holding an accented letter) can fail it.
+        r = subprocess.run([str(scoop), *args], capture_output=True, timeout=900,
                            creationflags=windows.NO_WINDOW, env={**os.environ, OWN_UNINSTALL_ENV: "1"})
-        text = (r.stdout + r.stderr).strip()
+        text = (windows._decode(r.stdout, windows.OEM) + windows._decode(r.stderr, windows.OEM)).strip()
         if r.returncode != 0 and not any(s in text for s in ok_if):
             raise RuntimeError(f"scoop {' '.join(args)}: {text.splitlines()[-1] if text else r.returncode}")
     return run

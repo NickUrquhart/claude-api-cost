@@ -21,10 +21,12 @@ DATA_FILES = frozenset({
     "summary.json", "app",
     # The status line the user had before --replace-statusline put ours in its place (restored on stop).
     SAVED_STATUSLINE,
-    # Windows only: the background job's launcher, the tray program, the tray's self-test files,
-    # the job definition while it is being registered, and when the program went missing.
-    "launcher.py", "claude-api-cost-tray.exe", "selftest-probe.txt", "selftest-write.tmp", "task.xml",
-    "program-missing-since",
+    # Windows only: the background job's launcher and its two small helpers (the window-less wrapper
+    # the task runs, and the clean-up script that needs no Python), the tray program and the lock
+    # that serialises copying it, the tray's self-test files, the job definition while it is being
+    # registered, and when the program (or Scoop's Python) went missing.
+    "launcher.py", "launcher.vbs", "cleanup.ps1", "claude-api-cost-tray.exe", ".tray.lock",
+    "selftest-probe.txt", "selftest-write.tmp", "task.xml", "program-missing-since", "python-missing-since",
 })
 
 DEFAULT_CONFIG = {

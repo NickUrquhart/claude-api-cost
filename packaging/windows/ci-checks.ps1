@@ -3,12 +3,24 @@ $ErrorActionPreference = 'Stop'
 $Data = Join-Path $env:LOCALAPPDATA 'claude-api-cost'
 $Settings = Join-Path $env:USERPROFILE '.claude/settings.json'
 
+# What a failed wait needs to explain itself: the job's last result and what is in the data folder.
+function Show-Diagnostics {
+    Write-Host '--- diagnostics ---'
+    schtasks /Query /TN 'claude-api-cost refresh' /V /FO LIST 2>&1 | Out-Host
+    $global:LASTEXITCODE = 0
+    if (Test-Path $Data) { Get-ChildItem -Force $Data | Format-Table Mode, Length, LastWriteTime, Name | Out-Host } else { Write-Host "no $Data" }
+    Get-Process claude-api-cost-tray, pythonw, wscript -ErrorAction SilentlyContinue | Format-Table Id, ProcessName | Out-Host
+    if (Test-Path (Join-Path $Data 'last_error.txt')) { Get-Content (Join-Path $Data 'last_error.txt') }
+    Write-Host '--- end of diagnostics ---'
+}
+
 function Wait-For([scriptblock]$Condition, [string]$What, [int]$Seconds = 90) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         if (& $Condition) { Write-Host "ok: $What"; return }
         Start-Sleep 3
     }
+    Show-Diagnostics
     throw "timed out waiting for $What"
 }
 
@@ -29,15 +41,17 @@ function Assert-Installed {
     Wait-For { (Get-Tray).Count -eq 2 } 'the tray helper and its sandboxed reader'
     if (-not (Test-OurStatusLine)) { throw 'status line not set' }
     if (-not (Test-Path (Join-Path $Data 'launcher.py'))) { throw 'no launcher' }
+    foreach ($f in 'launcher.vbs', 'cleanup.ps1') { if (-not (Test-Path (Join-Path $Data $f))) { throw "no $f" } }
     Write-Host 'installed: task, sign-in entry, tray (2 processes), status line, launcher'
 }
 
-function Assert-Removed {
+# -WithoutPython: Python was gone, so the PowerShell clean-up ran, which leaves Claude Code's settings.json alone.
+function Assert-Removed([switch]$WithoutPython) {
     $left = @()
     if (Test-Task) { $left += 'scheduled task' }
     if (Get-RunEntry) { $left += 'sign-in entry' }
     if ((Get-Tray).Count) { $left += 'tray processes' }
-    if (Test-OurStatusLine) { $left += 'status line setting' }
+    if (-not $WithoutPython -and (Test-OurStatusLine)) { $left += 'status line setting' }
     if (Test-Path $Data) { $left += "data folder ($((Get-ChildItem -Force $Data).Name -join ', '))" }
     if (Test-SandboxProfile) { $left += 'sandbox profile' }
     if ($left) { throw "left behind: $($left -join '; ')" }

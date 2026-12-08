@@ -20,19 +20,19 @@ SHA256 = re.compile(r"[0-9a-fA-F]{64}", re.ASCII)
 # uninstall (scoop uninstall, or removing Scoop itself) cleans up straight away: that is when
 # one of Scoop's own uninstall scripts, under Scoop's own folder, is running. After an update
 # nothing is touched. If this check ever misses, the background job's own self-cleaning still
-# removes everything within about 10 minutes. When `claude-api-cost uninstall` itself runs
-# `scoop uninstall`, it has already done the clean-up it was asked for (perhaps keeping the
-# data folder), so the hook stands back: uninstall.OWN_UNINSTALL_ENV is set.
+# removes everything within about 10 minutes. If Scoop's Python was removed first, the hook does
+# the same clean-up in plain PowerShell (and so does the task's wrapper, see windows.py). When
+# `claude-api-cost uninstall` itself runs `scoop uninstall`, it has already done the clean-up it
+# was asked for (perhaps keeping the data folder), so the hook stands back:
+# uninstall.OWN_UNINSTALL_ENV is set.
 OWN_UNINSTALL_ENV = "CLAUDE_API_COST_OWN_UNINSTALL"
-UNINSTALLER = [
-    "$scoopScripts = @(Get-PSCallStack | ForEach-Object ScriptName | Where-Object {",
-    "    $_ -and $scoopdir -and $_.StartsWith(\"$scoopdir\\\", [StringComparison]::OrdinalIgnoreCase) })",
-    f"if (-not $env:{OWN_UNINSTALL_ENV} -and",
-    "    $scoopScripts -match '\\\\(libexec\\\\scoop-uninstall|bin\\\\uninstall)\\.ps1$') {",
-    "    $py = Join-Path (appdir 'python' $global) 'current\\python.exe'",
-    "    if (Test-Path $py) { & $py -I \"$dir\\run.py\" uninstall --yes --keep-program }",
-    "}",
-]
+
+
+def uninstaller_script() -> list[str]:
+    """The hook's PowerShell. It lives in windows.py, beside the clean-up it shares with cleanup.ps1
+    (imported here, not at the top: windows.py imports this module)."""
+    from .windows import uninstaller_script as script
+    return script()
 
 
 def manifest(ver: str, url: str, sha256: str) -> dict:
@@ -46,7 +46,7 @@ def manifest(ver: str, url: str, sha256: str) -> dict:
         "url": url,
         "hash": sha256,
         "bin": "claude-api-cost.cmd",
-        "uninstaller": {"script": UNINSTALLER},
+        "uninstaller": {"script": uninstaller_script()},
         "notes": [
             "Start it (live report, tray icon, Claude Code status line):  claude-api-cost start",
             "Open the live report:  claude-api-cost open",
