@@ -31,7 +31,7 @@ def outputs(con):
 
 
 def write(path, *lines, mode="w"):
-    with open(path, mode, encoding="utf-8") as fh:
+    with open(path, mode, encoding="utf-8", newline="") as fh:   # "\n" as Claude Code writes it, on every system
         fh.write("".join(x + "\n" for x in lines))
 
 
@@ -110,16 +110,29 @@ def test_second_refresh_reads_only_the_appended_bytes(env):
     assert con.execute("SELECT COUNT(*) FROM usage").fetchone()[0] == 3002
 
 
+def test_lines_ending_in_crlf_are_read_and_resumed_like_any_other(env):
+    root, con = env
+    f = root / "p" / "s.jsonl"
+    f.write_bytes((_line("m1", "r1", FULL) + "\r\n").encode())   # a transcript saved by a Windows editor
+    refresh(con, root)
+    assert db.load_marks(con, str(root))["p/s.jsonl"][3] == f.stat().st_size
+    with open(f, "ab") as fh:
+        fh.write((_line("m2", "r2", FULL) + "\r\n").encode())
+    _r, stats, new = refresh(con, root)
+    assert new == 1 and stats["bytes_read"] == len(_line("m2", "r2", FULL)) + 2
+    assert [r[0] for r in outputs(con)] == ["cc:m1|r1#0", "cc:m2|r2#0"]
+
+
 def test_a_line_half_written_is_read_once_it_is_complete(env):
     root, con = env
     f = root / "p" / "s.jsonl"
     first, second = _line("m1", "r1", FULL), _line("m2", "r2", FULL)
-    f.write_text(first + "\n" + second[:40])
+    f.write_bytes((first + "\n" + second[:40]).encode())
     refresh(con, root)
     assert [r[0] for r in outputs(con)] == ["cc:m1|r1#0"]
     saved = db.load_marks(con, str(root))["p/s.jsonl"]
     assert saved[3] == len(first) + 1                        # the offset stops before the unfinished line
-    with open(f, "a") as fh:
+    with open(f, "a", encoding="utf-8", newline="") as fh:
         fh.write(second[40:] + "\n")
     _r, stats, _n = refresh(con, root)
     assert stats["bytes_read"] == len(second) + 1
@@ -129,10 +142,10 @@ def test_a_line_half_written_is_read_once_it_is_complete(env):
 def test_an_unterminated_but_valid_last_line_counts_and_is_read_again_harmlessly(env):
     root, con = env
     f = root / "p" / "s.jsonl"
-    f.write_text(_line("m1", "r1", PARTIAL))                 # no newline yet
+    f.write_bytes((_line("m1", "r1", PARTIAL)).encode())                 # no newline yet
     refresh(con, root)
     assert outputs(con) == [("cc:m1|r1#0", 15)]
-    f.write_text(_line("m1", "r1", FULL) + "\n")             # the writer finished the line differently
+    f.write_bytes((_line("m1", "r1", FULL) + "\n").encode())             # the writer finished the line differently
     refresh(con, root)
     assert outputs(con) == [("cc:m1|r1#0", 90)]
 
@@ -181,7 +194,7 @@ def test_a_saved_offset_that_no_longer_follows_a_line_break_means_read_from_the_
     line = _line("m1", "r", FULL)
     write(f, line)
     refresh(con, root)
-    f.write_text("XXXXX" + line + "\n" + _line("m2", "r", FULL) + "\n")  # rewritten in place, and larger
+    f.write_bytes(("XXXXX" + line + "\n" + _line("m2", "r", FULL) + "\n").encode())  # rewritten in place, and larger
     _r, stats, _n = refresh(con, root)
     assert stats["bytes_read"] == f.stat().st_size
     assert "cc:m2|r#0" in [r[0] for r in outputs(con)]
