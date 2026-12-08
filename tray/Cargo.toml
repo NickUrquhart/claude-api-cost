@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 # The only dependency: Microsoft's own Windows API bindings (no code of their own beyond declarations).
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "=0.61.2"
+version = "=0.101.0"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
