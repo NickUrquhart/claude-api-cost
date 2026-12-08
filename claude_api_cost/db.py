@@ -26,9 +26,25 @@ CREATE TABLE IF NOT EXISTS usage (
     inference_geo     TEXT,               -- 'global' | 'us' | ...
     estimated         INTEGER NOT NULL DEFAULT 0,  -- 1 = token counts are estimates
     project           TEXT,
-    session           TEXT
+    session           TEXT,
+    completeness      INTEGER             -- how complete the transcript line was (see claude_code); NULL = unknown
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+
+-- How far each Claude Code transcript has been read, so a refresh reads only what was appended.
+-- Only file names, sizes, times and byte positions: nothing from inside the files.
+CREATE TABLE IF NOT EXISTS scanned_files (
+    root     TEXT NOT NULL,     -- the transcript folder
+    path     TEXT NOT NULL,     -- the file, relative to it
+    file_id  TEXT NOT NULL,     -- device:inode, to tell a replaced file from a grown one
+    size     INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    offset   INTEGER NOT NULL,  -- start of the first line not yet fully read
+    PRIMARY KEY (root, path)
+);
+
+-- The working directory each project folder was named after, found in the first line that said so.
+CREATE TABLE IF NOT EXISTS project_labels (folder TEXT PRIMARY KEY, label TEXT NOT NULL);
 
 -- Token counts for chat-export text, so re-importing does not recount.
 -- Keyed by the export's message id and the message's own timestamp, never by anything from the text.
@@ -47,11 +63,11 @@ CHAT_PROJECT_LABEL = "(Claude.ai chats)"  # chats are stored under this, never u
 COLUMNS = [
     "id", "source", "account", "ts", "model", "input_tokens", "cache_write_5m",
     "cache_write_1h", "cache_read", "output_tokens", "web_search_requests", "speed",
-    "inference_geo", "estimated", "project", "session",
+    "inference_geo", "estimated", "project", "session", "completeness",
 ]
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2: usage.completeness, scanned_files, project_labels
 BUSY_SECONDS = 30  # how long a reader or writer waits for another process before "database is locked"
 
 
@@ -77,9 +93,23 @@ def connect(path: Path) -> sqlite3.Connection:
         pass  # e.g. a file system without shared memory: the default journal works, only less concurrently
     if new_schema:
         con.executescript(SCHEMA)  # not on every connect: it needs the write lock
+        _migrate(con)
         con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     migrate_chat_privacy(con)
     return con
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """Bring a database from an earlier version up to date, keeping its data.
+
+    Existing rows get no completeness (NULL): any line read later may replace them, so a rescan
+    can still improve a partial record. The next refresh then reads every transcript from the
+    start (no saved positions yet, and the "nothing changed" shortcut is cleared) and fills the
+    completeness in for everything inside the window."""
+    if "completeness" not in [r[1] for r in con.execute("PRAGMA table_info(usage)")]:
+        con.execute("ALTER TABLE usage ADD COLUMN completeness INTEGER")
+    con.execute("DELETE FROM meta WHERE key='scanned_signature'")
+    con.commit()  # a later VACUUM cannot run inside an open transaction
 
 
 _IS_CHAT = "lower(trim(source))='chat'"
@@ -161,15 +191,47 @@ def refresh_lock(ddir: Path):
 
 
 def upsert_usage(con: sqlite3.Connection, records: list[dict]) -> int:
-    """Insert new records or replace existing ones with the same id. Returns rows new to the DB."""
+    """Insert new records or replace existing ones with the same id. Returns rows new to the DB.
+
+    A record is never replaced by a less complete one (a stale partial copy of a response, read
+    again from another file or after a restart); equal or better, or unknown, replaces it."""
     before = con.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
+    sets = ",".join(f"{c}=excluded.{c}" for c in COLUMNS if c != "id")
     sql = (
-        f"INSERT OR REPLACE INTO usage ({','.join(COLUMNS)}) "
-        f"VALUES ({','.join('?' * len(COLUMNS))})"
+        f"INSERT INTO usage ({','.join(COLUMNS)}) VALUES ({','.join('?' * len(COLUMNS))}) "
+        f"ON CONFLICT(id) DO UPDATE SET {sets} "
+        "WHERE usage.completeness IS NULL OR excluded.completeness IS NULL "
+        "OR excluded.completeness >= usage.completeness"
     )
     con.executemany(sql, [tuple(r.get(c) for c in COLUMNS) for r in records])
     con.commit()
     return con.execute("SELECT COUNT(*) FROM usage").fetchone()[0] - before
+
+
+def load_marks(con: sqlite3.Connection, root: str) -> dict[str, tuple]:
+    """{file: (file_id, size, mtime_ns, offset)} for the transcripts already read under root."""
+    return {p: (fid, size, mt, off) for p, fid, size, mt, off in con.execute(
+        "SELECT path, file_id, size, mtime_ns, offset FROM scanned_files WHERE root=?", (root,))}
+
+
+def save_marks(con: sqlite3.Connection, root: str, marks: dict[str, tuple]) -> None:
+    """Replace root's saved positions; files no longer listed (deleted, or out of the window) are forgotten."""
+    con.execute("DELETE FROM scanned_files WHERE root=?", (root,))
+    con.executemany("INSERT INTO scanned_files VALUES (?,?,?,?,?,?)",
+                    [(root, p, *m) for p, m in marks.items()])
+    con.commit()
+
+
+def load_labels(con: sqlite3.Connection) -> dict[str, str]:
+    return dict(con.execute("SELECT folder, label FROM project_labels").fetchall())
+
+
+def save_labels(con: sqlite3.Connection, labels: dict[str, str]) -> None:
+    """Remember newly found project labels, and relabel rows stored earlier under the folder name."""
+    for folder, label in labels.items():
+        con.execute("INSERT OR REPLACE INTO project_labels VALUES (?,?)", (folder, label))
+        con.execute("UPDATE usage SET project=? WHERE project=? AND source='claude_code'", (label, folder))
+    con.commit()
 
 
 def merge_db(con: sqlite3.Connection, other: Path) -> int:
@@ -177,11 +239,13 @@ def merge_db(con: sqlite3.Connection, other: Path) -> int:
     before = con.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
     con.execute("ATTACH DATABASE ? AS other", (str(other),))
     try:
-        cols = ",".join(COLUMNS)
+        theirs = [r[1] for r in con.execute("PRAGMA other.table_info(usage)")]
+        columns = [c for c in COLUMNS if c in theirs]  # a database from an older version has no completeness
+        cols = ",".join(columns)
         # The other computer may still hold chat titles: replace them while copying, so they are
         # never written here (not even into pages a later UPDATE would free).
         picks = ",".join(f"CASE WHEN {_IS_CHAT} THEN ? ELSE project END" if c == "project" else c
-                         for c in COLUMNS)
+                         for c in columns)
         con.execute(f"INSERT OR IGNORE INTO usage ({cols}) SELECT {picks} FROM other.usage", (CHAT_PROJECT_LABEL,))
         _neutralise_chat_titles(con)  # and anything already here, whatever its spelling of "chat"
         con.commit()

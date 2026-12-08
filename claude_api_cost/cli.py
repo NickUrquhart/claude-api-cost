@@ -125,8 +125,7 @@ def cmd_scan(args):
         if not path.is_dir():
             print(f"Skipping missing folder {path}")
             continue
-        recs, stats = claude_code.scan_dir(path, account, _windows(cfg)[1][-1][0].timestamp())
-        new = db.upsert_usage(con, recs)
+        recs, stats, new = claude_code.refresh_source(con, path, account, _windows(cfg)[1][-1][0].timestamp(), full=True)
         print(f"{path} [{account}]: {stats['files']} files, {len(recs)} API responses, {new} new"
               + (f", {stats['bad_lines']} unreadable lines skipped" if stats["bad_lines"] else ""))
     _prune(con, cfg)
@@ -345,7 +344,7 @@ def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
     signature = _scan_signature(sources, since)
     if changed or signature != db.get_meta(con, "scanned_signature"):
         for path, account in sources:
-            db.upsert_usage(con, claude_code.scan_dir(path, account, since)[0])
+            claude_code.refresh_source(con, path, account, since)
         db.set_meta(con, "scanned_signature", signature)
         changed = True
     try:  # housekeeping after an upgrade; never allowed to stop the report from refreshing

@@ -18,13 +18,19 @@ counted as a bad line and skipped; it never stops the scan. Only token counts ar
 in memory: each line is reduced to its rows as soon as it is read, so no message text
 is held while the rest of the files are read.
 
-Why every scan still re-reads the files from the start rather than resuming at a saved
-offset: a response's lines can be spread over several files (subagents, resumed
-sessions) and an early partial line is superseded by a later one, so choosing the best
-line per response needs all of them. Resuming would need each response's rank stored
-with its row and the database to refuse lower-ranked replacements, and offsets that
-survive truncation and rewritten files. The refresh only rescans when the files in the
-window changed, so that is not done.
+How a refresh avoids re-reading everything every minute: each transcript's position is saved
+(db.scanned_files: file identity, size, modification time and the byte offset of the first line
+not yet fully read), so only appended bytes are read. A response's lines can be spread over
+several files (subagents, resumed sessions) and an early partial line is superseded by a later
+one, so each stored row carries the rank of the line it came from (`completeness`) and the
+database refuses a replacement of lower rank, within a read and across reads. That is what
+lets a late partial copy in one file never overwrite the complete line another file gave
+earlier. A file is read again from its start whenever it was not plainly appended to (replaced,
+truncated, touched without growing, or its offset no longer follows a line break), which is
+safe because every row is keyed by its response. The offset never moves past a line still
+being written. A full scan (the `scan` command, the first run after an upgrade) ignores the
+saved positions and starts them afresh. Only names, sizes, times and offsets are saved, never
+anything from inside the files.
 """
 
 from __future__ import annotations
@@ -34,7 +40,9 @@ import math
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
+from . import db
 from .timeutil import norm_ts
 
 SKIP_MODELS = {"<synthetic>"}
@@ -127,6 +135,12 @@ def _completeness(d: dict) -> tuple[bool, int]:
     return bool(its), sum(_count(x.get("output_tokens")) for x in (its or [u]))
 
 
+def _rank(d: dict) -> int:
+    """_completeness as one integer, so the database can compare it (output is capped well above MAX_TOKENS)."""
+    iterations, output = _completeness(d)
+    return (int(iterations) << 41) | min(output, (1 << 40) - 1)
+
+
 def _records_from_entry(d: dict, key: str) -> list[dict]:
     """The rows for one response: token counts only (the account and project are added later)."""
     msg = d["message"]
@@ -168,7 +182,7 @@ def _pretty_path(path: str) -> str:
     return path
 
 
-def _parse_line(d, pdir: str, labels: dict) -> tuple[str, tuple, list[dict]] | None:
+def _parse_line(d, pdir: str, labels: dict) -> tuple[str, int, list[dict]] | None:
     """(response key, rank, rows) for a billable assistant line; None if it is not one.
 
     Only token counts leave this function: the line itself, message text included, is dropped."""
@@ -177,8 +191,10 @@ def _parse_line(d, pdir: str, labels: dict) -> tuple[str, tuple, list[dict]] | N
     key = _response_key(d)
     if key is None:
         return None
-    rank = _completeness(d)
+    rank = _rank(d)
     rows = _records_from_entry(d, key)
+    for r in rows:
+        r["completeness"] = rank
     cwd = d.get("cwd")
     if pdir not in labels and isinstance(cwd, str) and _encode_path(cwd) == pdir:
         labels[pdir] = _pretty_path(cwd)
@@ -186,14 +202,14 @@ def _parse_line(d, pdir: str, labels: dict) -> tuple[str, tuple, list[dict]] | N
 
 
 def transcript_files(root: Path, since: float | None = None):
-    """Transcript files under root, skipping those last modified before `since` (a POSIX time)."""
+    """(file, stat) for transcripts under root, skipping those last modified before `since` (a POSIX time)."""
     for f in sorted(root.rglob("*.jsonl")):
         try:
             st = f.stat()
         except OSError:  # e.g. a broken symlink
             continue
         if f.is_file() and (since is None or st.st_mtime >= since):
-            yield f, st.st_mtime
+            yield f, st
 
 
 def transcript_signature(root: Path, since: float | None = None) -> tuple[int, int, float]:
@@ -203,55 +219,119 @@ def transcript_signature(root: Path, since: float | None = None) -> tuple[int, i
     count or size catches those."""
     count = size = 0
     newest = 0.0
-    for f, mtime in transcript_files(root, since):
-        try:
-            size += f.stat().st_size
-        except OSError:
-            continue
+    for _f, st in transcript_files(root, since):
         count += 1
-        newest = max(newest, mtime)
+        size += st.st_size
+        newest = max(newest, st.st_mtime)
     return count, size, newest
 
 
-def scan_dir(root: Path, account: str, since: float | None = None) -> tuple[list[dict], dict]:
-    """Return (records, stats). Records are de-duplicated within this scan.
+class Mark(NamedTuple):
+    """What was seen of a transcript when it was last read."""
+    file_id: str   # device:inode
+    size: int
+    mtime_ns: int
+    offset: int    # start of the first line not yet fully read
 
-    Files last modified before `since` can only hold older usage, so they are not read.
+
+def _file_id(st: os.stat_result) -> str:
+    return f"{st.st_dev}:{st.st_ino}"  # text: a Windows file index can exceed SQLite's integers
+
+
+def _resume_at(mark: Mark | None, st: os.stat_result) -> int:
+    """Where to continue reading a file seen before; 0 unless it was plainly appended to.
+
+    Same file, strictly larger, not older: appended. Anything else (replaced, truncated, rewritten
+    or merely touched at the same size) is read again from the start. That costs a re-read, never
+    a wrong answer, because every row is keyed by its response."""
+    if mark is None or mark.file_id != _file_id(st):
+        return 0
+    if st.st_size <= mark.size or st.st_size < mark.offset or st.st_mtime_ns < mark.mtime_ns:
+        return 0
+    return mark.offset
+
+
+def _read_file(f: Path, mark: Mark | None, pdir: str, labels: dict, best: dict, stats: dict) -> Mark | None:
+    """Read the unread part of one transcript into `best`; the Mark to save, or None if unreadable."""
+    try:
+        with f.open("rb") as fh:
+            st = os.fstat(fh.fileno())  # the open file's own identity: it cannot be swapped under us
+            pos = _resume_at(mark, st)
+            if pos:  # a saved offset always follows a line break; if not, the file is not what we left
+                fh.seek(pos - 1)
+                if fh.read(1) != b"\n":
+                    pos = 0
+            fh.seek(pos)
+            for raw in fh:
+                stats["bytes_read"] += len(raw)
+                if raw.endswith(b"\n"):
+                    pos += len(raw)  # a line still being written is read again next time, from its start
+                if b'"usage"' not in raw:
+                    continue
+                try:
+                    parsed = _parse_line(json.loads(raw.decode("utf-8", errors="replace")), pdir, labels)
+                except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                    stats["bad_lines"] += 1  # a line still being written, or not a usage record
+                    continue
+                if parsed is None:
+                    continue
+                key, rank, rows = parsed
+                if key not in best or rank >= best[key][0]:
+                    best[key] = (rank, rows, pdir)
+    except OSError:  # the file vanished or became unreadable: its position is not advanced
+        return None
+    return Mark(_file_id(st), st.st_size, st.st_mtime_ns, pos)
+
+
+def scan_incremental(root: Path, account: str, since: float | None, known: dict, labels: dict):
+    """Return (records, stats, marks): what is new in the transcripts since the saved positions.
+
+    `known` maps each file (relative to root) to its Mark, `labels` maps project folders to the
+    working directory they were named after (updated here with any found). `marks` is the new
+    state for every file in the window. Records are de-duplicated within this read; the database
+    keeps the best across reads. Files last modified before `since` can only hold older usage,
+    so they are not read.
     """
     best: dict[str, tuple] = {}     # response key -> (rank, rows, project folder)
-    labels: dict[str, str] = {}     # project folder -> the working directory it was named after
-    stats = {"files": 0, "bad_lines": 0, "oldest": None}
-    for f, _mtime in transcript_files(root, since):
+    stats = {"files": 0, "bad_lines": 0, "oldest": None, "bytes_read": 0}
+    marks: dict[str, Mark] = {}
+    for f, st in transcript_files(root, since):
         stats["files"] += 1
-        parts = f.relative_to(root).parts
-        pdir = parts[0] if len(parts) > 1 else root.name
-        try:
-            fh = f.open(encoding="utf-8", errors="replace")
-        except OSError:
+        rel = f.relative_to(root)
+        pdir = rel.parts[0] if len(rel.parts) > 1 else root.name
+        mark = known.get(rel.as_posix())
+        if mark and (mark.file_id, mark.size, mark.mtime_ns) == (_file_id(st), st.st_size, st.st_mtime_ns):
+            marks[rel.as_posix()] = mark  # untouched since last time
             continue
-        with fh:
-            try:
-                for line in fh:
-                    line = line.strip()
-                    if not line or '"usage"' not in line:
-                        continue
-                    try:
-                        parsed = _parse_line(json.loads(line), pdir, labels)
-                    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
-                        stats["bad_lines"] += 1  # a line still being written, or not a usage record
-                        continue
-                    if parsed is None:
-                        continue
-                    key, rank, rows = parsed
-                    if key not in best or rank >= best[key][0]:
-                        best[key] = (rank, rows, pdir)
-            except OSError:  # the file vanished or became unreadable part-way through
-                continue
+        mark = _read_file(f, mark, pdir, labels, best, stats)
+        if mark:
+            marks[rel.as_posix()] = mark
     records = []
-    for _rank, rows, pdir in best.values():
+    for _rank_, rows, pdir in best.values():
         for r in rows:
             r["account"], r["project"] = account, labels.get(pdir, pdir)
         records += rows
     if records:
         stats["oldest"] = min(r["ts"] for r in records)
+    return records, stats, marks
+
+
+def scan_dir(root: Path, account: str, since: float | None = None) -> tuple[list[dict], dict]:
+    """Return (records, stats) from reading every transcript in the window from its start."""
+    records, stats, _marks = scan_incremental(root, account, since, {}, {})
     return records, stats
+
+
+def refresh_source(con, root: Path, account: str, since: float | None, full: bool = False):
+    """Bring the database up to date with one transcript folder. Returns (records, stats, new rows).
+
+    Reads only what was appended since the saved positions; `full` ignores them and reads
+    everything in the window (the positions are then saved afresh)."""
+    known = {} if full else {p: Mark(*m) for p, m in db.load_marks(con, str(root)).items()}
+    labels = db.load_labels(con)
+    found = dict(labels)
+    records, stats, marks = scan_incremental(root, account, since, known, found)
+    new = db.upsert_usage(con, records)
+    db.save_labels(con, {k: v for k, v in found.items() if labels.get(k) != v})
+    db.save_marks(con, str(root), marks)  # last: a crash before this just repeats a harmless read
+    return records, stats, new
