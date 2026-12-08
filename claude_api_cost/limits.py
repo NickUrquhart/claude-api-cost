@@ -137,13 +137,19 @@ def _paint(text: str, used: float, colour: bool) -> str:
     return f"\033[{ANSI[band(used)]}m{text}\033[0m" if colour else text
 
 
+def _plain(text, limit: int = 40) -> str:
+    """Text from a file or Claude Code, safe to print in a terminal: no control characters
+    (escape sequences could restyle or rewrite the user's terminal), and not too long."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(text))[:limit]
+
+
 def status_text(session: dict, ddir: Path, now: float | None = None, colour: bool = True) -> str:
     """The line Claude Code shows under the prompt."""
     now = time.time() if now is None else now
     parts = []
     model = (session.get("model") or {}).get("display_name") if isinstance(session.get("model"), dict) else None
     if model:
-        parts.append(re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(model))[:40])  # no terminal escape codes
+        parts.append(_plain(model))  # no terminal escape codes
     ctx = (session.get("context_window") or {}).get("used_percentage") if isinstance(
         session.get("context_window"), dict) else None
     if isinstance(ctx, (int, float)) and not isinstance(ctx, bool) and math.isfinite(ctx):
@@ -165,7 +171,7 @@ def status_text(session: dict, ddir: Path, now: float | None = None, colour: boo
         price = s.get("plan_usd")
         so_far = s["ratio_so_far"] if "ratio_so_far" in s else (s["cost"] / price if price else None)
         if so_far:
-            cost += f" ({fmt_times(so_far)} {s.get('plan') or 'plan'})"
+            cost += f" ({fmt_times(so_far)} {_plain(s.get('plan') or 'plan')})"
         parts.append(cost)
     except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
         pass

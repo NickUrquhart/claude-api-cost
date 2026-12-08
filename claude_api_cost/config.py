@@ -133,6 +133,8 @@ def _check_text(cfg: dict, path: Path, key: str, nullable: bool = False) -> None
     value = (cfg[parent] if parent else cfg).get(leaf)
     if not (value is None and nullable) and not (isinstance(value, str) and value.strip()):
         raise ConfigError(f'{path}: "{key}" must be some text, not {json.dumps(value)}')
+    if isinstance(value, str) and any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in value):
+        raise ConfigError(f'{path}: "{key}" must not contain control characters')
 
 
 def validate(cfg: dict, path: Path) -> dict:

@@ -432,3 +432,51 @@ def test_data_dir_permissions_only_change_for_our_own_folder(tmp_path, capsys):
     assert ours.stat().st_mode & 0o777 == 0o700                         # a folder holding only our files is private
     cli.main(["--data-dir", str(tmp_path / "new"), "prices"])
     assert (tmp_path / "new").stat().st_mode & 0o777 == 0o700           # a folder we create is private
+
+
+# ------------------------------------------------------------------ security review follow-ups
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_data_dir_other_users_can_write_to_is_refused(tmp_path, capsys):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "notes.txt").write_text("someone else's")
+    shared.chmod(0o777)
+    assert cli.main(["--data-dir", str(shared), "prices"]) != 0
+    assert "other users" in capsys.readouterr().err
+    assert not (shared / "usage.sqlite").exists()                     # nothing written there
+    shared.chmod(0o755)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_the_default_data_dir_is_always_private(tmp_path, monkeypatch):
+    home = tmp_path / "default"
+    home.mkdir()
+    (home / "something-else.txt").write_text("x")                     # not only our files
+    home.chmod(0o755)
+    monkeypatch.setattr(config, "data_dir", lambda: home)
+    cli.main(["prices"])
+    assert home.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links")
+def test_write_atomic_never_follows_a_planted_link(tmp_path):
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("untouched")
+    (tmp_path / f".report.html.{os.getpid()}.tmp").symlink_to(target)  # planted where the temp file goes
+    dashboard.write_atomic(tmp_path / "report.html", "<p>new</p>")
+    assert target.read_text() == "untouched"
+    assert (tmp_path / "report.html").read_text() == "<p>new</p>"
+    assert not (tmp_path / "report.html").is_symlink()
+
+
+def test_status_line_strips_control_characters_from_the_plan_name(tmp_path):
+    (tmp_path / "summary.json").write_text(json.dumps(
+        {"cost": 6.0, "plan": "Pro\x1b]0;owned\x07\x1b[2J", "plan_usd": 20, "ratio_so_far": 0.3}))
+    line = limits.status_text({}, tmp_path, colour=False)
+    assert "\x1b" not in line and "\x07" not in line and "(0.3× Pro]0;owned[2J)" in line
+
+
+def test_config_text_settings_refuse_control_characters(tmp_path):
+    cfg = config.DEFAULT_CONFIG | {"subscription": {"plan": "Pro\x1b[2J", "usd_per_month": 20}}
+    assert "control characters" in _config_error(tmp_path, cfg)

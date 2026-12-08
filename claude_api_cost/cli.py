@@ -47,9 +47,12 @@ def _ctx(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     existed = ddir.exists()
     ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if not existed or _is_ours(ddir):
+    if not existed or not args.data_dir or _is_ours(ddir):
         os.chmod(ddir, 0o700)  # usage data is private: owner only
-    # (a folder we did not create and that holds other files, e.g. --data-dir ~/Documents, keeps its permissions)
+    elif os.name != "nt" and ddir.stat().st_mode & 0o022:
+        # Someone else's folder (e.g. --data-dir ~/Documents) keeps its permissions, but not one that
+        # other users can write to: they could swap the files this tool writes there.
+        raise ValueError(f"{ddir} can be changed by other users: choose a private folder for --data-dir")
     cfg = config.load_config(ddir)
     con = db.connect(ddir / "usage.sqlite")
     _OPEN.append(con)
