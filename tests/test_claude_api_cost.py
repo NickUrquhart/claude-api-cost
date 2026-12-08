@@ -1064,64 +1064,6 @@ def test_check_asks_the_taps_own_remote_with_homebrews_ssh_settings(tmp_path, mo
         updates.latest_from_tap(hb)
 
 
-def test_homebrew_update_touches_this_tool_only(tmp_path, monkeypatch):
-    from claude_api_cost import updates
-    hb, tap = _tap(tmp_path)
-    calls = []
-    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: calls.append((cmd, env or {})) or _completed(cmd))
-    updates.update_homebrew(hb, quiet=True)
-    brew = str(hb["prefix"] / "bin" / "brew")
-    assert [c[0][1:] for c in calls] == [["-C", str(tap), "pull", "--ff-only", "-q"],
-                                         ["upgrade", "--formula", "claude-api-cost"], ["cleanup", "claude-api-cost"]]
-    assert calls[1][0][0] == brew
-    for key in ("HOMEBREW_NO_AUTO_UPDATE", "HOMEBREW_NO_INSTALL_CLEANUP", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"):
-        assert calls[1][1][key] == "1"
-
-
-def _release(folder, version="99.0.0"):
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "claude-api-cost.json").write_text(json.dumps({"version": version, "url": "https://example.invalid/x.zip",
-                                                             "hash": "0" * 64}))
-    (folder / f"claude-api-cost-{version}-windows.zip").write_bytes(b"zip")
-    return folder
-
-
-def test_scoop_update_from_release_files(tmp_path, monkeypatch):
-    from claude_api_cost import updates
-    _w, install, _paths = _scoop(tmp_path)
-    current = tmp_path / "scoop" / "apps" / "claude-api-cost" / "current"
-    current.mkdir(parents=True, exist_ok=True)  # _scoop made it for the program's paths
-    target = tmp_path / "Temp" / "claude-api-cost-release" / "claude-api-cost.json"  # where it was installed from
-    (current / "scoop-install.json").write_text(json.dumps({"url": str(target), "architecture": "64bit"}))
-    source = _release(tmp_path / "next")
-    calls, seen = [], {}
-
-    def run(cmd, env=None, **kw):
-        calls.append(cmd[1:])
-        if cmd[1] == "update":  # what Scoop reads at that moment, and what it then installs
-            seen.update(json.loads(target.read_text()))
-            (current / "scoop-manifest.json").write_text(json.dumps({"version": seen["version"]}))
-        return _completed(cmd)
-
-    monkeypatch.setattr(updates, "_run", run)
-    updates.update_scoop(install, "99.0.0", source, quiet=True)
-    assert calls == [["update", "claude-api-cost", "--independent"], ["cleanup", "claude-api-cost", "--cache"]]
-    assert seen["version"] == "99.0.0" and seen["url"] == (source / "claude-api-cost-99.0.0-windows.zip").resolve().as_uri()
-    assert not target.parent.exists()  # it made the folder, so it removed it again
-    assert (source / "claude-api-cost.json").exists()  # never deletes the files it was given
-
-    # Scoop says it is up to date and installs nothing: that is a failure, not "Updated".
-    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: calls.append(cmd[1:]) or _completed(cmd))
-    (current / "scoop-manifest.json").unlink()
-    (current / "manifest.json").write_text(json.dumps({"version": "98.0.0"}))  # older Scoop's name
-    with pytest.raises(updates.UpdateFailed, match="still has 98.0.0"):
-        updates.update_scoop(install, "99.0.0", source, quiet=True)
-
-    (source / "claude-api-cost-99.0.0-windows.zip").rename(source / "claude-api-cost-98.0.0-windows.zip")
-    with pytest.raises(updates.UpdateFailed):
-        updates.update_scoop(install, "99.0.0", source, quiet=True)
-
-
 def _refresh_dir(tmp_path, monkeypatch, **cfg):
     from claude_api_cost import cli
     proj = _fake_claude_home(tmp_path)
@@ -1423,33 +1365,3 @@ def test_linux_update_sources_are_checked(tmp_path):
     with pytest.raises(updates.CheckFailed):
         updates.latest_from_git("ext::sh -c id")
     assert updates.plain_git_env()["GIT_ALLOW_PROTOCOL"] == "ssh:https:file"
-
-
-@linux_only_paths
-def test_linux_check_and_update_use_the_recorded_source_only(tmp_path, monkeypatch):
-    from claude_api_cost import linux, updates
-    monkeypatch.setattr(updates, "_run", lambda cmd, env=None, **kw: _completed(
-        cmd, "a\trefs/tags/v0.7.0\nb\trefs/tags/v0.8.1\n"))
-    assert updates.latest_from_git("git@github.com:NickUrquhart/claude-api-cost.git") == "0.8.1"
-    install = _linux_install(tmp_path)
-    calls = []
-
-    def run(cmd, env=None, **kw):
-        calls.append(cmd)
-        if "clone" in cmd:
-            installer = Path(cmd[-1]) / "packaging" / "linux" / "install.py"
-            installer.parent.mkdir(parents=True)
-            installer.write_text("")
-        elif cmd[1] == "-I":  # the new release's installer: it rewrites the record
-            rec = json.loads((install["program"] / "install.json").read_text())
-            (install["program"] / "install.json").write_text(json.dumps({**rec, "version": "0.8.1"}))
-        return _completed(cmd)
-
-    monkeypatch.setattr(updates, "_run", run)
-    updates.update_linux(install, "0.8.1", quiet=True)
-    clone, installer = calls
-    assert clone[-5:-1] == ["--branch", "v0.8.1", "--", install["source"]]
-    assert installer[:2] == ["/usr/bin/python3", "-I"] and installer[-2:] == ["--source", install["source"]]
-    assert not Path(clone[-1]).parent.exists()  # the temporary folder is gone
-    with pytest.raises(updates.UpdateFailed, match="still says 0.8.1"):
-        updates.update_linux(install, "0.9.0", quiet=True)

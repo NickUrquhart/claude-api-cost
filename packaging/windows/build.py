@@ -3,7 +3,8 @@
     python packaging/windows/build.py --tray-x64 X.exe --tray-arm64 A.exe --out dist [--url URL]
 
 The zip holds the Python program, the tray program for both processor types, and the
-two small launchers. It is reproducible: same inputs, same bytes, same hash.
+two small launchers. The zip is reproducible (same inputs, same bytes, same hash) given the same
+Rust toolchain, which tray/rust-toolchain.toml pins.
 """
 
 from __future__ import annotations
@@ -18,7 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-REPO = "https://github.com/NickUrquhart/claude-api-cost"
+sys.path.insert(0, str(ROOT))
+# The manifest template is shared with the updater, which rebuilds the manifest from it rather
+# than trusting the one in a release.
+from claude_api_cost.scoop_manifest import OWN_UNINSTALL_ENV, REPO, manifest  # noqa: E402,F401
 
 
 def version() -> str:
@@ -51,45 +55,6 @@ def build_zip(dest: Path, tray_x64: Path, tray_arm64: Path) -> str:
                     data = data.replace(b"\n", b"\r\n")  # cmd.exe wants CRLF
             z.writestr(info, data)
     return hashlib.sha256(dest.read_bytes()).hexdigest()
-
-
-# Scoop also runs `uninstaller` when it updates an app (for the old version). Only a real
-# uninstall (scoop uninstall, or removing Scoop itself) cleans up straight away: that is when
-# one of Scoop's own uninstall scripts, under Scoop's own folder, is running. After an update
-# nothing is touched. If this check ever misses, the background job's own self-cleaning still
-# removes everything within about 10 minutes. When `claude-api-cost uninstall` itself runs
-# `scoop uninstall`, it has already done the clean-up it was asked for (perhaps keeping the
-# data folder), so the hook stands back: uninstall.OWN_UNINSTALL_ENV is set.
-OWN_UNINSTALL_ENV = "CLAUDE_API_COST_OWN_UNINSTALL"
-UNINSTALLER = [
-    "$scoopScripts = @(Get-PSCallStack | ForEach-Object ScriptName | Where-Object {",
-    "    $_ -and $scoopdir -and $_.StartsWith(\"$scoopdir\\\", [StringComparison]::OrdinalIgnoreCase) })",
-    f"if (-not $env:{OWN_UNINSTALL_ENV} -and",
-    "    $scoopScripts -match '\\\\(libexec\\\\scoop-uninstall|bin\\\\uninstall)\\.ps1$') {",
-    "    $py = Join-Path (appdir 'python' $global) 'current\\python.exe'",
-    "    if (Test-Path $py) { & $py -I \"$dir\\run.py\" uninstall --yes --keep-program }",
-    "}",
-]
-
-
-def manifest(ver: str, url: str, sha256: str) -> dict:
-    return {
-        "version": ver,
-        "description": "What your Claude usage would cost at Anthropic API prices: a live report, "
-                       "a sandboxed tray icon and a Claude Code status line.",
-        "homepage": REPO,
-        "license": "MIT",
-        "depends": "main/python",
-        "url": url,
-        "hash": sha256,
-        "bin": "claude-api-cost.cmd",
-        "uninstaller": {"script": UNINSTALLER},
-        "notes": [
-            "Start it (live report, tray icon, Claude Code status line):  claude-api-cost start",
-            "Open the live report:  claude-api-cost open",
-            "Remove everything (job, tray, data, program, bucket):  claude-api-cost uninstall",
-        ],
-    }
 
 
 def main() -> int:

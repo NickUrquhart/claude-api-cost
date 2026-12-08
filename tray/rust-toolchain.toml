@@ -1,0 +1,8 @@
+# The Rust toolchain the release is built with. packaging/windows/build.py's "same inputs, same
+# bytes, same hash" depends on the compiler being the same one every time, so it is pinned here
+# (rustup reads this file for anything run inside tray/). Raise it deliberately, in a commit of
+# its own; the matching Cargo.lock keeps the dependencies fixed.
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]

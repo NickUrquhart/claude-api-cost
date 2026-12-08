@@ -8,11 +8,18 @@ Only this tool's own repository is asked, and only with access the computer alre
 Nothing is stored apart from the answer (a version number). No token or key is ever read,
 copied or printed by this module.
 
+What an update trusts ("updates": "auto" included): whoever can push to this repository's main
+branch and publish its releases, no more. A release is installed only if its tag's commit is on
+main, and (Windows) the manifest is rebuilt here from the running program's own template, taking
+only the version and the zip's SHA-256 from the release. Signed tags are not checked yet:
+`verify_release` is the one place to add that.
+
 Installing an update touches this tool only: its tap or bucket, and its own formula or app.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -24,7 +31,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__, config
+from . import __version__, config, scoop_manifest, sources
 
 REPO = "NickUrquhart/claude-api-cost"
 FORMULA = config.APP
@@ -63,8 +70,24 @@ def _run(cmd: list[str], env: dict | None = None, timeout: int = TIMEOUT, quiet:
 
 
 def _last_line(r) -> str:
-    text = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
+    """The end of a program's output, for a message that is stored or printed: git can echo the
+    address it was given, so any credential in it is hidden first."""
+    text = sources.redact(((r.stderr or "") + "\n" + (r.stdout or "")).strip())
     return text.splitlines()[-1][:200] if text else f"exit code {r.returncode}"
+
+
+def _why(exc: BaseException) -> str:
+    """Why a program couldn't run or finish, without its command line (which may hold an address)."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        cmd = exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else exc.cmd
+        return f"{Path(str(cmd)).name} timed out after {exc.timeout:g} seconds"
+    return sources.redact(str(exc))[:200]
+
+
+def _check_version(version: str) -> None:
+    """Versions go into branch names and command lines: only plain X.Y.Z."""
+    if not isinstance(version, str) or not scoop_manifest.VERSION.fullmatch(version):
+        raise UpdateFailed(f"{str(version)[:30]!r} isn't a version number")
 
 
 # ------------------------------------------------------------------ macOS (Homebrew)
@@ -132,7 +155,7 @@ def latest_from_tap(hb: dict) -> str:
     try:
         r = _run([_git(), "-C", str(tap), "ls-remote", "--tags", "--refs", "--", "origin"], env=git_env(hb["prefix"]))
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CheckFailed(f"git: {exc}") from None
+        raise CheckFailed(f"git: {_why(exc)}") from None
     if r.returncode != 0:
         raise CheckFailed(f"git ls-remote: {_last_line(r)}")
     found = newest(line.rsplit("refs/tags/", 1)[-1] for line in r.stdout.splitlines() if "refs/tags/" in line)
@@ -141,7 +164,59 @@ def latest_from_tap(hb: dict) -> str:
     return found
 
 
-def update_homebrew(hb: dict, quiet: bool) -> None:
+FORMULA_FILE = "Formula/claude-api-cost.rb"
+_PIN = {"tag": re.compile(r'^\s*tag:\s*"v(\d{1,4}\.\d{1,4}\.\d{1,4})"', re.M),
+        "revision": re.compile(r'^\s*revision:\s*"([0-9a-f]{40})"', re.M)}
+
+
+def brew_env(prefix: Path) -> dict:
+    """What `brew upgrade` runs with. It clones the formula's tag over SSH, so the same rules as the
+    tap pull apply: never prompt (a passphrase or a new host key would otherwise stall the
+    background job until INSTALL_TIMEOUT), and use Homebrew's SSH settings. Homebrew leaves
+    GIT_SSH_COMMAND and GIT_TERMINAL_PROMPT alone when they are set."""
+    env = {k: v for k, v in git_env(prefix).items() if k != "GIT_ALLOW_PROTOCOL"}  # brew also fetches over https
+    for ask in ("SSH_ASKPASS", "GIT_ASKPASS"):
+        env.pop(ask, None)
+    cfg = brew_ssh_config(prefix)
+    if cfg:
+        env["HOMEBREW_SSH_CONFIG_PATH"] = cfg
+    env.update({"HOMEBREW_NO_AUTO_UPDATE": "1",                   # don't update other taps
+                "HOMEBREW_NO_INSTALL_CLEANUP": "1",               # don't clean up other formulae
+                "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",    # don't upgrade anything that depends on it
+                "HOMEBREW_NO_ENV_HINTS": "1"})
+    return env
+
+
+def verify_formula(tap: Path, version: str, env: dict) -> str:
+    """Before `brew upgrade` builds from the tap: its formula must pin the tag of `version`, and the
+    commit it pins must be on main (the tap was just pulled fast-forward only). Returns that commit."""
+    try:
+        text = (tap / FORMULA_FILE).read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise UpdateFailed(f"the tap's formula can't be read: {_why(exc)}") from None
+    tag, rev = _PIN["tag"].search(text), _PIN["revision"].search(text)
+    if not tag or not rev:
+        raise UpdateFailed("the tap's formula doesn't pin a release tag and commit")
+    if tag[1] != version:
+        raise UpdateFailed(f"the tap's formula pins v{tag[1]}, not v{version}")
+    verify_release(lambda *a: _run([_git(), "-C", str(tap), *a], env=env), rev[1], f"{FORMULA_FILE} of the tap")
+    return rev[1]
+
+
+def verify_release(git, commit: str, what: str) -> None:
+    """Refuse a release whose commit isn't on main. `git(*args)` runs git in a copy that has main
+    as origin/main. Signed tags would be checked here too, once there is a key to check them with."""
+    try:
+        r = git("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpdateFailed(f"checking {what} against main: {_why(exc)}") from None
+    if r.returncode == 1:
+        raise UpdateFailed(f"{what} pins commit {commit[:12]}, which isn't on main: not installing it")
+    if r.returncode != 0:
+        raise UpdateFailed(f"couldn't check {what} against main: {_last_line(r)}")
+
+
+def update_homebrew(hb: dict, quiet: bool, version: str) -> None:
     """Pull this tap only, then upgrade this formula only, and clean up only its old version."""
     tap = tap_dir(hb)
     if tap is None:
@@ -150,11 +225,8 @@ def update_homebrew(hb: dict, quiet: bool) -> None:
     r = _run([_git(), "-C", str(tap), "pull", "--ff-only", "-q"], env=git_env(prefix), quiet=quiet)
     if r.returncode != 0:
         raise UpdateFailed(f"git pull of the tap: {_last_line(r)}")
-    env = {**os.environ,
-           "HOMEBREW_NO_AUTO_UPDATE": "1",                   # don't update other taps
-           "HOMEBREW_NO_INSTALL_CLEANUP": "1",               # don't clean up other formulae
-           "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",    # don't upgrade anything that depends on it
-           "HOMEBREW_NO_ENV_HINTS": "1"}
+    verify_formula(tap, version, git_env(prefix))
+    env = brew_env(prefix)
     brew = str(prefix / "bin" / "brew")
     r = _run([brew, "upgrade", "--formula", FORMULA], env=env, timeout=INSTALL_TIMEOUT, quiet=quiet)
     if r.returncode != 0:
@@ -180,13 +252,22 @@ def latest_from_gh(gh: str) -> str:
     try:
         r = _run([gh, "release", "view", "--repo", REPO, "--json", "tagName", "--jq", ".tagName"], env=gh_env())
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CheckFailed(f"gh: {exc}") from None
+        raise CheckFailed(f"gh: {_why(exc)}") from None
     if r.returncode != 0:
         raise CheckFailed(f"gh release view: {_last_line(r)}")
     found = newest([r.stdout.strip()])
     if not found:
         raise CheckFailed("gh gave no release version")
     return found
+
+
+def private_repo_hint() -> str:
+    """Why GitHub's public API can't answer, and what to do instead, for this platform."""
+    if sys.platform == "win32":
+        return "the repository is private: install gh (scoop install gh) and sign in with it (gh auth login), then try again"
+    return ("the repository is private, so there is nothing to ask without the way this copy was installed: "
+            "update it the way you installed it (Homebrew: brew upgrade claude-api-cost; Linux: run "
+            "packaging/linux/install.py from a fresh clone; pip: git pull, then pip install .)")
 
 
 def latest_from_api() -> str:
@@ -197,10 +278,9 @@ def latest_from_api() -> str:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             tag = json.loads(resp.read(65536)).get("tag_name")
     except urllib.error.HTTPError as exc:
-        raise CheckFailed("the repository is private: sign in with gh, or install with Homebrew"
-                          if exc.code == 404 else f"GitHub: HTTP {exc.code}") from None
-    except (OSError, ValueError, AttributeError) as exc:
-        raise CheckFailed(f"GitHub: {exc}") from None
+        raise CheckFailed(private_repo_hint() if exc.code == 404 else f"GitHub: HTTP {exc.code}") from None
+    except (OSError, ValueError, AttributeError, http.client.HTTPException) as exc:  # a dropped connection too
+        raise CheckFailed(f"GitHub: {_why(exc)}") from None
     found = newest([tag]) if isinstance(tag, str) else None
     if not found:
         raise CheckFailed("GitHub gave no release version")
@@ -239,23 +319,54 @@ def _local_manifest(info: dict) -> Path | None:
     return p
 
 
-def _release_files(folder: Path) -> tuple[Path, Path]:
+def _release_files(folder: Path, version: str | None = None) -> tuple[Path, Path]:
     manifest = folder / f"{FORMULA}.json"
-    zips = sorted(folder.glob(f"{FORMULA}-*-windows.zip"))
-    if not manifest.is_file() or len(zips) != 1:
+    zips = [folder / f"{FORMULA}-{version}-windows.zip"] if version else sorted(folder.glob(f"{FORMULA}-*-windows.zip"))
+    if not manifest.is_file() or len(zips) != 1 or not zips[0].is_file() or zips[0].is_symlink():
         raise UpdateFailed(f"expected {FORMULA}.json and one {FORMULA}-<version>-windows.zip in {folder}")
     return manifest, zips[0]
+
+
+def verify_tag_with_gh(gh: str, version: str) -> str:
+    """The release tag's commit, if it is on main (asked of GitHub with gh, nothing is downloaded)."""
+    def api(path: str) -> str:
+        try:
+            r = _run([gh, "api", path, "--jq", ".sha" if "/commits/" in path else ".status"], env=gh_env())
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise UpdateFailed(f"gh api: {_why(exc)}") from None
+        if r.returncode != 0:
+            raise UpdateFailed(f"gh api: {_last_line(r)}")
+        return (r.stdout or "").strip()
+    sha = api(f"repos/{REPO}/commits/v{version}")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise UpdateFailed(f"GitHub gave no commit for v{version}")
+    # Comparing main with the tag's commit: "behind" or "identical" mean that commit is on main.
+    status = api(f"repos/{REPO}/compare/main...{sha}?per_page=1")
+    if status not in ("behind", "identical"):
+        raise UpdateFailed(f"release v{version} is at commit {sha[:12]}, which isn't on main: not installing it")
+    return sha
+
+
+def release_manifest(work: Path, version: str) -> tuple[dict, Path]:
+    """The manifest to install from a folder holding a release's two files. Nothing in the release's
+    own manifest is used except its version and the zip's hash, both checked (scoop_manifest)."""
+    manifest, zip_ = _release_files(work, version)
+    try:
+        return scoop_manifest.from_release(json.loads(manifest.read_text(encoding="utf-8")), version, zip_), zip_
+    except (OSError, ValueError) as exc:  # includes bad JSON
+        raise UpdateFailed(f"the release files can't be used: {_why(exc)}") from None
 
 
 def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) -> None:
     """Update this app only, and clean up only its old version and cached download.
 
     Installed from a manifest on disk (the private-repository way): get the release's two files
-    (from `source`, or downloaded with gh into a temporary folder), write the new manifest where
-    Scoop remembers the old one, pointing at the zip, and `scoop update`. Installed from a
-    bucket: pull that bucket only, then `scoop update`.
+    (from `source`, or downloaded with gh into a temporary folder, after checking the tag is on
+    main), write a manifest made here where Scoop remembers the old one, pointing at the zip, and
+    `scoop update`. Installed from a bucket: pull that bucket only, then `scoop update`.
     """
     import tempfile
+    _check_version(version)
     root = Path(install["root"])
     scoop = str(root / "shims" / "scoop.cmd")
     info = scoop_info(install)
@@ -269,25 +380,23 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
             folder = (buckets / bucket).resolve() if bucket else None
             if folder and bucket not in ("main", "extras", "versions") and folder.parent == buckets \
                     and (folder / ".git").exists():
-                _run([_git(), "-C", str(folder), "pull", "--ff-only", "-q"],
-                     env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, quiet=quiet)
+                r = _run([_git(), "-C", str(folder), "pull", "--ff-only", "-q"], env=plain_git_env(), quiet=quiet)
+                if r.returncode != 0:
+                    raise UpdateFailed(f"git pull of the bucket: {_last_line(r)}")
         else:
             work = source
             if work is None:
                 gh = find_gh(install)
                 if gh is None:
                     raise UpdateFailed("gh isn't installed: run `scoop install gh` and `gh auth login`")
+                verify_tag_with_gh(gh, version)
                 work = temp = Path(tempfile.mkdtemp(prefix=f"{FORMULA}-"))
                 r = _run([gh, "release", "download", f"v{version}", "--repo", REPO, "--dir", str(work),
-                          "--pattern", f"{FORMULA}-*-windows.zip", "--pattern", f"{FORMULA}.json"],
+                          "--pattern", f"{FORMULA}-{version}-windows.zip", "--pattern", f"{FORMULA}.json"],
                          env=gh_env(), timeout=INSTALL_TIMEOUT, quiet=True)
                 if r.returncode != 0:
                     raise UpdateFailed(f"gh release download: {_last_line(r)}")
-            manifest, zip_ = _release_files(work)
-            m = json.loads(manifest.read_text(encoding="utf-8"))
-            if zip_.name != f"{FORMULA}-{m.get('version')}-windows.zip":
-                raise UpdateFailed(f"{zip_.name} doesn't match the manifest's version {m.get('version')}")
-            m["url"] = zip_.resolve().as_uri()  # Scoop checks the zip against the manifest's hash
+            m, _zip = release_manifest(work, version)
             if not target.parent.exists():
                 target.parent.mkdir(parents=True)
                 created.append(target.parent)
@@ -320,14 +429,25 @@ def plain_git_env() -> dict:
             "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=20"}
 
 
-def latest_from_git(source: str) -> str:
+def valid_source(source) -> bool:
+    """A git address an update may come from: the installer's patterns, and no credentials in it."""
     from . import linux
-    if not linux.valid_source(source):
-        raise CheckFailed(f"the update source recorded at install isn't a git address this tool uses: {source!r}")
+    return linux.valid_source(source) and not sources.has_credentials(source)
+
+
+def _source_problem(source) -> str:
+    shown = sources.redact(source) if isinstance(source, str) else repr(source)
+    why = sources.ADVICE if sources.has_credentials(source) else "it isn't a git address this tool uses"
+    return f"the update source recorded at install ({shown!r}) can't be used: {why}"
+
+
+def latest_from_git(source: str) -> str:
+    if not valid_source(source):
+        raise CheckFailed(_source_problem(source))
     try:
         r = _run([_git(), "ls-remote", "--tags", "--refs", "--", source], env=plain_git_env())
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CheckFailed(f"git: {exc}") from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise CheckFailed(f"git: {_why(exc)}") from None
     if r.returncode != 0:
         raise CheckFailed(f"git ls-remote: {_last_line(r)}")
     found = newest(line.rsplit("refs/tags/", 1)[-1] for line in r.stdout.splitlines() if "refs/tags/" in line)
@@ -336,21 +456,88 @@ def latest_from_git(source: str) -> str:
     return found
 
 
+def scrub_recorded_source(program: Path | None = None) -> str | None:
+    """An install made with an https address that carried a token (the installer refuses these now)
+    has it in install.json. Remove it, rewriting the file atomically with its permissions kept, and
+    return what to tell the user (None if there was nothing to remove). Linux only."""
+    if program is None:
+        if not sys.platform.startswith("linux"):
+            return None
+        from . import linux
+        inst = linux.linux_install()
+        if inst is None:
+            return None
+        program = Path(inst["program"])
+    f = program / "install.json"
+    try:
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        old = rec.get("source") if isinstance(rec, dict) else None
+        if not sources.has_credentials(old):
+            return None
+        rec["source"] = sources.strip_credentials(old)
+        mode = f.stat().st_mode & 0o7777
+        tmp = f.with_name(f".install.json.{os.getpid()}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(json.dumps(rec, indent=2) + "\n")
+            os.chmod(tmp, mode)
+            os.replace(tmp, f)
+        finally:
+            tmp.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        return None
+    return SCRUBBED
+
+
+SCRUBBED = ("The update source recorded at install had a user name or token in it. It has been removed from "
+            "the install record, but treat that token as exposed (it was in a file and on command lines): "
+            "revoke it. Updates now need SSH (user@host:path) or a git credential helper: install again with "
+            "--source, or edit the address in the install record.")
+
+
+def clone_release(src: Path, source: str, version: str) -> str:
+    """Clone `source` at the tag of `version` into `src`, with its branches (full history: whether the
+    tag is on main needs it). Returns the tag's commit, which is on main or this raises. A source that
+    is a folder on this computer is trusted as the computer itself is; there is no main to check."""
+    r = _run([_git(), "-c", "advice.detachedHead=false", "clone", "--quiet", "--branch", f"v{version}", "--",
+              source, str(src)], env=plain_git_env(), timeout=INSTALL_TIMEOUT)
+    if r.returncode != 0:
+        raise UpdateFailed(f"git clone: {_last_line(r)}")
+
+    def git(*args):
+        return _run([_git(), "-C", str(src), *args], env=plain_git_env())
+    r = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}")
+    commit = (r.stdout or "").strip()
+    if r.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise UpdateFailed(f"release {version} has no tag commit: {_last_line(r)}")
+    if not source.startswith("/"):
+        verify_release(git, commit, f"release v{version}")
+    return commit
+
+
+def recorded_commit(program: Path) -> str | None:
+    try:
+        c = json.loads((program / "install.json").read_text(encoding="utf-8")).get("commit")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return c if isinstance(c, str) else None
+
+
 def update_linux(install: dict, version: str, quiet: bool) -> None:
     """Fetch that release (this repository only) into a temporary folder and run its own installer,
     which replaces the program in place. The temporary folder is deleted afterwards."""
     import tempfile
     from . import linux
-    if not linux.valid_source(install.get("source")) or not parse(version):
-        raise UpdateFailed("no usable git source was recorded at install: install the new version the way you did "
+    if not valid_source(install.get("source")):
+        raise UpdateFailed(_source_problem(install.get("source")) if install.get("source") else
+                           "no git source was recorded at install: install the new version the way you did "
                            "before (see README)")
+    _check_version(version)
     temp = Path(tempfile.mkdtemp(prefix=f"{FORMULA}-"))
     try:
         src = temp / "src"
-        r = _run([_git(), "-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch",
-                  f"v{version}", "--", install["source"], str(src)], env=plain_git_env(), timeout=INSTALL_TIMEOUT)
-        if r.returncode != 0:
-            raise UpdateFailed(f"git clone: {_last_line(r)}")
+        commit = clone_release(src, install["source"], version)
         installer = src / "packaging" / "linux" / "install.py"
         if not installer.is_file():
             raise UpdateFailed(f"release {version} has no Linux installer")
@@ -361,6 +548,9 @@ def update_linux(install: dict, version: str, quiet: bool) -> None:
         now = linux.read_record(Path(install["program"]))
         if not now or now.get("version") != version:
             raise UpdateFailed(f"the program still says {(now or {}).get('version') or 'nothing'}, not {version}")
+        done = recorded_commit(Path(install["program"]))
+        if done != commit:  # the installer ran from the clone just checked: it must say so
+            raise UpdateFailed(f"the install record says commit {(done or 'none')[:12]}, not the verified {commit[:12]}")
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
@@ -368,7 +558,14 @@ def update_linux(install: dict, version: str, quiet: bool) -> None:
 # ------------------------------------------------------------------ both
 
 def latest_version() -> str:
-    """The newest released version. Raises CheckFailed."""
+    """The newest released version. Raises CheckFailed, and only that."""
+    try:
+        return _latest_version()
+    except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError) as exc:
+        raise CheckFailed(_why(exc)) from None
+
+
+def _latest_version() -> str:
     from . import uninstall
     errors = []
     if sys.platform == "win32":
@@ -396,8 +593,17 @@ def latest_version() -> str:
 
 
 def install(version: str, source: Path | None = None, quiet: bool = True) -> None:
-    """Install `version` (or the release files in `source`, Windows). Raises UpdateFailed."""
+    """Install `version` (or the release files in `source`, Windows). Raises UpdateFailed, and
+    only that: a program that can't run or times out is reported the same way."""
+    try:
+        _install(version, source, quiet)
+    except (OSError, subprocess.SubprocessError, http.client.HTTPException) as exc:
+        raise UpdateFailed(_why(exc)) from None
+
+
+def _install(version: str, source: Path | None, quiet: bool) -> None:
     from . import uninstall
+    _check_version(version)
     if sys.platform == "win32":
         from . import windows
         inst = windows.scoop_install()
@@ -416,12 +622,16 @@ def install(version: str, source: Path | None = None, quiet: bool = True) -> Non
         if hb is None:
             raise UpdateFailed("this copy wasn't installed with Homebrew: update it the way you installed it "
                                "(e.g. git pull, then pip install .)")
-        update_homebrew(hb, quiet)
+        update_homebrew(hb, quiet, version)
 
 
 def source_version(source: Path) -> str:
+    """The version of the release files in `source`. Only read here; install() checks the rest."""
     manifest, _zip = _release_files(source)
-    v = json.loads(manifest.read_text(encoding="utf-8")).get("version")
-    if not parse(v):
+    try:
+        v = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError, AttributeError) as exc:
+        raise UpdateFailed(f"{manifest} can't be read: {_why(exc)}") from None
+    if not isinstance(v, str) or not scoop_manifest.VERSION.fullmatch(v):
         raise UpdateFailed(f"no version in {manifest}")
     return v

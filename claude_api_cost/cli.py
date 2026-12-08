@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 import traceback
@@ -13,7 +14,7 @@ import webbrowser
 from pathlib import Path
 
 from . import (__version__, background, chat_export, claude_code, config, cycles, dashboard, db, limits, pricing,
-               report, uninstall, updates)
+               report, sources, uninstall, updates)
 from .timeutil import parse_ts, to_iso, utcnow
 
 REPORT_NAME = uninstall.REPORT_NAME
@@ -217,8 +218,8 @@ def _check_for_update(con) -> bool:
     db.set_meta(con, "update_checked", to_iso(utcnow()))
     try:
         latest = updates.latest_version()
-    except updates.CheckFailed as exc:
-        db.set_meta(con, "update_error", str(exc)[:300])
+    except Exception as exc:  # a flaky connection must never stop the report from refreshing
+        db.set_meta(con, "update_error", sources.redact(str(exc))[:300])
         return False
     db.set_meta(con, "update_checked_ok", to_iso(utcnow()))
     db.set_meta(con, "update_error", "")
@@ -241,10 +242,24 @@ def _auto_update(con) -> bool:
         updates.install(latest)
     except Exception as exc:  # never allowed to stop the report from refreshing
         db.set_meta(con, "update_failed", latest)
-        db.set_meta(con, "update_error", str(exc)[:300])
+        db.set_meta(con, "update_error", sources.redact(str(exc))[:300])
     else:
         db.set_meta(con, "update_failed", "")
     return True
+
+
+SCRUBBED_NOTE_HOURS = 24 * 7
+
+
+def _scrub_update_source(con) -> list[str]:
+    """Remove a token from the recorded update source (Linux), and keep telling about it for a week."""
+    try:
+        if updates.scrub_recorded_source():
+            db.set_meta(con, "source_scrubbed", to_iso(utcnow()))
+    except Exception:
+        pass  # never allowed to stop the report from refreshing
+    when = db.get_meta(con, "source_scrubbed")
+    return [updates.SCRUBBED] if when and _hours_since(when) < SCRUBBED_NOTE_HOURS else []
 
 
 def _update_notice(cfg: dict, con) -> dict | None:
@@ -314,6 +329,7 @@ def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
         db.set_meta(con, "price_warnings", json.dumps(warnings))
         changed = True
     notes = [f"Prices could not be checked: {w}" for w in json.loads(db.get_meta(con, "price_warnings") or "[]")]
+    notes += _scrub_update_source(con)
     # New release: ask at most daily; after a failed check, every 6 hours.
     mode = _updates_mode(cfg)
     if mode != "off" and _hours_since(db.get_meta(con, "update_checked_ok")) >= 20 \
@@ -375,10 +391,13 @@ def cmd_refresh(args):
 def cmd_update(args):
     """Install the newest release of this tool (only this tool)."""
     source = Path(args.source).expanduser() if args.source else None
+    if updates.scrub_recorded_source():
+        print(updates.SCRUBBED, file=sys.stderr)
     try:
         if source is not None:
             if sys.platform != "win32":
-                print("--from is for Windows; on macOS run: claude-api-cost update", file=sys.stderr)
+                print("--from is only for Windows (release files for Scoop); here run: claude-api-cost update",
+                      file=sys.stderr)
                 return 2
             latest = updates.source_version(source)
         else:
@@ -398,8 +417,8 @@ def cmd_update(args):
     print(f"Updating claude-api-cost from {__version__} to {latest} ...", flush=True)
     try:
         updates.install(latest, source, quiet=False)
-    except updates.UpdateFailed as exc:
-        print(f"Update failed: {exc}", file=sys.stderr)
+    except (updates.UpdateFailed, OSError, subprocess.SubprocessError) as exc:
+        print(f"Update failed: {sources.redact(str(exc))}", file=sys.stderr)
         return 1
     extra = {"win32": ", the report and the tray icon", "darwin": ", the report and the menu bar app"}.get(
         sys.platform, " and the report")

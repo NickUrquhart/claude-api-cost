@@ -36,6 +36,10 @@ raise SystemExit(main())
 """
 
 
+sys.path.insert(0, str(ROOT))  # the installer runs with -I, which leaves the current folder out
+from claude_api_cost import sources  # noqa: E402
+
+
 def fail(msg: str) -> int:
     print(f"Error: {msg}", file=sys.stderr)
     return 1
@@ -58,6 +62,17 @@ def origin() -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def commit() -> str | None:
+    """The commit this copy was cloned at, recorded so it can be checked later (None if not a clone)."""
+    try:
+        r = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.strip()
+    return out if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", out) else None
 
 
 def is_ours(path: Path) -> bool:
@@ -96,9 +111,13 @@ def main(argv=None) -> int:
             return fail(f"{program} exists and wasn't made by this installer; nothing changed.")
 
     source = args.source or origin()
+    if source and sources.has_credentials(source):
+        # Never echo it as given: it is a secret, and would end up in install.json and on command lines.
+        return fail(f"the update source {sources.redact(source)!r}: {sources.ADVICE}. Give --source an address "
+                    "without one.")
     if source and ("::" in source or not re.fullmatch(SOURCE_PATTERN, source)):
-        return fail(f"{source!r} isn't a git address updates can come from: use git@host:path, ssh://, https:// or "
-                    "a folder's full path.")
+        return fail(f"{sources.redact(source)!r} isn't a git address updates can come from: use git@host:path, "
+                    "ssh://, https:// or a folder's full path.")
     python = interpreter()
     if any(ord(c) < 32 or ord(c) == 127 for c in python + str(home)):
         return fail("the Python or home folder path has control characters in it")
@@ -111,8 +130,8 @@ def main(argv=None) -> int:
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (stage / "run.py").write_text(RUN_PY, encoding="utf-8")
     (stage / "install.json").write_text(json.dumps(
-        {"installer": INSTALLER, "version": version, "source": source, "python": python, "command": str(command)},
-        indent=2) + "\n", encoding="utf-8")
+        {"installer": INSTALLER, "version": version, "source": source, "python": python, "command": str(command),
+         "commit": commit()}, indent=2) + "\n", encoding="utf-8")
     # Compile now so running it never writes into the installed files.
     if not compileall.compile_dir(str(stage), quiet=1):
         shutil.rmtree(stage, ignore_errors=True)
