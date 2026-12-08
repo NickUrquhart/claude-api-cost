@@ -444,20 +444,20 @@ def release_url(version: str) -> str:
 
 def bucket_release(main: str, fail=UpdateFailed) -> tuple[str, str]:
     """(version, zip SHA-256) that `bucket/claude-api-cost.json` names at commit `main`. The file must
-    name a version, the one public release address for it, and a hash. The answer is the file as
-    base64 in a JSON wrapper (what the API sends), or the manifest itself (the raw form)."""
+    name a version, the one public release address for it, and a hash. Only the API's answer for a
+    file is accepted (asked for with Accept: application/vnd.github+json): this very path, a file,
+    its content in base64. Nothing else is read as the manifest, whatever keys it has."""
     got = _api(f"repos/{REPO}/contents/{BUCKET_FILE}?ref={main}", BUCKET_FILE, fail)
     try:
-        if "content" in got or "encoding" in got:
-            if got.get("type") != "file" or got.get("path") != BUCKET_FILE or got.get("encoding") != "base64":
-                raise ValueError("it isn't the file")
-            text = got.get("content")
-            if not isinstance(text, str) or len(text) > 2 * MAX_MANIFEST:
-                raise ValueError("the file is too long")
-            raw = base64.b64decode("".join(text.split()), validate=True)
-            if len(raw) > MAX_MANIFEST:
-                raise ValueError("the file is too long")
-            got = json.loads(raw.decode("utf-8-sig"))
+        if got.get("type") != "file" or got.get("path") != BUCKET_FILE or got.get("encoding") != "base64":
+            raise ValueError("it isn't the file")
+        text = got.get("content")
+        if not isinstance(text, str) or len(text) > 2 * MAX_MANIFEST:
+            raise ValueError("the file is too long")
+        raw = base64.b64decode("".join(text.split()), validate=True)
+        if len(raw) > MAX_MANIFEST:
+            raise ValueError("the file is too long")
+        got = json.loads(raw.decode("utf-8-sig"))
         version, want, url = (got.get(k) if isinstance(got, dict) else None for k in ("version", "hash", "url"))
         if not isinstance(version, str) or not scoop_manifest.VERSION.fullmatch(version):
             raise ValueError("it names no version")

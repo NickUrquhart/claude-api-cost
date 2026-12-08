@@ -166,7 +166,10 @@ def release_lock(fd: int) -> None:
 
 def clean_leftovers(program: Path, command: Path) -> None:
     """Remove what a killed install left: staging and old copies beside the program, temporary
-    command files beside the command. Only while holding the lock: nothing is then in use."""
+    command files beside the command. Only while holding the lock: nothing is then in use. While
+    no program is in place, an old copy that could be put back is kept: it may be the only one
+    (restore_old couldn't move it), and the next install or job run tries again."""
+    keep = set(kept_olds(program)) if not os.path.lexists(program) else set()
     for folder in {program.parent, command.parent}:
         try:
             names = os.listdir(folder)
@@ -175,10 +178,25 @@ def clean_leftovers(program: Path, command: Path) -> None:
         for name in names:
             if re.fullmatch(LEFTOVER, name):
                 path = folder / name
+                if path in keep:
+                    continue
                 if path.is_dir() and not path.is_symlink():
                     shutil.rmtree(path, ignore_errors=True)
                 else:
                     path.unlink(missing_ok=True)
+
+
+def kept_olds(program: Path) -> list[Path]:
+    """Old copies of the program set aside by an update (complete ones only), newest first."""
+    olds = []
+    for p in program.parent.glob(f".{config.APP}.*.old"):
+        try:
+            if (re.fullmatch(LEFTOVER, p.name) and not p.is_symlink() and (p / "run.py").is_file()
+                    and (p / "install.json").is_file()):
+                olds.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    return [p for _t, p in sorted(olds, reverse=True)]
 
 
 def restore_old(program: Path) -> bool:
@@ -186,9 +204,7 @@ def restore_old(program: Path) -> bool:
     put the newest such copy back. Only while holding the lock. Returns whether it did."""
     if os.path.lexists(program):
         return False
-    olds = [p for p in program.parent.glob(f".{config.APP}.*.old") if re.fullmatch(LEFTOVER, p.name)
-            and (p / "run.py").is_file() and (p / "install.json").is_file()]
-    for path in sorted(olds, key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in kept_olds(program):
         try:
             path.rename(program)
             return True
@@ -327,13 +343,19 @@ def take_lock():
     return fd
 
 
+def kept_olds():
+    """Old copies of the program set aside by an update (complete ones only), newest first."""
+    olds = [p for p in leftovers() if p.endswith('.old') and os.path.dirname(p) == os.path.dirname(PROGRAM_DIR)
+            and not os.path.islink(p) and os.path.isfile(os.path.join(p, 'run.py'))
+            and os.path.isfile(os.path.join(p, 'install.json'))]
+    return sorted(olds, key=os.path.getmtime, reverse=True)
+
+
 def restore_old():
     """An update killed between its two renames leaves the old program aside: put it back."""
     if os.path.lexists(PROGRAM_DIR):
         return False
-    olds = [p for p in leftovers() if p.endswith('.old') and os.path.dirname(p) == os.path.dirname(PROGRAM_DIR)
-            and os.path.isfile(os.path.join(p, 'run.py')) and os.path.isfile(os.path.join(p, 'install.json'))]
-    for path in sorted(olds, key=os.path.getmtime, reverse=True):
+    for path in kept_olds():
         try:
             os.rename(path, PROGRAM_DIR)
             return True
@@ -404,6 +426,12 @@ def main():
             return  # being installed or updated right now: not missing
         if restore_old():
             release(lock)  # the refresh below may start an update, which needs the lock
+        elif kept_olds():
+            # An update failed and its old copy couldn't be put back yet: the program wasn't
+            # removed, so no clock towards the self-clean (which would delete that copy and the
+            # data). The next run, or installing again, puts it back.
+            release(lock)
+            return
         else:
             missing(marker)
             release(lock)

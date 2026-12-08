@@ -237,7 +237,7 @@ def main(argv=None) -> int:
     try:
         rc = install_program(program, command, version, python, source)
     finally:
-        if not program.exists():
+        if not program.exists() and not linux.kept_olds(program):
             lock.unlink(missing_ok=True)   # a failed first install leaves nothing, not even this file
         linux.release_lock(fd)
     if rc:

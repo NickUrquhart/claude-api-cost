@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import shutil
 import sys
 from pathlib import Path, PurePosixPath
 
@@ -200,6 +201,79 @@ def test_launcher_puts_back_a_program_left_aside_instead_of_cleaning_up(tmp_path
     ns["main"]()
     assert ran.exists() and (ddir / "config.json").exists() and calls == []
     assert (program / "install.json").is_file()
+
+
+def _kept_old(program: Path) -> Path:
+    """The program set aside by an update whose swap failed both ways: only this copy is left."""
+    old = program.parent / ".claude-api-cost.4242.old"
+    program.rename(old)
+    return old
+
+
+@posix
+def test_leftover_cleaning_keeps_an_old_copy_while_no_program_is_in_place(tmp_path):
+    install = _install()
+    program, command = Path(install["program"]), Path(install["command"])
+    old = _kept_old(program)
+    (program.parent / ".claude-api-cost.4243.new").mkdir()
+    (command.parent / ".claude-api-cost.4244.tmp").write_text("x")
+    linux.clean_leftovers(program, command)          # as after restore_old couldn't move it
+    assert sorted(p.name for p in program.parent.iterdir()) == [old.name]
+    assert (old / "run.py").is_file() and [p.name for p in command.parent.iterdir()] == ["claude-api-cost"]
+    program.mkdir()                                  # once a program is in place, the old copy is a leftover
+    (program / "run.py").write_text("")
+    linux.clean_leftovers(program, command)
+    assert sorted(p.name for p in program.parent.iterdir()) == ["claude-api-cost"]
+
+
+@posix
+def test_launcher_never_self_cleans_while_an_old_copy_waits_to_be_put_back(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    install = _install()
+    program = Path(install["program"])
+    ddir = tmp_path / "data"
+    ddir.mkdir()
+    (ddir / "config.json").write_text("{}")
+    (ddir / "program-missing-since").write_text("1")                  # missing "for ever"
+    ns, calls = _launcher(install, ddir, grace=0)
+    old = _kept_old(program)
+    real = os.rename
+    monkeypatch.setattr(os, "rename", lambda a, b: (_ for _ in ()).throw(PermissionError("denied"))
+                        if str(a) == str(old) else real(a, b))
+    ns["main"]()                                                      # can't put it back this time
+    assert calls == [] and (ddir / "config.json").exists() and (old / "run.py").is_file()
+    assert Path(install["command"]).exists()
+    monkeypatch.setattr(os, "rename", real)
+    ran = tmp_path / "ran"
+    (old / "run.py").write_text(f"open({str(ran)!r}, 'w').write('x')\n")
+    ns["main"]()                                                      # the next run puts it back and runs
+    assert ran.exists() and (program / "install.json").is_file()
+
+
+@posix
+def test_installer_keeps_its_lock_file_while_an_old_copy_is_kept(tmp_path, monkeypatch):
+    installer = _installer()
+    install = _install()
+    program = Path(install["program"])
+    record = json.loads((program / "install.json").read_text())
+    (program / "install.json").write_text(json.dumps({**record, "installer": installer.INSTALLER}))
+    monkeypatch.setattr(installer.signal, "signal", lambda *a: None)   # not this test process's handlers
+    lock = linux.lock_path(program)
+
+    def swap_failed_both_ways(program, *a):
+        _kept_old(program)
+        return 1
+    monkeypatch.setattr(installer, "install_program", swap_failed_both_ways)
+    assert installer.main(["--any-os", "--source", "https://github.com/x/y.git"]) == 1
+    assert lock.exists() and linux.kept_olds(program)                   # something is left: so is the lock file
+
+    def first_install_failed(program, *a):
+        return 1
+    for old in linux.kept_olds(program):
+        shutil.rmtree(old)
+    monkeypatch.setattr(installer, "install_program", first_install_failed)
+    assert installer.main(["--any-os", "--source", "https://github.com/x/y.git"]) == 1
+    assert not lock.exists()                                           # nothing at all left: not even the lock
 
 
 @posix

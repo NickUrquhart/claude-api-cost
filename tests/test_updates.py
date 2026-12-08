@@ -324,7 +324,7 @@ BUCKET = {"version": "9.9.9", "url": updates.release_url("9.9.9"), "hash": ZIP_S
 
 def contents(manifest, form="base64"):
     """What the contents endpoint sends for the bucket file: a JSON wrapper holding base64 (60 columns,
-    with new lines, as GitHub writes it), or the file itself."""
+    with new lines, as GitHub writes it). "raw" is the manifest bare, which must be refused."""
     if form == "raw":
         return manifest
     return {"type": "file", "path": updates.BUCKET_FILE, "encoding": "base64",
@@ -467,10 +467,18 @@ def test_scoop_update_refuses_answers_that_are_not_a_commit(tmp_path, monkeypatc
     ("version 9", {**BUCKET, "version": 9}),
 ])
 def test_scoop_update_refuses_a_bucket_that_does_not_name_this_release(tmp_path, monkeypatch, leftovers, name, bucket):
-    for form in ("base64", "raw"):
-        w = World(tmp_path / form, monkeypatch, bucket=bucket, form=form)
-        refused(w, leftovers, "bucket/claude-api-cost.json")
-        assert updates.release_url("9.9.9") not in w.urls   # the zip was never fetched
+    w = World(tmp_path, monkeypatch, bucket=bucket)
+    refused(w, leftovers, "bucket/claude-api-cost.json")
+    assert updates.release_url("9.9.9") not in w.urls   # the zip was never fetched
+
+
+def test_only_the_apis_file_answer_is_read_as_the_bucket_never_a_bare_manifest(tmp_path, monkeypatch, leftovers):
+    # A valid manifest sent without the API's wrapper (type, path, base64) isn't taken as the file.
+    w = World(tmp_path, monkeypatch, bucket=BUCKET, form="raw")
+    refused(w, leftovers, "bucket/claude-api-cost.json")
+    assert updates.release_url("9.9.9") not in w.urls
+    with pytest.raises(updates.CheckFailed):
+        updates.latest_from_bucket()
 
 
 @pytest.mark.parametrize("name, answer", [
@@ -539,11 +547,10 @@ def test_windows_is_offered_the_version_the_bucket_on_main_names(tmp_path, monke
     assert w.api_calls() == ["git/ref/heads/main", f"contents/bucket/claude-api-cost.json?ref={MAIN}"]  # two calls
 
 
-@pytest.mark.parametrize("form", ["base64", "raw"])
-def test_a_release_whose_bucket_commit_has_not_landed_is_not_offered(tmp_path, monkeypatch, form):
+def test_a_release_whose_bucket_commit_has_not_landed_is_not_offered(tmp_path, monkeypatch):
     # The tag v9.9.9 exists, but main's bucket file still names 9.9.8: nothing new, and no error.
     older = {**BUCKET, "version": "9.9.8", "url": updates.release_url("9.9.8")}
-    World(tmp_path, monkeypatch, bucket=older, form=form)
+    World(tmp_path, monkeypatch, bucket=older)
     latest = updates.latest_from_bucket()
     assert latest == "9.9.8" and not updates.is_newer(latest, "9.9.8") and updates.is_newer("9.9.9", latest)
 
