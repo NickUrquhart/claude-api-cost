@@ -80,8 +80,9 @@ def _retention_warning() -> str | None:
     except (OSError, ValueError):
         pass
     if days is None or days < 60:
-        return (f"Claude Code deletes transcripts older than {days or 30} days. Run `scan` at least weekly, "
-                f'or set "cleanupPeriodDays": 3650 in {p} to keep them longer.')
+        return (f"Claude Code deletes transcripts older than {days or 30} days. This tool keeps what it has already "
+                "read (the background job reads new usage every minute), so only usage from before it was set up is "
+                f'lost. To keep the transcripts themselves longer, set "cleanupPeriodDays" in {p}.')
     return None
 
 
@@ -666,7 +667,8 @@ def _describe(exc: Exception) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="claude-api-cost", description=__doc__)
     ap.add_argument("--version", action="version", version=f"claude-api-cost {__version__}")
-    ap.add_argument("--data-dir", help="data folder (default: per-OS app data folder)")
+    ap.add_argument("--data-dir", help="data folder (default: the per-OS app data folder). Goes before the command: "
+                    "claude-api-cost --data-dir DIR report")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init", help="create config, price history and database").set_defaults(fn=cmd_init)
     sub.add_parser("update-prices", help="check Anthropic's official pricing pages and record changes") \
@@ -675,7 +677,8 @@ def main(argv=None) -> int:
     s.add_argument("--path", help="a Claude Code projects folder (default: auto-detect / config)")
     s.add_argument("--account", help="account label for these records, e.g. work or personal")
     s.set_defaults(fn=cmd_scan)
-    s = sub.add_parser("import-chat", help="estimate Claude.ai chat usage from a data export (.zip or conversations.json)")
+    s = sub.add_parser("import-chat", help="estimate Claude.ai chat usage from a data export (.zip or conversations.json); sends the "
+                    "text to Anthropic's token-counting endpoint with your ANTHROPIC_API_KEY, after asking")
     s.add_argument("file")
     s.add_argument("--account")
     s.add_argument("--model", help="model to assume when the export does not say")

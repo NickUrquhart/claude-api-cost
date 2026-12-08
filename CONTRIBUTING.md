@@ -1,0 +1,86 @@
+# Contributing
+
+claude-api-cost is a small tool with a strict rule: it must never harm the computer it runs
+on, and its tests must never touch it either.
+
+## Setup
+
+You need Python 3.10 or later.
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest
+```
+
+The Windows tray is written in Rust (`tray/`, with the toolchain pinned in
+`tray/rust-toolchain.toml`):
+
+```bash
+cargo test --locked --manifest-path tray/Cargo.toml
+```
+
+## Tests must never touch the real system
+
+A test once removed a real user's background jobs. Since then, `tests/conftest.py` has an
+autouse fixture that applies to every test, and you must keep it that way:
+
+- Starting programs, the network, the browser, Windows registry writes and `ctypes` calls
+  are blocked. A violation raises an error that `except Exception` cannot hide.
+- The environment is made up: home folders, app-data folders and variables for Homebrew,
+  git, GitHub, ssh, Anthropic, Claude and Scoop point into the test's own folders or are
+  removed. `PATH` starts with recording fakes of `launchctl`, `systemctl`, `schtasks`,
+  `brew`, `scoop`, `git`, `gh` and similar.
+- A test may start only `sys.executable`, `/bin/sh` or a file it wrote itself. To allow one
+  more program, use the `allow_process` fixture:
+
+  ```python
+  def test_x(allow_process):
+      allow_process("/usr/bin/osascript")
+  ```
+
+- On macOS, every child process the tests start also runs under `sandbox-exec` with an
+  allow-list profile: it can write only in the test's folders, cannot use the network or
+  open apps, and cannot read the real home's private folders.
+- `tests/test_isolation.py` checks the guard itself.
+
+Do not add a test that needs the real system. Do not weaken the fixture to make a test
+pass.
+
+Even so, run the suite in a container, a virtual machine or CI, not on a computer where you
+have this tool installed and running for real.
+
+## Rust checks
+
+The tray is checked with clippy, with warnings as errors, for the Windows target (it has
+Windows-only modules):
+
+```bash
+cd tray
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+CI runs this on Windows (`.github/workflows/windows.yml`). Use the compiler version in
+`tray/rust-toolchain.toml`.
+
+## Continuous integration
+
+- `windows.yml`: the tray tests, clippy, build, its sandbox self-test and a full install
+  with Scoop, then the Python tests.
+- `linux.yml`: a real install on Ubuntu with the system's Python and a systemd user timer.
+- `macos.yml`: the Python tests, the menu bar app build, its plists, signature and exact
+  entitlements, and the formula's syntax. Nothing installs or loads a job.
+
+The install jobs check start, the status line and the background job, an update, and the
+ways of removing it. The repository is private, so the Homebrew formula is not audited in
+CI.
+
+## Style
+
+Plain, direct British English in documentation and messages: short sentences, no marketing,
+accurate above all. Every command you document must exist. Never put credentials, personal
+details or secrets in code, tests, docs or commit messages.
+
+## Releases
+
+Maintainers: see [RELEASING.md](RELEASING.md). Security problems: see
+[SECURITY.md](SECURITY.md).

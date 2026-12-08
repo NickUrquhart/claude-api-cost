@@ -610,7 +610,8 @@ def test_the_private_repository_message_fits_the_platform(monkeypatch):
         raise urllib.error.HTTPError("u", 404, "nf", None, None)
     monkeypatch.setattr(updates.urllib.request, "urlopen", not_found)
     for plat, wants, avoids in (("win32", ("gh auth login",), ("Homebrew",)),
-                                ("darwin", ("brew upgrade",), ("gh ",)), ("linux", ("install.py", "pip install"), ("gh ",))):
+                                ("darwin", ("pull", "pip install"), ("gh ", "brew upgrade")),
+                                ("linux", ("pull", "pip install"), ("gh ", "install.py"))):
         _pretend_platform(monkeypatch, updates, plat)
         with pytest.raises(updates.CheckFailed) as e:
             updates.latest_from_api()

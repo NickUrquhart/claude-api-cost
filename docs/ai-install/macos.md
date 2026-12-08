@@ -80,11 +80,13 @@ If it is already installed, run `claude-api-cost update` instead of `brew instal
 keeps the person's data.
 
 Set what the person told you in `~/Library/Application Support/claude-api-cost/config.json`,
-keeping the other keys:
+keeping the other keys (running `init` again never overwrites this file, so the person
+can change these later by editing it):
 - `"default_account": "work"` or `"personal"`
 - `"subscription": {"plan": "<plan>", "usd_per_month": <price>}`
 - `"cycle_start_day": <day>`
-- `"updates": "notify"` or `"auto"`
+- `"updates": "notify"` or `"auto"`. `auto` installs new code unattended; use it only
+  if the person chose it knowingly (see INSTALL-WITH-AI.md).
 
 Then start it:
 
@@ -92,15 +94,25 @@ Then start it:
 claude-api-cost start
 ```
 
-If `start` says another status line is already set, show the person that command. Use
+If `start` says Claude Code already has a different status line, it kept it. Tell the
+person that the menu bar item needs this tool's, and use
 `claude-api-cost start --replace-statusline` only if they agree.
 
 ## 4. Check
 
 - `brew test claude-api-cost` passes.
 - `launchctl print gui/$UID/local.claude-api-cost.refresh` shows the job loaded.
-- Within 2 minutes, `summary.json` in the data folder has a fresh `generated_at`, and
-  there is no `last_error.txt`.
+- A refresh runs, and nothing failed. Run `claude-api-cost refresh --force --verbose`: it
+  prints `Report updated: ...`. Then `report.html` and `status/summary.json` exist in
+  the data folder (`generated_at` in the latter is the time of that refresh, in Unix
+  seconds), and there is no `last_error.txt`. The background job runs every minute, but
+  only rewrites the report when something has changed or after 10 minutes, so don't
+  expect the files to change every minute.
+- The status line is this tool's. After `start`, read only `statusLine.command` from
+  `~/.claude/settings.json` (never print the whole file). It should be
+  `claude-api-cost statusline` or a full path ending in that. If `start` said it kept
+  another status line, tell the person: the menu bar item has no limit figures until
+  `--replace-statusline` is used.
 - `claude-api-cost update --check` answers. It needs the repository access from part 2.
 - The person sees the menu bar item. `claude-api-cost open` shows the report.
 

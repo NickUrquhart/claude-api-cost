@@ -271,10 +271,11 @@ def latest_from_gh(gh: str) -> str:
 def private_repo_hint() -> str:
     """Why GitHub's public API can't answer, and what to do instead, for this platform."""
     if sys.platform == "win32":
-        return "the repository is private: install gh (scoop install gh) and sign in with it (gh auth login), then try again"
-    return ("the repository is private, so there is nothing to ask without the way this copy was installed: "
-            "update it the way you installed it (Homebrew: brew upgrade claude-api-cost; Linux: run "
-            "packaging/linux/install.py from a fresh clone; pip: git pull, then pip install .)")
+        return ("the repository is private: this needs the GitHub CLI signed in. Run `gh auth login` "
+                "(if `gh` isn't found, `scoop install gh` first), then try again")
+    return ("the repository is private, and this copy wasn't installed with Homebrew or the Linux installer, so "
+            "there is no way to ask it: update it the way you installed it (from a checkout: git pull, then "
+            "python -m pip install .)")
 
 
 def latest_from_api() -> str:
@@ -623,7 +624,7 @@ def _install(version: str, source: Path | None, quiet: bool) -> None:
         inst = linux.linux_install()
         if inst is None:
             raise UpdateFailed("this copy wasn't installed with the Linux installer: update it the way you "
-                               "installed it (e.g. pipx upgrade)")
+                               "installed it (e.g. git pull, then python -m pip install .)")
         update_linux(inst, version, quiet)
     else:
         hb = uninstall.homebrew_install()

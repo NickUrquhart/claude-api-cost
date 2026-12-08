@@ -15,8 +15,12 @@ What you get:
 - **Claude Code's status line**, showing the model, how much context is used, both limits
   and this cycle's cost.
 
-It reads the transcripts Claude Code saves on your computer. It never needs a password,
-cookie or API key, and it keeps token counts only, never your conversations.
+It reads the transcripts Claude Code saves on your computer. It never needs a password or
+cookie, and it keeps token counts only, never your conversations. Only the optional
+Claude.ai chat estimate needs an API key (your own), and it sends the chat text to
+Anthropic to be counted (see [Claude.ai chat](#claudeai-chat-an-estimate)).
+
+This is an independent tool. It is not made, endorsed or supported by Anthropic.
 
 ## Install
 
@@ -38,6 +42,9 @@ computer you want it on:
 It never uses administrator rights and never shows secrets.
 
 ### macOS 13 or later (Homebrew)
+
+You need [Homebrew](https://brew.sh) and the Xcode Command Line Tools
+(`xcode-select --install`), because Homebrew builds the menu bar app from source.
 
 ```bash
 brew tap nickurquhart/claude-api-cost git@github.com:NickUrquhart/claude-api-cost.git
@@ -79,6 +86,10 @@ claude-api-cost open
 Once the repository is public, `scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost`
 followed by `scoop install claude-api-cost` will do instead.
 
+Scoop's installer needs PowerShell to allow local scripts. If `Get-ExecutionPolicy` says
+`Restricted`, run `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser` first (your account
+only, no administrator rights).
+
 Scoop installs its own Python alongside. Windows 11 puts new tray icons behind the **^**
 arrow. To keep this one in view, turn it on under Settings › Personalisation › Taskbar ›
 Other system tray icons, where it is listed as `claude-api-cost-tray.exe`.
@@ -102,12 +113,13 @@ There is no tray icon on Linux, because desktops don't share one standard for it
 Claude Code's status line shows your limits instead. The background job runs while
 you're logged in; `loginctl enable-linger` keeps it running when you aren't. Without
 systemd user services (for example WSL without systemd, or a container), `start` sets
-the status line and tells you the cron line to add.
+the status line and tells you the cron line to add. `stop` and `uninstall` tell you how to
+remove that line; they never edit your crontab.
 
 ### Anything else, or from a checkout
 
 ```bash
-python -m pip install .            # or pipx install . ; add ".[chat]" for the Claude.ai chat estimate
+python -m pip install .            # or: pipx install .
 claude-api-cost init
 claude-api-cost refresh && claude-api-cost open
 ```
@@ -135,15 +147,19 @@ the weekly limit. Hover to see both.
 The menu on either system shows:
 - the exact percentages and when each limit resets;
 - when the figures were last updated;
-- this cycle's cost at API prices, and how it compares with your plan;
+- this cycle's cost at API prices, and how it compares with your plan (for example
+  "2.1× your Claude Pro so far": the cost so far divided by the plan's price);
 - a link to the report;
 - warnings when the report has stopped updating or a new version is out.
 
 **Where the limit figures come from.** Claude Code passes them to its status line
 command after each reply, so `start` sets Claude Code's status line to
-`claude-api-cost statusline`. It won't replace a status line you already have unless
-you add `--replace-statusline`. No login cookie, token or network request is involved.
-That also means:
+`claude-api-cost statusline`. If you already have a different status line, `start` keeps
+it, sets up everything else and says so; the menu bar item and tray then have no limit
+figures. To use this tool's instead, run `claude-api-cost start --replace-statusline`. Your
+own line is saved in the data folder (`replaced-statusline.json`), and `stop` or `uninstall`
+puts it back unless you have changed the setting since. No login cookie, token or network
+request is involved. That also means:
 - the figures update after Claude Code replies in a terminal or IDE. Usage on
   claude.ai counts towards the same limits, but only shows up after your next Claude
   Code reply;
@@ -156,10 +172,45 @@ every 10 minutes. Nothing accumulates: the only other file it leaves is
 `last_error.txt`, which holds the most recent failure and is deleted after the next
 successful run.
 
+**The status line** looks like this (the model and context come from Claude Code; each
+limit shows once Claude Code has reported it):
+
+```
+Opus 5.5 · ctx 12% · 5h 34% (resets 14:20) · 7d 18% (resets Fri 09:00) · $41 this cycle at API prices (2.1× Claude Pro)
+```
+
+The last part is this cycle's cost so far at API prices, and that cost divided by your plan's
+price. It needs `subscription.usd_per_month` to be set; without it, only the cost shows.
+Colours follow the same bands as the menu bar item.
+
+**Is it working?** Start with `claude-api-cost report`: it should show this cycle's usage.
+Then check:
+- **The job** is loaded:
+  - macOS: `launchctl print gui/$UID/local.claude-api-cost.refresh`;
+  - Windows: `schtasks /Query /TN "claude-api-cost refresh"`;
+  - Linux: `systemctl --user is-active claude-api-cost-refresh.timer` says `active`.
+- **The menu bar item or tray icon** is showing (macOS and Windows). On Windows 11 it may
+  be behind the **^** arrow. On Linux there is none: use the status line.
+- **The report** (`claude-api-cost open`) says when it was updated near the top. The job
+  rewrites it when a transcript changes, and at least every 10 minutes.
+- **`last_error.txt`** in the data folder should not exist. If it does, it holds the most
+  recent failure. `claude-api-cost refresh --force --verbose` runs one refresh by hand and
+  shows the error.
+- **The status line** is set: `statusLine` in Claude Code's `settings.json` should end in
+  `claude-api-cost statusline` (or `... run.py statusline` on Windows). If `start` said it
+  kept your own status line, the limits are not shown; see above.
+- **The limits** appear after your next Claude Code reply, not straight away.
+- **Linux, after a Python upgrade:** `start` warns if the Python the program was installed
+  with is gone. Re-run the installer to fix it properly.
+
+Add `--data-dir DIR` **before** the command (`claude-api-cost --data-dir DIR report`), because
+it is an option of the program, not of each command.
+
 **Other commands:**
 
 ```bash
 claude-api-cost run                 # check prices, scan Claude Code, print the report
+claude-api-cost scan                # read Claude Code's transcripts into the database, nothing else
 claude-api-cost report --cycles 6   # the last 6 billing cycles
 claude-api-cost report --by project # one line per project folder instead of per model
 claude-api-cost report --account work --csv work.csv
@@ -176,10 +227,18 @@ Code        default   claude-opus-5-5         29            59       162,477    
 Claude Code (exact tokens):        $3.13
 Total at API list prices:          $3.13
 Projected full cycle (linear, 26.0 of 30 days so far): $3.61
-Your Claude Pro: $20.00 per cycle. The same usage at API list prices: $3.61 projected, 0.2x what you pay (Claude Code only; chat not imported)
+Your Claude Pro: $20.00 per cycle. The same usage at API list prices: $3.61 projected, 0.2× what you pay (Claude Code only; chat not imported)
 Enterprise, per person: $20.00 seat + $3.61 usage = $23.61 projected
-Enterprise, whole organisation: 20 seats x $20.00 = $400.00 + usage $3.61 (x1) = $403.61
+Enterprise, whole organisation: 20 seats × $20.00 = $400.00 + usage $3.61 (×1) = $403.61
 ```
+
+**How long your history lasts.** By default Claude Code deletes its own transcripts after 30
+days (its `cleanupPeriodDays` setting). This tool's database is the longer record: the
+background job reads new usage every minute and keeps token counts for the last
+`keep_cycles` billing cycles, whatever happens to the transcripts. Usage from before the
+tool was set up, and older than 30 days, can't be recovered. Without the background job
+(a plain `pip install`), run `claude-api-cost refresh` at least every few days, or raise
+`cleanupPeriodDays` in Claude Code's `settings.json`.
 
 **Several computers.** Each computer has only its own Claude Code transcripts. Install
 it on each, with `default_account` set to `work` or `personal`. For one combined report,
@@ -204,15 +263,33 @@ claude-api-cost update*. `claude-api-cost update --check` asks straight away.
   upgraded or cleaned up, and Homebrew's own auto-update is off. Then it removes the
   previous version.
 - **Linux:** clones that release into a temporary folder and runs its own installer,
-  which swaps the new program in. Then it deletes the temporary folder.
+  which swaps the new program in. Then it deletes the temporary folder. If the update is
+  stopped half way, the old program is put back.
 - **Windows:** downloads this release only, runs `scoop update claude-api-cost`, then
   removes the previous version and its cached download. Like every
   `scoop update <app>`, Scoop also refreshes its own bucket lists if they are more than 3
-  hours old. It installs nothing else.
+  hours old. It installs nothing else. `claude-api-cost update --from FOLDER` (Windows
+  only) installs release files you have already downloaded to `FOLDER`.
 
-The background job restarts the menu bar item or tray icon on the new version by
-itself. With `"updates": "auto"` in `config.json`, the background job installs new
-releases itself, trying at most once a day per version. If that fails, the menu says so.
+The background job restarts the menu bar item or tray icon on the new version by itself.
+
+**What you trust when you update.** An update runs new code on your computer, so the
+trust is worth stating. Updates trust whoever can push to this repository's `main` branch
+and publish its releases, and nothing else:
+- only a release tag whose commit is on `main` is installed;
+- on Windows, the Scoop manifest is rebuilt on your computer from the program's own
+  template. Only the version and the zip's SHA-256 are taken from the release, and the
+  zip is checked against that hash;
+- tags and releases are not signature-checked yet.
+
+With `"updates": "auto"` in `config.json`, the background job installs new releases
+**unattended**, trying at most once a day per version, so that trust applies without you
+looking at each release. If that fails, the menu says so. Leave `"updates"` at `"notify"`
+(the default) if you would rather run `claude-api-cost update` yourself.
+
+An update source given as a git address with a user name or token in it (such as
+`https://user:token@…`) is refused; use SSH or a git credential helper. An older install
+that has one has it removed automatically, and the tool tells you to revoke that token.
 
 ## Removing it
 
@@ -248,37 +325,60 @@ itself:
   `brew untap nickurquhart/claude-api-cost`.
 
 The data folder is only ever deleted if it holds nothing but the tool's own files.
-`claude-api-cost delete-data` deletes just that folder, to start afresh.
+`claude-api-cost delete-data` deletes just that folder, to start afresh. It stops the
+background job and the status line setting first (the question says so). To set up again,
+run `claude-api-cost init`, then `claude-api-cost start`.
+
+On Windows, run `claude-api-cost stop` or `uninstall` before removing Scoop's Python. If
+Python goes first, the job, startup entry, tray, sandbox profile and data are still
+cleaned up, but the `statusLine` entry in Claude Code's `settings.json` may remain: remove
+it by hand.
 
 ## Configure
 
-Settings are in `config.json` in the data folder (`claude-api-cost init` creates it):
+Settings are in `config.json` in the data folder. `claude-api-cost init` creates it with
+these values. Where Claude Code's login is found, `plan` is filled in (for example
+`"Claude Pro"`); otherwise it is `null`:
 
 ```json
 {
-  "subscription": { "plan": "Claude Pro", "usd_per_month": 20 },
-  "cycle_start_day": 1,
-  "default_account": "personal",
-  "updates": "notify",
   "keep_cycles": 2,
+  "refresh_seconds": 60,
+  "cycle_start_day": 1,
   "timezone": "local",
   "claude_code_sources": [],
+  "default_account": "default",
   "chat_default_model": "claude-sonnet-5-5",
-  "enterprise": { "seats": 20, "usage_multiplier": 1.0 },
-  "refresh_seconds": 60
+  "enterprise": {
+    "seats": 20,
+    "usage_multiplier": 1.0
+  },
+  "subscription": {
+    "plan": null,
+    "usd_per_month": null
+  },
+  "updates": "notify"
 }
 ```
 
+**Changing it later.** Edit `config.json` in a text editor and save; the next refresh
+(within a minute) uses it. This is how you change your plan, its price or the day your
+cycle starts. Running `init` again never overwrites an existing file. To start from the
+defaults, delete `config.json` and run `init`. A wrong value is reported with the file, the key and what
+was expected, and unknown keys are kept.
+
 - `subscription`: what you pay, so the report can compare it with your usage at API
   prices. `init` fills in `plan` from the account Claude Code is logged in with. Set
-  `usd_per_month` yourself, for example `20` for Pro billed monthly or `17` billed
-  annually. Leave it `null` to hide the comparison.
+  `usd_per_month` yourself (and `plan`, if it wasn't found), for example `20` for Pro
+  billed monthly or `17` billed annually. Leave it `null` to hide the comparison.
 - `cycle_start_day`: the day of the month your billing cycle starts. In shorter months it
   falls back to the last day of the month.
-- `default_account`: a label for this computer's usage, such as `work` or `personal`.
+- `default_account`: a label for this computer's usage, such as `work` or `personal`
+  (`default` until you change it).
 - `updates`:
   - `"notify"` (the default): the menu and report say when a new release is out;
-  - `"auto"`: the background job installs new releases itself;
+  - `"auto"`: the background job installs new releases itself, unattended (see
+    [Updates](#updates) for what that trusts);
   - `"off"`: never checks.
 - `keep_cycles`: how many billing cycles to keep and show, the current one included.
   Older usage is deleted.
@@ -292,7 +392,8 @@ Settings are in `config.json` in the data folder (`claude-api-cost init` creates
   - `seats`: the number of seats to estimate with (the 20-seat minimum applies);
   - `usage_multiplier`: scales your usage, so `25` means "25 people using Claude like
     me".
-- `refresh_seconds`: how often an open report reloads itself.
+- `refresh_seconds`: how often an open report reloads itself, in seconds (1 or more). The
+  background job itself runs every minute whatever this says.
 
 ## Where things live
 
@@ -305,46 +406,58 @@ Settings are in `config.json` in the data folder (`claude-api-cost init` creates
 | Sandbox | `~/Library/Containers/local.claude-api-cost.menubar` | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` | none (no tray program) |
 | Status line | `statusLine` in Claude Code's `settings.json` | the same | the same |
 
-To use another data folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir`.
+Inside the data folder, `status/` holds `limits.json` and `summary.json`, the only files
+the menu bar app and tray can read. While the database is open you may also see
+`usage.sqlite-wal` and `usage.sqlite-shm` beside it.
+
+To use another data folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir` before the
+command. A folder that other users can write to is refused. On Windows, a folder not
+named `claude-api-cost` gets the report job but no tray icon, and `start` says so.
 
 ## Privacy and security
 
-- **Nothing secret is stored.** The tool never reads or keeps passwords, session cookies
-  or API keys. The optional chat import uses `ANTHROPIC_API_KEY` from the environment
-  and doesn't write it anywhere.
+- **Nothing secret is stored.** The tool never needs or keeps passwords or session
+  cookies. The optional chat import reads your own `ANTHROPIC_API_KEY` from the
+  environment while it runs, and never stores or logs it.
 - **Only token counts are kept.** The database (`usage.sqlite`) never holds conversation
   text, and keeps only the last `keep_cycles` billing cycles. Of everything Claude Code
   passes to the status line, only the two limit percentages and their reset times are
   saved.
 - **Only you can read its files.** The data folder is `0700` and every file in it `0600`.
   On Windows it is in your own `AppData\Local`, which only you and administrators can
-  open.
+  open. The default folder is always made owner-only; a custom `--data-dir` that other
+  users can write to is refused.
 - **What leaves your computer:**
   - once a day, a download of Anthropic's two public pricing pages over HTTPS, with no
     identifying details;
   - once a day, a question to GitHub about this tool's newest version
     (`"updates": "off"` stops it);
-  - the chat import (only if you use it) sends your exported chats' text to Anthropic's
-    token-counting endpoint.
+  - the chat import (only if you use it, and only after it shows what will be sent and you
+    agree) sends your exported chats' text, with the text of attachments, to Anthropic's
+    token-counting endpoint using your own API key. Counting is free, but Anthropic
+    receives the text.
 
   Nothing else is sent.
 - **The report is inert.** It runs no JavaScript and loads nothing from the network: a
   Content-Security-Policy blocks both. Every name taken from your data is escaped.
 - **The menu bar item can't go online.** It runs in Apple's App Sandbox without the
-  network entitlement, with read-only access to the data folder and nothing else. It
-  only displays `limits.json` and `summary.json`. Check with
+  network entitlement, with read-only access to the `status` folder inside the data folder
+  and nothing else. Your usage history, settings and report are out of its reach. It only
+  displays `limits.json` and `summary.json`. Check with
   `codesign -d --entitlements - "$(brew --prefix)/opt/claude-api-cost/libexec/Claude API Cost.app"`.
 - **The Windows tray reads your data in a sandbox.** Windows won't let a sandboxed
   program show a tray icon, so the tray is two processes:
   - The part that reads `limits.json` and `summary.json` runs in an AppContainer with no
-    capabilities, inside a job that stops it starting programs. It can't go online, read
-    anything outside the data folder, or change that folder.
+    capabilities, inside a job that stops it starting programs. It can read only the
+    `status` folder inside the data folder. It can't go online, read anything else, or
+    change that folder.
   - It sends only the text to display to a small helper outside the sandbox. The helper
     checks every line, then shows the icon and menu. It reads no files and has no network
     code.
 
   `claude-api-cost check-sandbox` tries each of those forbidden actions from inside the
-  sandbox on your PC, and reports that Windows refused them.
+  sandbox on your PC, and reports that Windows refused them. That includes reading the
+  rest of the data folder.
 - **The program runs isolated.** It runs Python in isolated mode (`-I`: no `PYTHONPATH`,
   user site-packages or current folder), from files compiled at install time. The
   background jobs are per-user and store no password: a launchd agent on macOS, a
@@ -373,7 +486,8 @@ They are **not** what you pay on Pro, Max or Team, which are flat prices.
 
 - Token prices come from <https://platform.claude.com/docs/en/about-claude/pricing.md>.
   That covers every model, cache writes and reads, fast mode, the Haiku 5.5 long-prompt
-  tier, the 1.1× US-only inference multiplier, and web search at $10 per 1,000 searches.
+  tier, the 1.1× US-only inference multiplier (which applies to Claude 4.6 and later only),
+  and web search at $10 per 1,000 searches.
 - The Enterprise seat price and minimum come from <https://claude.com/pricing>. On 27 Nov
   2026 that read: *"Seat price + usage at API rates – US$20/seat/month, billed annually,
   20 seat minimum"*.
@@ -388,8 +502,12 @@ once a day (or run `claude-api-cost update-prices`). Prices are kept in
   `effective_from`. Costs are always recalculated from the stored tokens.
 - If a page can't be fetched, or its layout no longer matches what the tool expects,
   **nothing is changed** and the report warns you. Prices are never guessed.
-- Models that aren't on the pricing page show as `unpriced`: their tokens are listed but
-  not costed.
+- A model id the pricing page doesn't list yet is costed at the price of the nearest known
+  model of the same family, and counted as **estimated**: the report, the dashboard and
+  `summary.json` say how many requests and how much cost that covers. A model from an
+  unknown family shows as `unpriced`: its tokens are listed but not costed.
+- The projection for a cycle is not shown until 10% of the cycle has passed, because it is
+  too uncertain before that.
 
 ### Claude.ai chat (an estimate)
 
@@ -399,11 +517,24 @@ once a day (or run `claude-api-cost update-prices`). Prices are kept in
    - **Team:** only if an Owner has turned on *"Allow members to export their own data"*.
    - Exports can't be started from the iOS or Android apps, but they include chats you
      had there.
-2. Make an Anthropic API key at <https://platform.claude.com> and set
-   `ANTHROPIC_API_KEY`. Token counting is free, though rate-limited. Counts are cached,
+2. Make your own Anthropic API key at <https://platform.claude.com> and set it as
+   `ANTHROPIC_API_KEY` in your environment. It is read only while the command runs, and
+   never stored or logged. Token counting is free, though rate-limited. Counts are cached,
    so re-importing a newer export only counts new messages.
-3. Install with the `chat` extra (for Linux and other systems), then run
-   `claude-api-cost import-chat data-export.zip --account personal`.
+3. Run `claude-api-cost import-chat data-export.zip --account personal`. It works on every
+   install method, with nothing extra to install.
+
+**This sends your chat text to Anthropic.** To count tokens, the command uploads the text
+of your messages and of extracted attachments to Anthropic's token-counting endpoint,
+using your key. Counting is free, but Anthropic receives the text. The command shows how
+much it will send and asks first; `--yes` skips the question, and without a terminal it
+refuses unless you pass `--yes`. Only token counts are kept here: no message text, no
+conversation titles and no hashes. The report lists the chats as "(Claude.ai chats)",
+and the only identifier kept is the conversation id. Rate-limit and server errors are
+retried automatically, and errors never print your key or any text.
+
+If you used an older version, its stored chat titles and text hashes are deleted
+automatically the first time the database is opened.
 
 Import a fresh export each cycle. Records are keyed by message id, so overlapping exports
 are never counted twice.
@@ -446,33 +577,13 @@ differ. For a firm quote, contact Anthropic's sales team.
 
 ## Development
 
-```bash
-python -m pip install -e ".[dev,chat]"
-python -m pytest                                   # never touches your real setup
-cargo test --manifest-path tray/Cargo.toml         # the Windows tray's logic (runs anywhere)
-```
-
-CI checks the full cycle on real machines. `.github/workflows/windows.yml` builds the
-tray, runs its sandbox self-test and installs the tool with Scoop.
-`.github/workflows/linux.yml` installs it on Ubuntu with the system's Python and a real
-systemd user timer. Both check:
-- start, the status line and the background job;
-- an update, and the tray switching to the new version;
-- the three ways of removing it.
-
-### Releasing a new version
-
-1. Set the same version in `pyproject.toml`, `claude_api_cost/__init__.py` and
-   `tray/Cargo.toml` (and `tray/Cargo.lock`). Commit, wait for CI to pass, then tag and
-   push: `git tag -a vX.Y.Z -m "…" && git push origin vX.Y.Z`.
-2. The `release` workflow builds the Windows zip and manifest and publishes the GitHub
-   release. Copy its `claude-api-cost.json` into `bucket/`.
-3. In `Formula/claude-api-cost.rb`, set `tag` to the new tag and `revision` to its
-   commit (`git rev-parse vX.Y.Z^{commit}`). Commit and push.
-4. Each computer's menu (or, on Linux, the report) then shows the update within a day;
-   `claude-api-cost update` installs it. Linux installs come straight from the tag, so
-   they need no extra step.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up and test changes, and
+[RELEASING.md](RELEASING.md) for how a release is made. To report a security problem, see
+[SECURITY.md](SECURITY.md).
 
 ## Licence
 
 MIT; see [LICENSE](LICENSE).
+
+This is an independent tool, not an Anthropic product. "Claude" and "Anthropic" are
+Anthropic's trademarks, used here only to say what the tool works with.

@@ -19,9 +19,21 @@ Do the parts in order, in PowerShell.
 Get-Command scoop, gh -ErrorAction SilentlyContinue
 ```
 
-- **No Scoop:** `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`, then
-  `irm get.scoop.sh | iex` (Scoop's official installer; it needs no administrator
-  rights). Then refresh this session's PATH:
+- **No Scoop:** Scoop is made of PowerShell scripts, so it needs a script policy that
+  allows local scripts. First look, and change nothing:
+  ```powershell
+  Get-ExecutionPolicy -List
+  Get-ExecutionPolicy
+  ```
+  If the effective policy (the second command) is `RemoteSigned`, `Unrestricted` or
+  `Bypass`, go on. If it is `Restricted`, `AllSigned` or `Undefined`, **ask the person
+  first**: say that Scoop needs `RemoteSigned` (local scripts run, downloaded ones must be
+  signed) for their own account only. Only if they agree, run
+  `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`. Never use `-Scope LocalMachine`,
+  never choose `Bypass` or `Unrestricted`, and don't change it if they decline. If the
+  policy comes from `MachinePolicy` or `UserPolicy` (a group policy), you can't change it:
+  stop and tell the person. Then run `irm get.scoop.sh | iex` (Scoop's official installer;
+  it needs no administrator rights). Then refresh this session's PATH:
   ```powershell
   $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')
   ```
@@ -88,14 +100,18 @@ UTF-8 without a BOM.
 - `"default_account": "work"` or `"personal"`
 - `"subscription": {"plan": "<plan>", "usd_per_month": <price>}`
 - `"cycle_start_day": <day>`
-- `"updates": "notify"` or `"auto"`
+- `"updates": "notify"` or `"auto"`. `auto` installs new code unattended; use it only
+  if the person chose it knowingly (see INSTALL-WITH-AI.md).
+
+Running `init` again never overwrites this file, so the person can edit it later.
 
 ```powershell
 claude-api-cost start
 claude-api-cost check-sandbox
 ```
 
-If `start` says another status line is already set, show the person that command. Use
+If `start` says Claude Code already has a different status line, it kept it. Tell the
+person the tray has no limit figures until this tool's is used, and use
 `claude-api-cost start --replace-statusline` only if they agree.
 
 ## 6. Check
@@ -104,8 +120,17 @@ If `start` says another status line is already set, show the person that command
   data runs in an AppContainer with no network, can't see the person's folders, can't
   change its data and can't start programs.
 - `schtasks /Query /TN "claude-api-cost refresh" /V /FO LIST` shows the task.
-- Within 2 minutes, `$env:LOCALAPPDATA\claude-api-cost\summary.json` has a fresh
-  `generated_at`, and there is no `last_error.txt`.
+- A refresh runs, and nothing failed. Run `claude-api-cost refresh --force --verbose`: it
+  prints `Report updated: ...`. Then `report.html` and `status\summary.json` exist in
+  `$env:LOCALAPPDATA\claude-api-cost` (`generated_at` in the latter is the time of that
+  refresh, in Unix seconds), and there is no `last_error.txt`. The task runs every minute,
+  but the report is only rewritten when something has changed or after 10 minutes, so
+  don't expect the files to change every minute.
+- The status line is this tool's. Print only `statusLine.command` from
+  `~/.claude/settings.json` (as in part 3, never the whole file). It should be the
+  Scoop `python.exe -I ...\claude-api-cost\...\run.py statusline` form. If `start`
+  said it kept another status line, tell the person: the tray has no limit figures until
+  `--replace-statusline` is used.
 - `Get-Process claude-api-cost-tray` shows two processes: the helper and the sandboxed
   reader.
 - `claude-api-cost update --check` answers.

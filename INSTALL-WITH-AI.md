@@ -14,7 +14,9 @@ prices, each billing cycle. It sets up:
 - Claude Code's status line, which is where those limit figures come from.
 
 It reads Claude Code's local transcripts and stores token counts only. It never needs
-a password, cookie or API key.
+a password or cookie. Only an optional command, `import-chat` (a Claude.ai chat estimate),
+needs the person's own `ANTHROPIC_API_KEY` and sends their chat text to Anthropic to be
+counted. Do not run it, and do not set up a key, unless the person asks for it.
 
 ## Rules for the whole install
 
@@ -67,18 +69,33 @@ Ask all of these together:
    is up to them.
 2. **Billing day:** the day of the month their billing cycle starts.
 3. **Label:** whether this computer is for `work` or `personal` use.
-4. **Updates:** should the menu say when a new version is out (`notify`, the default),
-   or install it by itself (`auto`)?
+4. **Updates:** `notify` (the default) shows a message when a new version is out, and
+   the person installs it with `claude-api-cost update`. `auto` **installs new code on
+   their computer unattended**, trusting whoever can push to and publish releases of
+   this repository, with no signature checks yet. Explain that in those words and let
+   them choose. If they don't say, use `notify`.
 
 If Claude Code already has a status line from another tool, `claude-api-cost start`
-says so and leaves it alone. Only one status line can be set, and this tool needs it for
-the limit figures. Ask the person before replacing it with `--replace-statusline`.
+keeps it and says so. It still sets up everything else, but the menu bar item or tray
+icon has no limit figures until this tool's status line is used, because only one status
+line can be set. Ask the person before replacing it with `--replace-statusline`. Their
+own line is saved, and `claude-api-cost stop` puts it back.
+
+After `claude-api-cost start`, always check that the status line is this tool's. Read
+only the command, never the whole file: `~/.claude/settings.json` (or `settings.json` in
+`$CLAUDE_CONFIG_DIR`) can hold API keys. `statusLine.command` should be
+`claude-api-cost statusline`, a full path ending in `claude-api-cost statusline`, or (on
+Windows) `python.exe -I ...\run.py statusline`. If `start` printed that it left a
+different status line, say so to the person rather than calling the install complete.
 
 ## When you are done, tell the person
 
 - That it works, with what you checked.
 - That their usage limits appear after their next Claude Code reply. `claude-api-cost open`
-  opens the report.
+  opens the report. The status line looks like
+  `Opus 5.5 · ctx 12% · 5h 34% (resets 14:20) · 7d 18% (resets Fri 09:00) · $41 this cycle at API prices (2.1× Claude Pro)`.
+- How to change their plan, price or billing day later: edit `config.json` in the data
+  folder (running `init` again never overwrites it).
 - Commands: `claude-api-cost update` (new versions; the menu says when one is out),
   `claude-api-cost stop` / `start`, and `claude-api-cost uninstall` (removes everything).
 - Anything you skipped, and why.
