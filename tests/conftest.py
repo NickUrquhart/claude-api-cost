@@ -25,9 +25,11 @@ Allowlist: a process may be started only if its program is one of
   - a file inside the test's own temporary folders (a program the test generated).
 Anything else, any `shell=True`, and any name looked up through PATH is refused. Every allowed child
 gets PATH with the fakes first, so even it cannot reach the real launchctl, brew and so on by name.
-On macOS every allowed child also runs under sandbox-exec, which stops it starting /bin/launchctl,
-open, brew and the like even by absolute path, and writing in the real home's LaunchAgents, .claude,
-data and config folders (see SANDBOX_DENIED_*).
+On macOS every allowed child also runs under sandbox-exec with a profile built from allow lists:
+it may start only Python, the shells, a few plain tools, allowed programs and the test's own files;
+write only in the test's folders and the per-user temp folder; read the real home only where Python
+and this code live; and use no network, Apple events, app launching or preference writes. Without
+sandbox-exec no child is started (see SANDBOX_PROGRAMS).
 
 To allow one more program in a legitimate test, use the `allow_process` fixture:
 
@@ -62,23 +64,60 @@ def _real_home() -> str:
         return os.path.realpath(os.path.expanduser("~"))
 
 
-# macOS: every allowed child runs inside a sandbox (sandbox-exec) that cannot start these programs
-# or write in these folders of the real home, even by absolute path, which a PATH of fakes can't stop.
+# macOS: every allowed child runs inside a sandbox (sandbox-exec) built from allow lists, so a child
+# can't reach the real computer even by absolute path, which a PATH of fakes can't stop. It may:
+#   - start only Python, the shells and the plain tools the generated wrapper scripts use
+#     (SANDBOX_PROGRAMS), programs the test allowed, and files in the test's own folders;
+#   - write only in the test's own folders, the per-user temp folder and /dev/null-like devices;
+#   - read the real home only where the code under test and Python live;
+#   - use no network, send no Apple events, open no apps and write no preferences.
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-SANDBOX_DENIED_PROGRAMS = ("/bin/launchctl", "/usr/bin/open", "/usr/bin/defaults", "/opt/homebrew/bin/brew",
-                           "/usr/local/bin/brew", "/usr/bin/git", "/usr/bin/curl")
-SANDBOX_DENIED_FOLDERS = ("Library/LaunchAgents", "Library/Application Support/claude-api-cost", ".claude",
-                          ".local", ".config", ".ssh")
+SANDBOX_PROGRAMS = ("/bin/sh", "/bin/bash", "/bin/zsh", "/bin/dash", "/bin/echo", "/bin/cat", "/bin/rm", "/bin/mkdir",
+                    "/bin/sleep", "/bin/date", "/bin/ls", "/bin/chmod", "/bin/mv", "/bin/cp", "/bin/test", "/bin/[",
+                    "/usr/bin/id", "/usr/bin/true", "/usr/bin/false", "/usr/bin/env", "/usr/bin/touch",
+                    "/usr/bin/osascript")  # JXA edits files; Apple events are denied below
+SANDBOX_DEVICES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper")
+_CS_DARWIN_USER_TEMP_DIR = 65537  # confstr name: /var/folders/../T, where Foundation stages atomic writes
+REPO = Path(__file__).resolve().parents[1]
 
 
 def _sb_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def sandbox_profile(home: str) -> str:
-    programs = " ".join(f"(literal {_sb_string(p)})" for p in SANDBOX_DENIED_PROGRAMS)
-    folders = " ".join(f"(subpath {_sb_string(os.path.join(home, f))})" for f in SANDBOX_DENIED_FOLDERS)
-    return f"(version 1)(allow default)(deny process-exec {programs})(deny file-write* {folders})"
+def _real(path) -> str:
+    return os.path.realpath(os.fspath(path))
+
+
+def _user_temp_dir() -> list[str]:
+    try:
+        return [_real(os.confstr(_CS_DARWIN_USER_TEMP_DIR))]
+    except (ValueError, OSError):
+        return []
+
+
+def python_locations() -> list[str]:
+    """Where this Python and the code it imports live (which may be inside the real home)."""
+    places = {sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(sys.executable), REPO}
+    places.update(p for p in sys.path if p and os.path.isdir(p))
+    return sorted({_real(p) for p in places})
+
+
+def sandbox_profile(home: str, writable, programs, runnable) -> str:
+    """The sandbox-exec profile (later rules win, so each allow list follows its deny). `runnable`:
+    folders whose files may be started (the test's own); `programs`: single programs."""
+    def rules(kind, paths):  # each path as given and resolved: either may be what the sandbox checks
+        forms = dict.fromkeys(f for p in paths for f in (os.path.abspath(os.fspath(p)), _real(p)))
+        return " ".join(f"({kind} {_sb_string(f)})" for f in forms)
+    readable = python_locations()
+    return ("(version 1)(allow default)"
+            "(deny network*)(deny appleevent-send)(deny lsopen)(deny user-preference-write)"
+            f"(deny file-write*)(allow file-write* {rules('subpath', writable)} {rules('literal', SANDBOX_DEVICES)}"
+            f" {rules('subpath', ['/dev/fd'])})"
+            f"(deny file-read-data (subpath {_sb_string(_real(home))}))"
+            f"(allow file-read-data {rules('subpath', [*readable, *writable])})"
+            f"(deny process-exec*)(allow process-exec* {rules('literal', [*programs, sys.executable])}"
+            f" {rules('subpath', [sys.base_prefix, sys.prefix, *runnable])})")
 
 
 class RealSystemTouched(BaseException):
@@ -106,6 +145,7 @@ class Guard:
         self.stubs = stubs
         self.allowed: set[str] = set()
         self.in_popen = False  # True while an allowed Popen starts its child (3.13 uses os.posix_spawn)
+        self.sandbox_writable = [*self.tmp_roots, *_user_temp_dir()]  # macOS: where a child may write
 
     def violation(self, what: str):
         self.violations.append(what)
@@ -146,6 +186,10 @@ def _write_fakes(folder: Path):
         fake = folder / name
         fake.write_text(f'#!/bin/sh\necho "{name} $*" >> "{folder / FAKE_LOG}"\necho "fake {name}" >&2\nexit 99\n')
         fake.chmod(0o755)
+        if sys.platform == "win32" and "." not in name:
+            # What cmd.exe and PowerShell find through PATH and PATHEXT (they don't run the sh script).
+            (folder / f"{name}.cmd").write_text(f'@>>"{folder / FAKE_LOG}" echo {name} %*\r\n'
+                                                f'@echo fake {name} 1>&2\r\n@exit /b 99\r\n', newline="")
 
 
 def _first_program(args, executable):
@@ -156,15 +200,20 @@ def _first_program(args, executable):
     return args[0] if args else None
 
 
-def _sandboxed(call) -> None:
-    """On macOS, run the allowed child inside the sandbox (see SANDBOX_DENIED_*)."""
-    if sys.platform != "darwin" or not os.path.exists(SANDBOX_EXEC):
+def _sandboxed(call, guard: "Guard") -> None:
+    """On macOS, run the allowed child inside the sandbox (see SANDBOX_PROGRAMS). Fails closed: no
+    sandbox-exec, no child."""
+    if sys.platform != "darwin":
         return
+    if not os.path.exists(SANDBOX_EXEC):
+        guard.violation(f"{SANDBOX_EXEC} is missing: a child would run without the sandbox")
     args = call["args"]
     args = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
     if call.get("executable"):
         args[0] = call.pop("executable")
-    call["args"] = [SANDBOX_EXEC, "-p", sandbox_profile(_real_home()), *args]
+    profile = sandbox_profile(_real_home(), guard.sandbox_writable, [*SANDBOX_PROGRAMS, *sorted(guard.allowed)],
+                              guard.tmp_roots)
+    call["args"] = [SANDBOX_EXEC, "-p", profile, *args]
 
 
 def _patch_processes(monkeypatch, guard: Guard):
@@ -181,7 +230,7 @@ def _patch_processes(monkeypatch, guard: Guard):
         if call.get("shell") or kwargs.get("shell") or program is None or not guard.program_allowed(program):
             guard.violation(f"a test tried to start the real process {text}")
         call["env"] = env = guard.child_env(call.get("env"))
-        _sandboxed(call)
+        _sandboxed(call, guard)
         assert bound.arguments["env"] is env  # the child really gets the fakes-first PATH
         guard.in_popen = True
         try:

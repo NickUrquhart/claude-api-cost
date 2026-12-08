@@ -63,33 +63,50 @@ def test_every_guard_blocks_even_inside_except_exception(attempt, guard):
     assert len(guard.forgive()) == 1  # recorded as well, so teardown would fail the test
 
 
-def test_fake_tools_are_first_on_path_and_record_calls(guard, fake_tool_calls):
+def test_fake_tools_are_first_on_path_and_record_calls(guard, fake_tool_calls, allow_process):
     import shutil
     assert os.environ["PATH"].split(os.pathsep)[0] == str(guard.stubs)
+    suffix = ".cmd" if sys.platform == "win32" else ""
     for tool in ("launchctl", "systemctl", "schtasks", "brew", "scoop", "git", "gh"):
-        assert shutil.which(tool) == str(guard.stubs / tool)
-    r = subprocess.run(["/bin/sh", "-c", "launchctl bootout x; brew list"], capture_output=True, text=True)
-    assert r.returncode == 99 and fake_tool_calls() == ["launchctl bootout x", "brew list"]
+        assert os.path.normcase(shutil.which(tool) or "") == os.path.normcase(str(guard.stubs / tool) + suffix)
+    if sys.platform == "win32":
+        allow_process(os.environ["COMSPEC"])
+        r = subprocess.run([os.environ["COMSPEC"], "/d", "/c", "schtasks /Query /TN x & scoop list"],
+                           capture_output=True, text=True)
+        assert r.returncode == 99 and fake_tool_calls() == ["schtasks /Query /TN x", "scoop list"]
+    else:
+        r = subprocess.run(["/bin/sh", "-c", "launchctl bootout x; brew list"], capture_output=True, text=True)
+        assert r.returncode == 99 and fake_tool_calls() == ["launchctl bootout x", "brew list"]
 
 
 def test_allowed_children_get_path_with_fakes_first_whatever_env_they_pass(tmp_path, guard):
     script = tmp_path / "show.py"
     script.write_text("import os; print(os.environ['PATH'].split(os.pathsep)[0])")
-    out = subprocess.run([sys.executable, "-I", str(script)], env={"PATH": "/usr/bin:/bin"},
+    out = subprocess.run([sys.executable, "-I", str(script)], env={**os.environ, "PATH": "/usr/bin:/bin"},
                          capture_output=True, text=True)
     assert out.stdout.strip() == str(guard.stubs)
-    own = tmp_path / "own-program"
-    own.write_text("#!/bin/sh\necho ok\n")
-    own.chmod(0o755)
+    if sys.platform == "win32":
+        own = tmp_path / "own-program.cmd"
+        own.write_text("@echo ok\r\n", newline="")
+    else:
+        own = tmp_path / "own-program"
+        own.write_text("#!/bin/sh\necho ok\n")
+        own.chmod(0o755)
     assert subprocess.run([str(own)], capture_output=True, text=True).stdout.strip() == "ok"  # under the temp folders
+
+
+# A harmless program outside the test's folders, by absolute path.
+OTHER_PROGRAM = ([os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "hostname.exe")]
+                 if sys.platform == "win32" else ["/bin/echo", "hi"])
 
 
 def test_other_programs_need_an_explicit_opt_in(guard, allow_process):
     with pytest.raises(RealSystemTouched):
-        subprocess.run(["/bin/echo", "hi"])
+        subprocess.run(OTHER_PROGRAM)
     assert len(guard.forgive()) == 1
-    allow_process("/bin/echo")
-    assert subprocess.run(["/bin/echo", "hi"], capture_output=True, text=True).stdout.strip() == "hi"
+    allow_process(OTHER_PROGRAM[0])
+    r = subprocess.run(OTHER_PROGRAM, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip()
 
 
 def test_environment_is_made_up(tmp_path):
@@ -152,16 +169,66 @@ def test_the_registry_is_not_shared_between_tests_2():
     assert FakeRegistry.store == {}
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec")
-def test_allowed_children_cannot_reach_real_tools_by_absolute_path(guard):
-    # /bin/sh is allowed, but inside the sandbox it cannot start the real launchctl (here only
-    # `version`, which changes nothing, in case the sandbox were missing) nor write to the real ~/.claude.
-    from conftest import _real_home
-    probe = os.path.join(_real_home(), ".claude", ".claude-api-cost-isolation-probe")
-    r = subprocess.run(["/bin/sh", "-c", f'/bin/launchctl version; echo "rc=$?"; : > "{probe}"; echo "w=$?"'],
+macos_only = pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec")
+
+
+@macos_only
+def test_allowed_children_run_inside_the_sandbox(guard):
+    import conftest
+    r = subprocess.run(["/bin/sh", "-c", "exit 0"], capture_output=True)
+    assert r.args[:2] == [conftest.SANDBOX_EXEC, "-p"] and r.args[3:] == ["/bin/sh", "-c", "exit 0"]
+
+
+@macos_only
+def test_the_sandbox_lets_children_run_only_listed_programs(guard):
+    # `launchctl version` and `open -h` change nothing, so the probe is harmless even if the sandbox failed.
+    r = subprocess.run(["/bin/sh", "-c", "/bin/launchctl version; echo l=$?; /usr/bin/open -h; echo o=$?"],
                        capture_output=True, text=True)
-    assert "rc=0" not in r.stdout and "w=0" not in r.stdout
-    assert not os.path.exists(probe)
+    assert "l=126" in r.stdout and "o=126" in r.stdout
+
+
+@macos_only
+def test_the_sandbox_lets_children_write_only_in_allowed_folders(guard, tmp_path):
+    allowed, other = tmp_path / "allowed", tmp_path / "other"
+    allowed.mkdir()
+    other.mkdir()
+    guard.sandbox_writable = [str(allowed)]  # narrowed: every target here is the test's own
+    r = subprocess.run(["/bin/sh", "-c", f'echo x > "{allowed}/a"; echo x > "{other}/b"; echo done'],
+                       capture_output=True, text=True)
+    assert r.stdout.strip() == "done"
+    assert (allowed / "a").exists() and not (other / "b").exists()
+
+
+@macos_only
+def test_the_sandbox_denies_children_the_network_and_the_real_home(guard):
+    from conftest import _real_home
+    code = ("import os, socket\n"
+            "try: socket.create_connection(('127.0.0.1', 9), timeout=2)\n"   # nothing listens there
+            "except OSError as e: print(type(e).__name__)\n"
+            f"try: os.listdir({_real_home()!r})\n"                         # read only: lists nothing out
+            "except OSError as e: print(type(e).__name__)\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    assert r.stdout.split() == ["PermissionError", "PermissionError"]
+
+
+@macos_only
+def test_without_sandbox_exec_no_child_starts(guard, monkeypatch, tmp_path):
+    import conftest
+    monkeypatch.setattr(conftest, "SANDBOX_EXEC", str(tmp_path / "missing-sandbox-exec"))
+    with pytest.raises(RealSystemTouched):
+        subprocess.run(["/bin/sh", "-c", "exit 0"])
+    assert len(guard.forgive()) == 1
+
+
+def test_sandbox_profile_quotes_paths_and_lists_only_what_is_allowed(tmp_path):
+    import conftest
+    odd = tmp_path / 'we"ird\\name'
+    profile = conftest.sandbox_profile("/Users/someone", [odd], ["/bin/sh"], [tmp_path])
+    assert '(subpath "' + str(odd.resolve()).replace("\\", "\\\\").replace('"', '\\"') + '")' in profile
+    for rule in ("(deny network*)", "(deny appleevent-send)", "(deny file-write*)", "(deny process-exec*)",
+                 '(deny file-read-data (subpath "/Users/someone"))'):
+        assert rule in profile
+    assert "launchctl" not in profile and "brew" not in profile
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows registry")
