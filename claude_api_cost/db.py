@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -89,8 +90,19 @@ def _neutralise_chat_titles(con: sqlite3.Connection) -> int:
     n = con.execute(f"UPDATE usage SET project=? WHERE {_IS_CHAT} AND project IS NOT ?",
                     (CHAT_PROJECT_LABEL, CHAT_PROJECT_LABEL)).rowcount
     if "msg_key" in [r[1] for r in con.execute("PRAGMA table_info(token_cache)")]:
-        n += con.execute("DELETE FROM token_cache WHERE instr(msg_key, '@') = 0").rowcount
+        stale = [(k,) for (k,) in con.execute("SELECT DISTINCT msg_key FROM token_cache") if not is_cache_key(k)]
+        con.executemany("DELETE FROM token_cache WHERE msg_key=?", stale)
+        n += len(stale)
     return n
+
+
+# The only form a token-cache key may have: the export's message id, "@", the message's timestamp.
+_CACHE_KEY = re.compile(r"[A-Za-z0-9-]{1,64}@[0-9T:.Z+-]{1,40}")
+
+
+def is_cache_key(key) -> bool:
+    """Shared by the writer (chat_export.cache_key) and the purge above: one definition."""
+    return isinstance(key, str) and _CACHE_KEY.fullmatch(key) is not None
 
 
 def migrate_chat_privacy(con: sqlite3.Connection) -> None:

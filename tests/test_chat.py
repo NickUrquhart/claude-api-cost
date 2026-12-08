@@ -398,3 +398,11 @@ def test_merge_scrubs_chat_titles_whatever_the_spelling_of_the_source(tmp_path):
     con = db.connect(tmp_path / "u.sqlite")
     db.merge_db(con, other)
     assert con.execute("SELECT project FROM usage WHERE id='c1'").fetchone()[0] == db.CHAT_PROJECT_LABEL
+
+
+def test_cache_keys_of_any_other_form_are_purged(tmp_path):
+    con = db.connect(tmp_path / "u.sqlite")
+    con.executemany("INSERT INTO token_cache VALUES (?,?,?)", [
+        ("m1@2026-11-01T10:00:00Z", "m", 1), ("m2:17", "m", 2), ("m3@", "m", 3), ("x/y@2026", "m", 4)])
+    db._neutralise_chat_titles(con)
+    assert [k for (k,) in con.execute("SELECT msg_key FROM token_cache")] == ["m1@2026-11-01T10:00:00Z"]

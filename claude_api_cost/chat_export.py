@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import os
 import random
-import re
 import ssl
 import time
 import urllib.error
@@ -37,6 +36,7 @@ import zipfile
 from pathlib import Path
 
 from . import __version__
+from . import db
 from .db import CHAT_PROJECT_LABEL
 from .timeutil import norm_ts
 
@@ -238,17 +238,14 @@ class CountTokensClient:
             raise ChatApiError("Anthropic sent a reply that was not a token count.") from None
 
 
-_MSG_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
-_STAMP = re.compile(r"[0-9T:.Z+-]{1,40}")
-
-
 def cache_key(msg_id, version) -> str | None:
     """The token cache's key: the export's message id and the message's own timestamp, or None
-    (count without caching) unless both look exactly like those. Nothing else from the export,
-    and nothing derived from the text, is ever stored."""
-    if isinstance(msg_id, str) and isinstance(version, str) and _MSG_ID.fullmatch(msg_id) and _STAMP.fullmatch(version):
-        return f"{msg_id}@{version}"
-    return None
+    (count without caching) unless both look exactly like those (db.is_cache_key). Nothing else
+    from the export, and nothing derived from the text, is ever stored."""
+    if not (isinstance(msg_id, str) and isinstance(version, str)):
+        return None
+    key = f"{msg_id}@{version}"
+    return key if db.is_cache_key(key) else None
 
 
 class TokenCounter:
