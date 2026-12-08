@@ -56,10 +56,42 @@ pub fn local(epoch: i64) -> Local {
     }
 }
 
-/// A small JSON file from the data folder; None if missing, too big or malformed.
+/// The largest status file the reader accepts (limits.json and summary.json are a few KB).
+pub const MAX_JSON: u64 = 64 * 1024;
+
+/// A small JSON file from the status folder; None if missing, too big or malformed. Read through
+/// one open handle and never more than MAX_JSON + 1 bytes, so a file that grows between a size
+/// check and the read can't make the reader take in more than the limit.
 pub fn read_json(path: &Path) -> Option<Value> {
-    if std::fs::metadata(path).ok()?.len() > 64 * 1024 {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(MAX_JSON + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_JSON {
         return None;
     }
-    json::parse(&std::fs::read_to_string(path).ok()?)
+    json::parse(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_json_takes_small_files_and_refuses_larger_ones() {
+        let dir = std::env::temp_dir().join(format!("claude-api-cost-tray-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("summary.json");
+        let small = r#"{"a": 1}"#;
+        std::fs::write(&file, small).unwrap();
+        let ok = read_json(&file).is_some();
+        // Exactly the limit is accepted; one byte more is not.
+        let padded = |n: usize| format!("{{\"a\": \"{}\"}}", "x".repeat(n - 9));
+        std::fs::write(&file, padded(MAX_JSON as usize)).unwrap();
+        let at_limit = read_json(&file).is_some();
+        std::fs::write(&file, padded(MAX_JSON as usize + 1)).unwrap();
+        let over = read_json(&file).is_none();
+        let missing = read_json(&dir.join("absent.json")).is_none();
+        std::fs::remove_dir_all(&dir).unwrap(); // nothing left behind, whatever the asserts say
+        assert!(ok && at_limit && over && missing, "ok {ok}, at limit {at_limit}, over {over}, missing {missing}");
+    }
 }
