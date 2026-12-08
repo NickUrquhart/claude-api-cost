@@ -13,10 +13,10 @@ Do the parts in order, in PowerShell.
   installs, and the tool belongs to the person's account. An administrator account in a
   normal window is fine.
 
-## 2. Scoop and the GitHub CLI
+## 2. Scoop
 
 ```powershell
-Get-Command scoop, gh -ErrorAction SilentlyContinue
+Get-Command scoop -ErrorAction SilentlyContinue
 ```
 
 - **No Scoop:** Scoop is made of PowerShell scripts, so it needs a script policy that
@@ -37,17 +37,9 @@ Get-Command scoop, gh -ErrorAction SilentlyContinue
   ```powershell
   $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')
   ```
-- **No gh:** `scoop install gh`.
-- **gh not signed in to github.com** (`gh auth status`): signing in is interactive. Ask
-  the person to run `gh auth login --web --git-protocol https` in a separate PowerShell
-  window.
 
-`gh auth status` must then say **`(keyring)`**, which means the token is in Windows
-Credential Manager. If it names a `hosts.yml` file, the token is in plain text: run
-`gh auth logout`, ask the person to sign in again, and don't go on until it says keyring.
-
-gh is how the private repository's releases are downloaded, and how the tool later
-checks for new versions.
+No GitHub account, GitHub CLI or sign-in is needed: Scoop and the tool use GitHub's public
+addresses over HTTPS.
 
 ## 3. Already installed?
 
@@ -59,31 +51,20 @@ if (Test-Path $s) { ((Get-Content $s -Raw | ConvertFrom-Json).statusLine.command
 
 Never print the whole `settings.json`, because it can hold API keys.
 
-- **0.7.0 or later is installed:** run `claude-api-cost update`, then go to part 5.
-- **An older version is installed:** part 4 updates it in place and keeps its data.
-  Don't uninstall it first.
+- **0.7.0 or later is installed:** run `claude-api-cost update`, then go to part 5 (skip part 4).
+- **An older version is installed:** run `claude-api-cost update` if that command exists
+  (it keeps the data; don't uninstall first), then go to part 5. If it doesn't exist, stop
+  and tell the person.
 - **There is a `statusLine` from another tool:** note it for part 5.
 
-## 4. Download and install the latest release
+## 4. Install the latest release
 
-Scoop can't download from a private repository itself. Download the release with gh,
-then let Scoop install from the files on disk; it checks the zip against the manifest's
-SHA-256 first. Always use the same folder: Scoop remembers where the manifest was. The
-folder is deleted afterwards.
+Not installed yet. Scoop checks the download against the SHA-256 in the bucket's manifest
+before it installs anything.
 
 ```powershell
-$d = Join-Path $env:TEMP 'claude-api-cost-release'
-Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
-New-Item -ItemType Directory $d | Out-Null
-gh release download -R NickUrquhart/claude-api-cost -p 'claude-api-cost-*-windows.zip' -p 'claude-api-cost.json' -D $d
-$zip = Get-Item (Join-Path $d 'claude-api-cost-*-windows.zip')
-$manifest = Join-Path $d 'claude-api-cost.json'   # keep this name: Scoop names the app after it
-$m = Get-Content $manifest -Raw | ConvertFrom-Json
-if ($zip.Name -ne "claude-api-cost-$($m.version)-windows.zip") { throw "zip and manifest versions differ" }
-$m.url = ([Uri]$zip.FullName).AbsoluteUri
-$m | ConvertTo-Json -Depth 5 | Set-Content -Encoding ascii $manifest
-if (Get-Command claude-api-cost -ErrorAction SilentlyContinue) { scoop update claude-api-cost } else { scoop install $manifest }
-Remove-Item -Recurse -Force $d
+scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost
+scoop install claude-api-cost
 ```
 
 Scoop also installs its own Python (`main/python`).

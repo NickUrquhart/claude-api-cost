@@ -18,9 +18,10 @@ A release is a version tag on `main`. The `release` workflow
 
    The Rust compiler version is separate and lives only in `tray/rust-toolchain.toml`.
 2. **Merge to `main`** and wait for the `windows` and `linux` workflows to pass on the
-   merge commit. Wait for the `macos` workflow too (tests, the menu bar app build, its
-   signature and entitlements, and the formula's syntax). The release workflow does not
-   check `macos`, so you must.
+   merge commit, and for the `macos` workflow too (tests, the menu bar app build, its
+   signature and entitlements, and the formula's syntax). The release workflow checks all
+   three for the tagged commit and refuses to release if one failed or doesn't finish in
+   time.
 3. **Tag the merge commit and push the tag:**
 
    ```bash
@@ -29,9 +30,11 @@ A release is a version tag on `main`. The `release` workflow
 
    The workflow then verifies the tag, tests and builds the Windows tray and zip, and
    publishes the GitHub release with the zip and `claude-api-cost.json`. Its last lines
-   print that manifest. While the repository is private, build provenance is skipped.
+   print that manifest. Build provenance is recorded too (`gh attestation verify`, optional:
+   updates don't need it).
 4. **Download the release's zip** (for example
-   `gh release download vX.Y.Z --pattern '*.zip' --dir downloaded`).
+   `gh release download vX.Y.Z --pattern '*.zip' --dir downloaded`, or the zip's link on the
+   release page).
 5. **Update the formula and the bucket, then commit:**
    - In `Formula/claude-api-cost.rb`, set `tag` to `vX.Y.Z` and `revision` to the commit
      it points at: `git rev-parse vX.Y.Z^{commit}`.

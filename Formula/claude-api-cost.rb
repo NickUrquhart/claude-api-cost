@@ -2,12 +2,13 @@ class ClaudeApiCost < Formula
   desc "What your Claude usage would cost at API list prices, with a live report"
   homepage "https://github.com/NickUrquhart/claude-api-cost"
   license "MIT"
-  # Private repository: fetched over SSH with your own GitHub key; no token is stored.
-  url "git@github.com:NickUrquhart/claude-api-cost.git",
+  # Public repository: fetched over HTTPS, no sign-in. The revision pins the exact commit the tag
+  # must point to (the updater and packaging/check-release.py both check it is on main).
+  url "https://github.com/NickUrquhart/claude-api-cost.git",
       using:    :git,
       tag:      "v0.8.1",
       revision: "bbf60316c892979b7ca9ada44ecbafab1e4ce41e"
-  head "git@github.com:NickUrquhart/claude-api-cost.git", using: :git, branch: "main"
+  head "https://github.com/NickUrquhart/claude-api-cost.git", using: :git, branch: "main"
 
   depends_on "python@3.15"
 

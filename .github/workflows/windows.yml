@@ -244,12 +244,16 @@ jobs:
       - name: claude-api-cost update checks this repository and installs a newer release
         shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}   # read-only (contents: read); gh never prints it
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           . packaging/windows/ci-checks.ps1
-          # The real check, with gh, against this repository's releases.
-          claude-api-cost update --check
-          if ($LASTEXITCODE -ne 0) { throw "the update check failed" }
+          # The real check: GitHub's public API, with no sign-in. It can only answer once the
+          # repository is public, so a private copy (a fork, say) skips it.
+          if ($env:REPO_PRIVATE -eq 'true') { Write-Host 'private repository: skipping the real update check' }
+          else {
+            claude-api-cost update --check
+            if ($LASTEXITCODE -ne 0) { throw "the update check failed" }
+          }
           # A newer release from files on disk: the same zip under a higher version.
           $next = Join-Path $env:RUNNER_TEMP 'next-release'
           New-Item -ItemType Directory -Force $next | Out-Null

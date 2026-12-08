@@ -1,6 +1,6 @@
 """Updates: what they trust, what they refuse, and how they fail.
 
-Nothing here runs git, gh, scoop or brew, reaches the network or touches the real home folder:
+Nothing here runs git, scoop or brew, reaches the network or touches the real home folder:
 every program is a fake that records how it was called.
 """
 
@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 import urllib.error
 from pathlib import Path
 
@@ -46,6 +47,7 @@ def _nothing_real(tmp_path_factory, monkeypatch):
 
     monkeypatch.setattr(updates, "_run", refuse)
     monkeypatch.setattr(updates.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(updates, "_OPENER", types.SimpleNamespace(open=refuse))
     monkeypatch.setattr(updates, "latest_version", refuse)
     monkeypatch.setattr(updates, "_git", lambda: "git")
     from claude_api_cost import uninstall
@@ -291,13 +293,29 @@ def _scoop(tmp_path, bucket="claude-api-cost", url=True):
     (version / "scoop-install.json").write_text(json.dumps({"url": str(target)} if url else {"bucket": bucket}))
     (current / "scoop-install.json").write_text(json.dumps({"url": str(target)} if url else {"bucket": bucket}))
     (root / "shims").mkdir()
-    (root / "shims" / "gh.exe").write_bytes(b"x")
     install = windows.scoop_install(version / "claude_api_cost" / "windows.py")
     return install, current, target
 
 
+class Resp:
+    """What GitHub sends back, as urllib hands it over."""
+
+    def __init__(self, data):
+        self.data = data if isinstance(data, bytes) else json.dumps(data).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=-1):
+        out, self.data = (self.data, b"") if n < 0 else (self.data[:n], self.data[n:])
+        return out
+
+
 class World:
-    """gh, scoop and the files a release holds, as fakes."""
+    """GitHub (public, no sign-in), scoop and the files a release holds, as fakes."""
 
     def __init__(self, tmp_path, monkeypatch, *, status="behind", sha=SHA, release=None, zip_data=ZIP_BYTES,
                  download_rc=0, scoop_error=None, url=True, bucket="claude-api-cost"):
@@ -305,19 +323,27 @@ class World:
         self.status, self.sha, self.release, self.zip_data = status, sha, release or dict(EVIL), zip_data
         self.download_rc, self.scoop_error = download_rc, scoop_error
         self.written = None
+        self.urls = []
         self.fake = Fake(monkeypatch, self.handle)
+        monkeypatch.setattr(updates, "_open", self.open)
+
+    def open(self, url, accept):
+        self.urls.append(url)
+        base = f"https://github.com/{updates.REPO}/releases/download/v9.9.9/"
+        if "/commits/" in url:
+            return Resp({"sha": self.sha})
+        if "/compare/" in url:
+            return Resp({"status": self.status})
+        if self.download_rc:
+            raise urllib.error.HTTPError(url, 404, "nf", None, None)
+        if url == base + "claude-api-cost-9.9.9-windows.zip":
+            return Resp(self.zip_data)
+        if url == base + "claude-api-cost.json":
+            return Resp(self.release)
+        raise AssertionError(url)
 
     def handle(self, cmd, env):
         name = Path(cmd[0]).name
-        if name.startswith("gh") and cmd[1] == "api":
-            return done(cmd, self.sha if "/commits/" in cmd[2] else self.status)
-        if name.startswith("gh") and cmd[1:3] == ["release", "download"]:
-            if self.download_rc:
-                return done(cmd, rc=1, err="HTTP 404")
-            out = Path(cmd[cmd.index("--dir") + 1])
-            (out / "claude-api-cost-9.9.9-windows.zip").write_bytes(self.zip_data)
-            (out / "claude-api-cost.json").write_text(json.dumps(self.release))
-            return None
         if name.startswith("scoop") and cmd[1] == "update":
             if self.scoop_error:
                 return self.scoop_error
@@ -335,12 +361,12 @@ def test_scoop_update_installs_a_manifest_made_here(tmp_path, monkeypatch, lefto
         assert key not in w.written
     assert "evil" not in json.dumps(w.written)
     assert not w.target.parent.exists() and leftovers() == []
-    api = [c for c in w.fake.calls if c[0][1:2] == ["api"]]
-    assert [c[0][2] for c in api] == [f"repos/{updates.REPO}/commits/v9.9.9", f"repos/{updates.REPO}/compare/main...{SHA}?per_page=1"]
-    # Scoop's output is in the console code page; everything else (gh) is UTF-8.
-    scoop = [e for (c, _env), e in zip(w.fake.calls, w.fake.encodings) if "--independent" in c or "--cache" in c]
-    others = [e for (c, _env), e in zip(w.fake.calls, w.fake.encodings) if "--independent" not in c and "--cache" not in c]
-    assert scoop and set(scoop) == {updates.CONSOLE} and set(others) == {"utf-8"}
+    assert w.urls[:2] == [f"https://api.github.com/repos/{updates.REPO}/commits/v9.9.9",
+                          f"https://api.github.com/repos/{updates.REPO}/compare/main...{SHA}?per_page=1"]
+    assert len(w.urls) == 4 and all(u.startswith("https://") for u in w.urls)  # two checks, two files
+    assert not any(Path(c[0]).name.startswith("gh") for c, _e in w.fake.calls)  # no gh, no sign-in
+    # Scoop's output is in the console code page.
+    assert w.fake.encodings and set(w.fake.encodings) == {updates.CONSOLE}
 
 
 @pytest.mark.parametrize("status", ["ahead", "diverged", "", "weird"])
@@ -348,7 +374,7 @@ def test_scoop_update_refuses_a_tag_that_is_not_on_main(tmp_path, monkeypatch, l
     w = World(tmp_path, monkeypatch, status=status)
     with pytest.raises(updates.UpdateFailed, match="isn't on main"):
         updates.update_scoop(w.install, "9.9.9", None, quiet=True)
-    assert not w.fake.ran("release", "download") and not w.fake.ran("update") and leftovers() == []
+    assert len(w.urls) == 2 and not w.fake.ran("update") and leftovers() == []  # nothing downloaded
 
 
 def test_scoop_update_refuses_a_bad_commit_answer(tmp_path, monkeypatch):
@@ -386,7 +412,7 @@ def test_release_files_on_disk_are_checked_the_same_way(tmp_path, monkeypatch):
     _zip(src)
     (src / "claude-api-cost.json").write_text(json.dumps(EVIL))
     updates.update_scoop(w.install, "9.9.9", src, quiet=True)
-    assert not w.fake.ran("api") and not w.fake.ran("release")  # nothing asked of GitHub
+    assert w.urls == []  # nothing asked of GitHub
     assert w.written == scoop_manifest.manifest("9.9.9", w.written["url"], ZIP_SHA)
     assert (src / "claude-api-cost.json").exists()  # never deletes what it was given
     (src / "claude-api-cost.json").write_text("{not json")
@@ -428,7 +454,7 @@ def _tap(tmp_path, tag="v9.9.9", rev=SHA):
     (tap / ".git").mkdir(parents=True)
     (tap / "Formula").mkdir()
     (tap / "Formula" / "claude-api-cost.rb").write_text(
-        f'class X < Formula\n  url "git@github.com:o/r.git",\n      using:    :git,\n      tag:      "{tag}",\n'
+        f'class X < Formula\n  url "https://github.com/o/r.git",\n      using:    :git,\n      tag:      "{tag}",\n'
         f'      revision: "{rev}"\nend\n')
     return {"prefix": prefix, "tap": "nickurquhart/claude-api-cost"}, tap
 
@@ -585,7 +611,7 @@ def test_a_hung_install_is_an_update_failure_not_a_traceback(tmp_path, monkeypat
 def test_a_flaky_connection_is_a_failed_check_not_a_crash(monkeypatch, exc):
     def flaky(*a, **kw):
         raise exc
-    monkeypatch.setattr(updates.urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(updates, "_open", flaky)
     with pytest.raises(updates.CheckFailed):
         updates.latest_from_api()
 
@@ -600,23 +626,57 @@ def test_a_truncated_answer_is_a_failed_check(monkeypatch):
 
         def read(self, n):
             raise http.client.IncompleteRead(b"{", 100)
-    monkeypatch.setattr(updates.urllib.request, "urlopen", lambda *a, **kw: Resp())
+    monkeypatch.setattr(updates, "_open", lambda *a, **kw: Resp())
     with pytest.raises(updates.CheckFailed, match="GitHub"):
         updates.latest_from_api()
 
 
-def test_the_private_repository_message_fits_the_platform(monkeypatch):
-    def not_found(*a, **kw):
-        raise urllib.error.HTTPError("u", 404, "nf", None, None)
-    monkeypatch.setattr(updates.urllib.request, "urlopen", not_found)
-    for plat, wants, avoids in (("win32", ("gh auth login",), ("Homebrew",)),
-                                ("darwin", ("pull", "pip install"), ("gh ", "brew upgrade")),
-                                ("linux", ("pull", "pip install"), ("gh ", "install.py"))):
-        _pretend_platform(monkeypatch, updates, plat)
-        with pytest.raises(updates.CheckFailed) as e:
+def test_an_http_error_from_github_is_a_failed_check_with_its_status(monkeypatch):
+    for code, want in ((404, "no release"), (403, "HTTP 403")):
+        def refused(*a, code=code, **kw):
+            raise urllib.error.HTTPError("u", code, "x", None, None)
+        monkeypatch.setattr(updates, "_open", refused)
+        with pytest.raises(updates.CheckFailed, match=want):
             updates.latest_from_api()
-        text = str(e.value)
-        assert all(w in text for w in wants) and not any(a in text for a in avoids), (plat, text)
+
+
+def test_the_latest_release_is_asked_of_the_public_api(monkeypatch):
+    asked = []
+    monkeypatch.setattr(updates, "_open", lambda url, accept: asked.append(url) or Resp({"tag_name": "v1.2.3"}))
+    assert updates.latest_from_api() == "1.2.3"
+    assert asked == [f"https://api.github.com/repos/{updates.REPO}/releases/latest"]
+
+
+@pytest.mark.parametrize("url, ok", [
+    ("https://api.github.com/repos/o/r", True), ("https://github.com/o/r/releases/download/v1/x.zip", True),
+    ("https://objects.githubusercontent.com/x", True), ("https://release-assets.githubusercontent.com/x", True),
+    ("http://github.com/o/r", False), ("https://evil.example/x", False), ("https://github.com.evil.example/x", False),
+    ("https://evilgithubusercontent.com/x", False), ("https://user:pw@github.com/x", False),
+    ("https://github.com:8443/x", False), ("ftp://github.com/x", False), ("file:///etc/passwd", False)])
+def test_only_github_over_https_is_ever_asked(url, ok):
+    assert updates._github_host(url) is ok
+    if not ok:
+        with pytest.raises(updates.UpdateFailed):
+            updates._open(url, "x")
+
+
+def test_a_redirect_off_github_is_refused():
+    handler = updates._GitHubOnly()
+    req = updates.urllib.request.Request("https://github.com/o/r/releases/download/v1/x.zip")
+    for bad in ("http://github.com/x", "https://evil.example/x"):
+        with pytest.raises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, bad)
+    good = handler.redirect_request(req, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/x")
+    assert good.full_url.startswith("https://release-assets.githubusercontent.com/")
+
+
+def test_an_oversized_download_is_refused_and_an_oversized_answer_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(updates, "_open", lambda url, accept: Resp(b"x" * 100))
+    with pytest.raises(updates.UpdateFailed, match="larger"):
+        updates._download("https://github.com/x", tmp_path / "f", 50)
+    monkeypatch.setattr(updates, "MAX_JSON", 10)
+    with pytest.raises(ValueError):
+        updates._get_json("repos/x")
 
 
 def test_latest_version_only_ever_raises_check_failed(monkeypatch):
@@ -721,3 +781,13 @@ def test_program_output_is_decoded_leniently_never_crashing_an_update(monkeypatc
     assert "not UTF-8" in r.stdout and "\ufffd" in r.stdout
     REAL_RUN(["scoop", "update"], encoding=updates.CONSOLE)
     assert seen["encoding"] == updates.CONSOLE
+
+
+def test_the_formula_and_the_install_docs_need_no_ssh_key_or_sign_in():
+    formula = (REPO_ROOT / "Formula" / "claude-api-cost.rb").read_text()
+    assert f'url "https://github.com/{updates.REPO}.git"' in formula and "@github.com" not in formula
+    assert updates._PIN["tag"].search(formula) and updates._PIN["revision"].search(formula)  # still pinned
+    for name in ("README.md", "INSTALL-WITH-AI.md", "docs/ai-install/macos.md", "docs/ai-install/linux.md",
+                 "docs/ai-install/windows.md"):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        assert "@github.com:" not in text and "gh auth login" not in text and "deploy key" not in text, name

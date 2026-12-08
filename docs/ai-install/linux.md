@@ -14,42 +14,21 @@ Do the parts in order. Everything goes in the person's home folder: no `sudo`, n
   example WSL without systemd, or a container), the tool still works, but the person
   adds a cron line instead (part 4).
 
-## 2. Access to the repository
+## 2. Reach the repository
+
+The repository is public: HTTPS needs no sign-in, SSH key or token.
 
 ```sh
-git ls-remote git@github.com:NickUrquhart/claude-api-cost.git HEAD
+git ls-remote https://github.com/NickUrquhart/claude-api-cost.git HEAD
 ```
 
-If that prints a commit, go on. Otherwise the person needs read access to the (private)
-repository, either an SSH key on a GitHub account that has access, or a read-only
-deploy key:
-
-1. Ask the person to run `ssh-keygen -t ed25519 -f ~/.ssh/claude-api-cost-deploy -C "claude-api-cost read-only"`
-   in a separate terminal, with a passphrase they choose.
-2. Show them `~/.ssh/claude-api-cost-deploy.pub`. It is a public key, so it is safe to
-   show. The repository's owner adds it at
-   <https://github.com/NickUrquhart/claude-api-cost/settings/keys/new> with **"Allow
-   write access" left off**.
-3. Use it for this repository only. Add an alias to `~/.ssh/config`:
-   ```
-   Host github-claude-api-cost
-     HostName github.com
-     User git
-     IdentityFile ~/.ssh/claude-api-cost-deploy
-     IdentitiesOnly yes
-   ```
-4. In part 3, set `repo=git@github-claude-api-cost:NickUrquhart/claude-api-cost.git`.
-   Updates then come from the same place.
-
-The background job's update check can't type a passphrase. If the key has one, the
-daily check works only while the person's SSH agent holds the key. Otherwise the menu
-and report say nothing about updates; `claude-api-cost update` still works when they run
-it themselves.
+If that prints a commit, go on. Otherwise report the error (usually no network, or a
+proxy) and stop: don't ask the person for credentials.
 
 ## 3. Install
 
 ```sh
-repo=git@github.com:NickUrquhart/claude-api-cost.git    # or the deploy key's address from part 2
+repo=https://github.com/NickUrquhart/claude-api-cost.git
 tag=$(git ls-remote --tags --refs --sort=-v:refname "$repo" 'v*' | head -1 | sed 's|.*refs/tags/||')
 d=$(mktemp -d) && git clone --quiet --depth 1 --branch "$tag" "$repo" "$d" && python3 -I "$d/packaging/linux/install.py"
 rm -rf "$d"

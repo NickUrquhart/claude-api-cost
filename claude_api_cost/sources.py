@@ -2,7 +2,7 @@
 
 A token in an address (https://user:TOKEN@host/...) would sit in install.json, in the command
 line of every program run with it (any user on the computer can read that with `ps`) and in
-error messages. Use SSH (your key) or a credential helper instead; neither puts a secret here.
+error messages. The plain https://github.com/... address needs no sign-in at all; SSH (your key) keeps secrets out of it too.
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ import re
 
 _AUTHORITY = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<user>[^/@\s]*)@", re.ASCII)
 # What to say wherever an address with a credential is refused.
-ADVICE = ("addresses with a user name or token in them aren't accepted: use SSH (user@host:path) or let a "
-          "credential helper hold the sign-in")
+ADVICE = ("addresses with a user name or token in them aren't accepted: use the plain "
+          "https://github.com/NickUrquhart/claude-api-cost.git (no sign-in needed), or SSH (user@host:path)")
 
 
 def has_credentials(source) -> bool:

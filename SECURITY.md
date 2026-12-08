@@ -4,9 +4,9 @@ claude-api-cost is an independent tool. It is not an Anthropic product.
 
 ## Reporting a problem
 
-Please do not open a public issue for a security problem. Use GitHub's private report on
-this repository (the **Security** tab, then **Report a vulnerability**), or ask the
-maintainer on GitHub for a private way to send it. Say what you found, which version
+Please do not open a public issue for a security problem. Use GitHub's private
+vulnerability reporting on this repository: the **Security** tab, then **Report a
+vulnerability**. Say what you found, which version
 (`claude-api-cost --version`) and operating system, and how to reproduce it.
 
 Fixes go into the next release. Updates reach people through `claude-api-cost update`.

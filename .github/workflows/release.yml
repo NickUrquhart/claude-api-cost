@@ -4,7 +4,7 @@ name: release
 # the Scoop manifest to commit as bucket/claude-api-cost.json. Three steps, each with only the
 # permissions it needs:
 #   verify   read-only. Refuses the tag unless its commit is on main, the versions in the files
-#            equal the tag, and the windows and linux checks passed for that very commit.
+#            equal the tag, and the windows, linux and macos checks passed for that very commit.
 #   build    read-only. Tests and builds the zip and manifest; hands them on as one artifact.
 #   publish  the only job that can write: it creates the release from that artifact, running none
 #            of the repository's code.
@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: read
-      actions: read         # to read the results of the windows and linux workflows
+      actions: read         # to read the results of the windows, linux and macos workflows
     env:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -60,7 +60,7 @@ jobs:
               sys.exit(f"::error::{', '.join(bad)} doesn't say {want}")
           PY
 
-      - name: The windows and linux checks passed for this commit
+      - name: The windows, linux and macos checks passed for this commit
         run: |
           set -euo pipefail
           state() {  # success | pending (running, or not started yet) | failed
@@ -70,15 +70,15 @@ jobs:
                  elif length == 0 or any(.status != \"completed\") then \"pending\" else \"failed\" end"
           }
           for _ in $(seq 1 90); do                     # up to 45 minutes
-            w=$(state windows); l=$(state linux)
-            echo "windows: $w, linux: $l"
-            if [ "$w" = success ] && [ "$l" = success ]; then exit 0; fi
-            if [ "$w" = failed ] || [ "$l" = failed ]; then
-              echo "::error::the windows or linux checks failed for $GITHUB_SHA: not releasing it"; exit 1
+            w=$(state windows); l=$(state linux); m=$(state macos)
+            echo "windows: $w, linux: $l, macos: $m"
+            if [ "$w" = success ] && [ "$l" = success ] && [ "$m" = success ]; then exit 0; fi
+            if [ "$w" = failed ] || [ "$l" = failed ] || [ "$m" = failed ]; then
+              echo "::error::the windows, linux or macos checks failed for $GITHUB_SHA: not releasing it"; exit 1
             fi
             sleep 30
           done
-          echo "::error::the windows and linux checks didn't pass for $GITHUB_SHA in time"; exit 1
+          echo "::error::the windows, linux and macos checks didn't pass for $GITHUB_SHA in time"; exit 1
 
   build:
     needs: verify
@@ -117,7 +117,7 @@ jobs:
           retention-days: 7
 
   attest:
-    # Only where the feature exists (a public repository); skipped while this one is private.
+    # Build provenance exists for public repositories only (it is skipped on a private copy, e.g. a fork).
     needs: build
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest

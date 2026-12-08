@@ -25,7 +25,7 @@ counted. Do not run it, and do not set up a key, unless the person asks for it.
 - **No administrator rights.** Never use `sudo`, "Run as administrator" or an elevated
   shell, and never `pip install` into a system Python. If something needs them, stop and tell the person.
 - **Secrets never appear in your output.** Never print, open, copy, upload or quote
-  tokens, passwords, cookies, Keychain items or private keys. Don't run `gh auth token`.
+  tokens, passwords, cookies, Keychain items or private keys.
   Find a file that may hold one by its name or with `grep -l` (names only).
 - **Don't get round security checks.** If macOS Gatekeeper, Windows SmartScreen,
   Defender or Smart App Control blocks something, tell the person and stop. Don't add
@@ -40,13 +40,12 @@ counted. Do not run it, and do not set up a key, unless the person asks for it.
 
 ## Getting these instructions
 
-The repository `NickUrquhart/claude-api-cost` on GitHub may be private. You need read
-access to it with credentials the computer already has. Try the first that works:
-- `gh api repos/NickUrquhart/claude-api-cost/contents/<path> -H "Accept: application/vnd.github.raw"`
-  (the GitHub CLI, if it is signed in);
-- over SSH with git, as in the access part of the macOS and Linux guides:
-  `git clone --depth 1 git@github.com:NickUrquhart/claude-api-cost.git` into a temporary
-  folder (delete it afterwards).
+The repository `NickUrquhart/claude-api-cost` is public: https://github.com/NickUrquhart/claude-api-cost.
+No sign-in, SSH key or token is needed, and you must not ask for one. If you have not
+already read the guide for this computer, fetch it over HTTPS, for example
+`https://raw.githubusercontent.com/NickUrquhart/claude-api-cost/main/docs/ai-install/<macos|windows|linux>.md`,
+or `git clone --depth 1 https://github.com/NickUrquhart/claude-api-cost.git` into a
+temporary folder (delete it afterwards).
 
 If neither works, ask the person to open the file in their browser and paste it to you.
 
@@ -58,7 +57,7 @@ If neither works, ask the person to open the file in their browser and paste it 
 | Windows 10 or 11 | [docs/ai-install/windows.md](docs/ai-install/windows.md) | Scoop install, tray icon, background job, status line |
 | Linux with Python 3.10 or later | [docs/ai-install/linux.md](docs/ai-install/linux.md) | Its own installer (no sudo), background job (systemd user timer), status line; no tray icon |
 
-Each guide checks access first, then installs, sets up and starts the tool, and ends by
+Each guide checks that the repository can be reached first, then installs, sets up and starts the tool, and ends by
 checking that everything works.
 
 ## Ask the person once, near the start

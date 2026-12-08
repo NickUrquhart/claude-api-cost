@@ -1,10 +1,11 @@
 """New releases: find out whether one is out, and install it.
 
-Only this tool's own repository is asked, and only with access the computer already has:
-- macOS: the Homebrew tap's own git remote, through Homebrew's SSH settings (your SSH key).
-- Windows: gh's sign-in, kept in Windows Credential Manager.
-- Either, when neither is available: GitHub's public API, which works once the repository is
-  public.
+Only this tool's own repository is asked, and no sign-in is needed anywhere (the repository is public):
+- macOS: the Homebrew tap's own git remote (HTTPS; a tap added over SSH earlier keeps working, with
+  Homebrew's SSH settings).
+- Linux: the git address the installer recorded (HTTPS, or SSH for an older install).
+- Windows: GitHub's public HTTPS API and release downloads, with Python's own urllib (no gh, no token).
+- Anywhere else, "what is the latest version" is answered by that same public API.
 Nothing is stored apart from the answer (a version number). No token or key is ever read,
 copied or printed by this module.
 
@@ -28,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -41,7 +43,7 @@ _VERSION = re.compile(r"v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
 
 
 class CheckFailed(Exception):
-    """The latest version couldn't be found out (no access, offline, …)."""
+    """The latest version couldn't be found out (offline, rate limited, …)."""
 
 
 class UpdateFailed(Exception):
@@ -131,7 +133,7 @@ ALLOWED_PROTOCOLS = "ssh:https:file"
 
 
 def git_env(prefix: Path) -> dict:
-    """Never prompt (no terminal in the background job); use Homebrew's SSH settings."""
+    """Never prompt (no terminal in the background job); SSH, if the remote uses it, follows Homebrew's SSH settings."""
     ssh = "ssh -o BatchMode=yes -o ConnectTimeout=20"
     cfg = brew_ssh_config(prefix)
     if cfg:
@@ -177,10 +179,11 @@ _PIN = {"tag": re.compile(r'^\s*tag:\s*"v(\d{1,4}\.\d{1,4}\.\d{1,4})"', re.M),
 
 
 def brew_env(prefix: Path) -> dict:
-    """What `brew upgrade` runs with. It clones the formula's tag over SSH, so the same rules as the
-    tap pull apply: never prompt (a passphrase or a new host key would otherwise stall the
-    background job until INSTALL_TIMEOUT), and use Homebrew's SSH settings. Homebrew leaves
-    GIT_SSH_COMMAND and GIT_TERMINAL_PROMPT alone when they are set."""
+    """What `brew upgrade` runs with. It clones the formula's tag over HTTPS (no sign-in), or over SSH
+    if the formula says so, so the same rules as the tap pull apply: never prompt (a passphrase or
+    a new host key would otherwise stall the background job until INSTALL_TIMEOUT), and use
+    Homebrew's SSH settings. Homebrew leaves GIT_SSH_COMMAND and GIT_TERMINAL_PROMPT alone when
+    they are set."""
     env = {k: v for k, v in git_env(prefix).items() if k != "GIT_ALLOW_PROTOCOL"}  # brew also fetches over https
     for ask in ("SSH_ASKPASS", "GIT_ASKPASS"):
         env.pop(ask, None)
@@ -243,50 +246,70 @@ def update_homebrew(hb: dict, quiet: bool, version: str) -> None:
 
 # ------------------------------------------------------------------ Windows (Scoop)
 
-def find_gh(install: dict | None) -> str | None:
-    if install:
-        shim = Path(install["root"]) / "shims" / "gh.exe"
-        if shim.is_file():
-            return str(shim)
-    return _which("gh")
+# GitHub answers from these hosts only: the API, the site (release downloads) and the host release
+# files are served from (objects.githubusercontent.com, release-assets.githubusercontent.com, ...).
+API = "https://api.github.com"
+MAX_JSON = 1 << 20           # bytes: an answer from the API
+MAX_ZIP = 200 * (1 << 20)    # bytes: a release's zip (the real one is far smaller)
+MAX_MANIFEST = 1 << 16
 
 
-def gh_env() -> dict:
-    return {**os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1", "NO_COLOR": "1"}
-
-
-def latest_from_gh(gh: str) -> str:
+def _github_host(url: str) -> bool:
+    p = urllib.parse.urlsplit(url)
     try:
-        r = _run([gh, "release", "view", "--repo", REPO, "--json", "tagName", "--jq", ".tagName"], env=gh_env())
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CheckFailed(f"gh: {_why(exc)}") from None
-    if r.returncode != 0:
-        raise CheckFailed(f"gh release view: {_last_line(r)}")
-    found = newest([r.stdout.strip()])
-    if not found:
-        raise CheckFailed("gh gave no release version")
-    return found
+        port = p.port
+    except ValueError:
+        return False
+    host = (p.hostname or "").lower()
+    return (p.scheme == "https" and not p.username and not p.password and port in (None, 443)
+            and (host in ("api.github.com", "github.com") or host.endswith(".githubusercontent.com")))
 
 
-def private_repo_hint() -> str:
-    """Why GitHub's public API can't answer, and what to do instead, for this platform."""
-    if sys.platform == "win32":
-        return ("the repository is private: this needs the GitHub CLI signed in. Run `gh auth login` "
-                "(if `gh` isn't found, `scoop install gh` first), then try again")
-    return ("the repository is private, and this copy wasn't installed with Homebrew or the Linux installer, so "
-            "there is no way to ask it: update it the way you installed it (from a checkout: git pull, then "
-            "python -m pip install .)")
+class _GitHubOnly(urllib.request.HTTPRedirectHandler):
+    """A redirect may only lead to another GitHub host over HTTPS (never to http:// or elsewhere)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _github_host(newurl):
+            raise urllib.error.URLError("GitHub sent the download somewhere else: refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_GitHubOnly)
+
+
+def _open(url: str, accept: str):
+    """An open HTTPS answer from GitHub, with no sign-in. Any other address is refused."""
+    if not _github_host(url):
+        raise UpdateFailed("not a GitHub address")
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "claude-api-cost"})
+    return _OPENER.open(req, timeout=TIMEOUT)
+
+
+def _get_json(path: str):
+    with _open(f"{API}/{path}", "application/vnd.github+json") as resp:
+        data = resp.read(MAX_JSON + 1)
+    if len(data) > MAX_JSON:
+        raise ValueError("GitHub's answer is too long")
+    return json.loads(data)
+
+
+def _download(url: str, dest: Path, limit: int) -> None:
+    """Save a release file; refuse one larger than `limit`."""
+    size = 0
+    with _open(url, "application/octet-stream") as resp, open(dest, "wb") as out:
+        for chunk in iter(lambda: resp.read(1 << 20), b""):
+            size += len(chunk)
+            if size > limit:
+                raise UpdateFailed(f"{dest.name} is larger than {limit >> 10} KB: not downloading it")
+            out.write(chunk)
 
 
 def latest_from_api() -> str:
-    """GitHub's public API: answers only once the repository is public (404 while private)."""
-    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
-                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "claude-api-cost"})
+    """GitHub's public API: the newest published release."""
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            tag = json.loads(resp.read(65536)).get("tag_name")
+        tag = _get_json(f"repos/{REPO}/releases/latest").get("tag_name")
     except urllib.error.HTTPError as exc:
-        raise CheckFailed(private_repo_hint() if exc.code == 404 else f"GitHub: HTTP {exc.code}") from None
+        raise CheckFailed("GitHub has no release to show" if exc.code == 404 else f"GitHub: HTTP {exc.code}") from None
     except (OSError, ValueError, AttributeError, http.client.HTTPException) as exc:  # a dropped connection too
         raise CheckFailed(f"GitHub: {_why(exc)}") from None
     found = newest([tag]) if isinstance(tag, str) else None
@@ -335,24 +358,36 @@ def _release_files(folder: Path, version: str | None = None) -> tuple[Path, Path
     return manifest, zips[0]
 
 
-def verify_tag_with_gh(gh: str, version: str) -> str:
-    """The release tag's commit, if it is on main (asked of GitHub with gh, nothing is downloaded)."""
-    def api(path: str) -> str:
+def verify_tag_on_main(version: str) -> str:
+    """The release tag's commit, if it is on main (asked of GitHub's public API, nothing is downloaded)."""
+    def api(path: str) -> dict:
         try:
-            r = _run([gh, "api", path, "--jq", ".sha" if "/commits/" in path else ".status"], env=gh_env())
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise UpdateFailed(f"gh api: {_why(exc)}") from None
-        if r.returncode != 0:
-            raise UpdateFailed(f"gh api: {_last_line(r)}")
-        return (r.stdout or "").strip()
-    sha = api(f"repos/{REPO}/commits/v{version}")
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            got = _get_json(path)
+        except urllib.error.HTTPError as exc:
+            raise UpdateFailed(f"GitHub: HTTP {exc.code} for v{version}") from None
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise UpdateFailed(f"GitHub: {_why(exc)}") from None
+        return got if isinstance(got, dict) else {}
+    sha = api(f"repos/{REPO}/commits/v{version}").get("sha")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise UpdateFailed(f"GitHub gave no commit for v{version}")
     # Comparing main with the tag's commit: "behind" or "identical" mean that commit is on main.
-    status = api(f"repos/{REPO}/compare/main...{sha}?per_page=1")
+    status = api(f"repos/{REPO}/compare/main...{sha}?per_page=1").get("status")
     if status not in ("behind", "identical"):
         raise UpdateFailed(f"release v{version} is at commit {sha[:12]}, which isn't on main: not installing it")
     return sha
+
+
+def download_release(work: Path, version: str) -> None:
+    """The release's zip and manifest, from their public download addresses into `work`."""
+    base = f"https://github.com/{REPO}/releases/download/v{version}"
+    try:
+        _download(f"{base}/{FORMULA}-{version}-windows.zip", work / f"{FORMULA}-{version}-windows.zip", MAX_ZIP)
+        _download(f"{base}/{FORMULA}.json", work / f"{FORMULA}.json", MAX_MANIFEST)
+    except urllib.error.HTTPError as exc:
+        raise UpdateFailed(f"download of release v{version}: HTTP {exc.code}") from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise UpdateFailed(f"download of release v{version}: {_why(exc)}") from None
 
 
 def release_manifest(work: Path, version: str) -> tuple[dict, Path]:
@@ -368,9 +403,8 @@ def release_manifest(work: Path, version: str) -> tuple[dict, Path]:
 def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) -> None:
     """Update this app only, and clean up only its old version and cached download.
 
-    Installed from a manifest on disk (the private-repository way): get the release's two files
-    (from `source`, or downloaded with gh into a temporary folder, after checking the tag is on
-    main), write a manifest made here where Scoop remembers the old one, pointing at the zip, and
+    Installed from a manifest on disk: get the release's two files (from `source`, or downloaded
+    from GitHub into a temporary folder, after checking the tag is on main), write a manifest made here where Scoop remembers the old one, pointing at the zip, and
     `scoop update`. Installed from a bucket: pull that bucket only, then `scoop update`.
     """
     import tempfile
@@ -394,16 +428,9 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
         else:
             work = source
             if work is None:
-                gh = find_gh(install)
-                if gh is None:
-                    raise UpdateFailed("gh isn't installed: run `scoop install gh` and `gh auth login`")
-                verify_tag_with_gh(gh, version)
+                verify_tag_on_main(version)
                 work = temp = Path(tempfile.mkdtemp(prefix=f"{FORMULA}-"))
-                r = _run([gh, "release", "download", f"v{version}", "--repo", REPO, "--dir", str(work),
-                          "--pattern", f"{FORMULA}-{version}-windows.zip", "--pattern", f"{FORMULA}.json"],
-                         env=gh_env(), timeout=INSTALL_TIMEOUT, quiet=True)
-                if r.returncode != 0:
-                    raise UpdateFailed(f"gh release download: {_last_line(r)}")
+                download_release(work, version)
             m, _zip = release_manifest(work, version)
             if not target.parent.exists():
                 target.parent.mkdir(parents=True)
@@ -501,8 +528,8 @@ def scrub_recorded_source(program: Path | None = None) -> str | None:
 
 SCRUBBED = ("The update source recorded at install had a user name or token in it. It has been removed from "
             "the install record, but treat that token as exposed (it was in a file and on command lines): "
-            "revoke it. Updates now need SSH (user@host:path) or a git credential helper: install again with "
-            "--source, or edit the address in the install record.")
+            "revoke it. Updates now use the plain address https://github.com/NickUrquhart/claude-api-cost.git "
+            "(no sign-in needed): install again with --source, or edit the address in the install record.")
 
 
 def clone_release(src: Path, source: str, version: str) -> str:
@@ -575,30 +602,19 @@ def latest_version() -> str:
 
 
 def _latest_version() -> str:
+    """Linux and macOS ask the address they were installed from (HTTPS, or SSH for an older
+    install); Windows, and any other copy, asks GitHub's public API."""
     from . import uninstall
-    errors = []
-    if sys.platform == "win32":
-        from . import windows
-        gh = find_gh(windows.scoop_install())
-        if gh:
-            try:
-                return latest_from_gh(gh)
-            except CheckFailed as exc:
-                errors.append(str(exc))
-    elif sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux"):
         from . import linux
         inst = linux.linux_install()
         if inst and inst.get("source"):
-            return latest_from_git(inst["source"])  # works for a private or a public repository
-    else:
+            return latest_from_git(inst["source"])
+    elif sys.platform != "win32":
         hb = uninstall.homebrew_install()
         if hb:
-            return latest_from_tap(hb)  # works for a private or a public repository
-    try:
-        return latest_from_api()
-    except CheckFailed as exc:
-        errors.append(str(exc))
-    raise CheckFailed("; ".join(errors))
+            return latest_from_tap(hb)
+    return latest_from_api()
 
 
 def install(version: str, source: Path | None = None, quiet: bool = True) -> None:

@@ -1144,12 +1144,12 @@ def test_programs_are_never_found_in_the_current_folder(tmp_path, monkeypatch):
     from claude_api_cost import updates
     planted = tmp_path / "here"
     planted.mkdir()
-    for n in ("gh", "gh.exe"):
+    for n in ("git", "git.exe"):
         (planted / n).write_text("x")
         (planted / n).chmod(0o755)
     monkeypatch.chdir(planted)
     monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(tmp_path / "empty")]))
-    assert updates.find_gh(None) is None
+    assert updates._which("git") is None
 
 
 def test_scoops_install_record_is_checked(tmp_path):

@@ -71,8 +71,8 @@ CI runs this on Windows (`.github/workflows/windows.yml`). Use the compiler vers
   entitlements, and the formula's syntax. Nothing installs or loads a job.
 
 The install jobs check start, the status line and the background job, an update, and the
-ways of removing it. The repository is private, so the Homebrew formula is not audited in
-CI.
+ways of removing it. The Homebrew formula is checked for syntax only (`ruby -c`): `brew audit`
+needs it inside a tap, and its pinned tag only exists after a release.
 
 ## Style
 

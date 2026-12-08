@@ -24,14 +24,25 @@ This is an independent tool. It is not made, endorsed or supported by Anthropic.
 
 ## Install
 
+New here? You need no GitHub account, sign-in or SSH key: everything comes from this
+public repository over HTTPS. Pick your system below, run the commands, then
+`claude-api-cost init` and `claude-api-cost start`. Claude Code must already have been used
+on that computer, because the tool reads the transcripts it saves. To remove everything
+again, run `claude-api-cost uninstall`.
+
+| System | You need | Then |
+| --- | --- | --- |
+| macOS 13 or later | [Homebrew](https://brew.sh) and the Xcode Command Line Tools | [Homebrew install](#macos-13-or-later-homebrew) |
+| Windows 10 or 11 | [Scoop](https://scoop.sh) | [Scoop install](#windows-10-or-11-scoop) |
+| Linux | Python 3.10 or later and git | [Linux install](#linux-python-310-or-later-git) |
+
 ### Ask your AI assistant (easiest)
 
 Paste this into Claude Code, Codex, Cursor, GitHub Copilot or a similar tool on the
 computer you want it on:
 
 > Install claude-api-cost on this computer by following INSTALL-WITH-AI.md in the GitHub
-> repository NickUrquhart/claude-api-cost. The repository may be private: read it with
-> `gh` if that is signed in, or over SSH with git.
+> repository NickUrquhart/claude-api-cost (https://github.com/NickUrquhart/claude-api-cost).
 
 [INSTALL-WITH-AI.md](INSTALL-WITH-AI.md) tells the assistant how to:
 - check that the computer can reach the repository;
@@ -47,7 +58,7 @@ You need [Homebrew](https://brew.sh) and the Xcode Command Line Tools
 (`xcode-select --install`), because Homebrew builds the menu bar app from source.
 
 ```bash
-brew tap nickurquhart/claude-api-cost git@github.com:NickUrquhart/claude-api-cost.git
+brew tap nickurquhart/claude-api-cost https://github.com/NickUrquhart/claude-api-cost.git
 brew trust --formula nickurquhart/claude-api-cost/claude-api-cost
 brew install claude-api-cost
 claude-api-cost init     # shows the plan it detected; then set your price (see Configure)
@@ -55,36 +66,28 @@ claude-api-cost start    # live report, menu bar item, Claude Code status line
 claude-api-cost open     # open the report
 ```
 
-The repository is private, so Homebrew fetches it over SSH with a GitHub key that has
-access to it. No token is stored. Homebrew only installs third-party formulae you have
-trusted, hence the `brew trust` line. To give a computer read-only access to this
-repository alone, see the deploy key steps in
-[docs/ai-install/macos.md](docs/ai-install/macos.md).
+Homebrew fetches the repository over HTTPS; nothing is signed in and no token is stored.
+Homebrew only installs third-party formulae you have trusted, hence the `brew trust` line.
+
+If you added the tap earlier with the SSH address, it keeps working. To switch it to HTTPS:
+`git -C "$(brew --repository nickurquhart/claude-api-cost)" remote set-url origin https://github.com/NickUrquhart/claude-api-cost.git`.
 
 ### Windows 10 or 11 (Scoop)
 
 [Scoop](https://scoop.sh) installs programs for you only, with no administrator rights,
-and keeps them in one folder. While the repository is private, downloads go through the
-[GitHub CLI](https://cli.github.com) (`scoop install gh`, then `gh auth login`). It keeps
-its sign-in in Windows Credential Manager.
+and keeps them in one folder.
 
 ```powershell
-$d = Join-Path $env:TEMP 'claude-api-cost-release'    # Scoop remembers this folder; keep it the same
-New-Item -ItemType Directory -Force $d | Out-Null
-gh release download -R NickUrquhart/claude-api-cost -p 'claude-api-cost-*-windows.zip' -p 'claude-api-cost.json' -D $d --clobber
-$zip = Get-Item (Join-Path $d 'claude-api-cost-*-windows.zip')
-$m = Get-Content (Join-Path $d 'claude-api-cost.json') -Raw | ConvertFrom-Json
-$m.url = ([Uri]$zip.FullName).AbsoluteUri    # install from the zip on disk
-$m | ConvertTo-Json -Depth 5 | Set-Content -Encoding ascii (Join-Path $d 'claude-api-cost.json')
-scoop install (Join-Path $d 'claude-api-cost.json')    # checks the zip against the manifest's hash first
-Remove-Item -Recurse -Force $d
+scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost
+scoop install claude-api-cost
 claude-api-cost init
 claude-api-cost start    # live report, tray icon, Claude Code status line
 claude-api-cost open
 ```
 
-Once the repository is public, `scoop bucket add claude-api-cost https://github.com/NickUrquhart/claude-api-cost`
-followed by `scoop install claude-api-cost` will do instead.
+Scoop checks the download against the SHA-256 in the bucket's manifest before it installs
+anything. (An install made earlier from a downloaded manifest file keeps updating: nothing needs to
+be redone.)
 
 Scoop's installer needs PowerShell to allow local scripts. If `Get-ExecutionPolicy` says
 `Restricted`, run `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser` first (your account
@@ -100,7 +103,7 @@ The installer puts everything in your home folder: no `sudo`, no `pip`, no other
 packages. It installs the latest release:
 
 ```bash
-repo=git@github.com:NickUrquhart/claude-api-cost.git
+repo=https://github.com/NickUrquhart/claude-api-cost.git
 tag=$(git ls-remote --tags --refs --sort=-v:refname "$repo" 'v*' | head -1 | sed 's|.*refs/tags/||')
 d=$(mktemp -d) && git clone --quiet --depth 1 --branch "$tag" "$repo" "$d" && python3 -I "$d/packaging/linux/install.py"
 rm -rf "$d"
@@ -248,12 +251,12 @@ it. Records are de-duplicated, so merging again is safe.
 ## Updates
 
 Once a day the background job asks this tool's own repository whether there is a newer
-release. It uses access your computer already has, and stores or reads no token or key:
-- **macOS:** the Homebrew tap's own git remote, over SSH. If you set Homebrew's SSH
-  settings (`HOMEBREW_SSH_CONFIG_PATH`), it uses those.
-- **Windows:** the GitHub CLI's sign-in, from Windows Credential Manager.
-- **Linux:** the git address it was installed from, over SSH with your key.
-- **Any of them, once the repository is public:** GitHub's public API, with no sign-in.
+release. It needs no sign-in, and stores or reads no token or key:
+- **macOS:** the Homebrew tap's own git remote (HTTPS; a tap added earlier over SSH keeps
+  using SSH, with Homebrew's SSH settings, `HOMEBREW_SSH_CONFIG_PATH`, if you set them).
+- **Windows:** GitHub's public API over HTTPS. The GitHub CLI is not needed.
+- **Linux:** the git address it was installed from (HTTPS, or SSH for an older install).
+- **Anything else:** GitHub's public API.
 
 When there is a newer release, the menu and the report say *Update available: X. Run:
 claude-api-cost update*. `claude-api-cost update --check` asks straight away.
@@ -265,7 +268,8 @@ claude-api-cost update*. `claude-api-cost update --check` asks straight away.
 - **Linux:** clones that release into a temporary folder and runs its own installer,
   which swaps the new program in. Then it deletes the temporary folder. If the update is
   stopped half way, the old program is put back.
-- **Windows:** downloads this release only, runs `scoop update claude-api-cost`, then
+- **Windows:** downloads this release only (over HTTPS, from GitHub's public release
+  address, with no sign-in), runs `scoop update claude-api-cost`, then
   removes the previous version and its cached download. Like every
   `scoop update <app>`, Scoop also refreshes its own bucket lists if they are more than 3
   hours old. It installs nothing else. `claude-api-cost update --from FOLDER` (Windows
@@ -288,7 +292,8 @@ looking at each release. If that fails, the menu says so. Leave `"updates"` at `
 (the default) if you would rather run `claude-api-cost update` yourself.
 
 An update source given as a git address with a user name or token in it (such as
-`https://user:token@…`) is refused; use SSH or a git credential helper. An older install
+`https://user:token@…`) is refused; use the plain `https://github.com/…` address, which
+needs no sign-in, or SSH. An older install
 that has one has it removed automatically, and the tool tells you to revoke that token.
 
 ## Removing it
@@ -462,7 +467,7 @@ named `claude-api-cost` gets the report job but no tray icon, and `start` says s
   user site-packages or current folder), from files compiled at install time. The
   background jobs are per-user and store no password: a launchd agent on macOS, a
   scheduled task on Windows and a systemd user timer on Linux. On Windows and Linux the
-  job runs only while you are signed in. Updates never run `gh` or `git` from the current folder.
+  job runs only while you are signed in. Updates never run `git` or `scoop` from the current folder.
 
 ## How the cost is worked out
 

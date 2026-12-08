@@ -65,5 +65,5 @@ jobs:
 
       - name: Formula syntax
         # `brew audit` and `brew style` are left out: they need the formula inside a tap, and the
-        # repository is private (the formula's SSH URL cannot be fetched on a runner).
+        # tagged revision it pins is only fetchable after the release is made.
         run: ruby -c Formula/claude-api-cost.rb
