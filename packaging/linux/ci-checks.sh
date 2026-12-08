@@ -34,6 +34,8 @@ assert_removed_except_data() {
     if our_status_line; then left="$left status-line"; fi
     if test -e "$HOME/.local/lib/claude-api-cost"; then left="$left program"; fi
     if test -e "$HOME/.local/bin/claude-api-cost"; then left="$left command"; fi
+    if test -L "$UNITS/timers.target.wants/claude-api-cost-refresh.timer"; then left="$left timer-link"; fi
+    if ls -A "$HOME/.local/lib" "$HOME/.local/bin" 2>/dev/null | grep -q '^\.claude-api-cost\.'; then left="$left lock-or-leftovers"; fi
     if [ -n "$left" ]; then echo "left behind:$left"; return 1; fi
 }
 

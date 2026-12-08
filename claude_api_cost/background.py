@@ -300,6 +300,17 @@ def _loaded(label: str) -> bool:
     return _launchctl("print", f"{_domain()}/{label}").returncode == 0
 
 
+def _wait_unloaded(label: str) -> bool:
+    """bootout returns before the job has stopped (a refresh in flight is still writing): wait, for
+    up to ten seconds, until launchd no longer has it. Returns whether it is gone."""
+    import time
+    for _ in range(40):
+        if not _loaded(label):
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def _reload(label: str, p: Path) -> None:
     """Replace the loaded job with the definition in its file.
 
@@ -308,10 +319,7 @@ def _reload(label: str, p: Path) -> None:
     """
     import time
     _launchctl("bootout", f"{_domain()}/{label}")
-    for _ in range(40):
-        if not _loaded(label):
-            break
-        time.sleep(0.25)
+    _wait_unloaded(label)
     r = None
     for attempt in range(5):
         r = _launchctl("bootstrap", _domain(), str(p))
@@ -328,6 +336,7 @@ def _install(label: str, job: dict) -> None:
 def _remove(label: str) -> bool:
     found = plist_path(label).exists()
     _launchctl("bootout", f"{_domain()}/{label}")
+    _wait_unloaded(label)   # before anything is removed: a refresh still running could recreate files
     plist_path(label).unlink(missing_ok=True)
     return found
 

@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -37,7 +38,7 @@ raise SystemExit(main())
 
 
 sys.path.insert(0, str(ROOT))  # the installer runs with -I, which leaves the current folder out
-from claude_api_cost import sources  # noqa: E402
+from claude_api_cost import linux, sources  # noqa: E402
 
 
 def fail(msg: str) -> int:
@@ -82,6 +83,84 @@ def is_ours(path: Path) -> bool:
         return False
 
 
+def wrapper(python: str, run: Path) -> str:
+    """The command: the Python it was installed with, or, if that is gone (a Python upgrade moved
+    it), any python3 of 3.10 or later. The first case is the fast path, one start of Python."""
+    return (f"#!/bin/sh\n{COMMAND_TAG}\n"
+            f"py={shlex.quote(python)}\n"
+            f"[ -x \"$py\" ] && exec \"$py\" -I {shlex.quote(str(run))} \"$@\"\n"
+            "for py in python3 python3.13 python3.12 python3.11 python3.10; do\n"
+            "  \"$py\" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null && "
+            f"exec \"$py\" -I {shlex.quote(str(run))} \"$@\"\n"
+            "done\n"
+            "echo 'claude-api-cost: no Python 3.10 or newer was found: run its installer again (see README)' >&2\n"
+            "exit 127\n")
+
+
+def runs(stage: Path, python: str, version: str) -> str | None:
+    """None if the staged program starts and says it is `version`; else what went wrong."""
+    try:
+        r = subprocess.run([python, "-I", str(stage / "run.py"), "--version"], capture_output=True, text=True,
+                           timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if r.returncode == 0 and r.stdout.strip() == f"{APP} {version}":
+        return None
+    lines = (r.stderr or r.stdout).strip().splitlines()
+    return lines[-1] if lines else f"it printed nothing (exit status {r.returncode})"
+
+
+def swap(stage: Path, program: Path, old: Path) -> None:
+    """Put `stage` in place of `program`. If that fails half way the old program is put back, so
+    there is never a moment's work lost or a missing program after an error."""
+    had = program.exists()
+    if had:
+        program.rename(old)
+    try:
+        stage.rename(program)
+    except BaseException:
+        if had:
+            shutil.rmtree(program, ignore_errors=True)
+            old.rename(program)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def install_program(program: Path, command: Path, version: str, python: str, source: str | None) -> int:
+    """Everything that changes the computer, with the install lock held."""
+    # A killed install can have left the old program aside (put it back) and staging folders.
+    linux.restore_old(program)
+    linux.clean_leftovers(program, command)
+    # Build the new copy next to the old one, then swap them, so a running job never sees half a program.
+    stage = program.parent / f".{APP}.{os.getpid()}.new"
+    old = program.parent / f".{APP}.{os.getpid()}.old"
+    tmp = command.with_name(f".{APP}.{os.getpid()}.tmp")
+    try:
+        stage.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(ROOT / "claude_api_cost", stage / "claude_api_cost",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (stage / "run.py").write_text(RUN_PY, encoding="utf-8")
+        (stage / "install.json").write_text(json.dumps(
+            {"installer": INSTALLER, "version": version, "source": source, "python": python, "command": str(command),
+             "commit": commit()}, indent=2) + "\n", encoding="utf-8")
+        # Compile now so running it never writes into the installed files.
+        if not compileall.compile_dir(str(stage), quiet=1):
+            return fail("the program didn't compile")
+        # The old program stays until the new one has been seen to run.
+        if problem := runs(stage, python, version):
+            return fail(f"the new program doesn't run with {python} ({problem}); nothing changed.")
+        swap(stage, program, old)
+        command.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(wrapper(python, program / "run.py"), encoding="utf-8")
+        tmp.chmod(0o755)
+        tmp.replace(command)
+    finally:
+        for leftover in (stage, old):
+            shutil.rmtree(leftover, ignore_errors=True)
+        tmp.unlink(missing_ok=True)
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--source", help="git URL updates come from (default: this clone's origin)")
@@ -121,32 +200,26 @@ def main(argv=None) -> int:
     python = interpreter()
     if any(ord(c) < 32 or ord(c) == 127 for c in python + str(home)):
         return fail("the Python or home folder path has control characters in it")
-    # Build the new copy next to the old one, then swap them, so a running job never sees half a program.
-    stage = program.parent / f".{APP}.{os.getpid()}.new"
-    old = program.parent / f".{APP}.{os.getpid()}.old"
-    stage.parent.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(stage, ignore_errors=True)
-    shutil.copytree(ROOT / "claude_api_cost", stage / "claude_api_cost",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    (stage / "run.py").write_text(RUN_PY, encoding="utf-8")
-    (stage / "install.json").write_text(json.dumps(
-        {"installer": INSTALLER, "version": version, "source": source, "python": python, "command": str(command),
-         "commit": commit()}, indent=2) + "\n", encoding="utf-8")
-    # Compile now so running it never writes into the installed files.
-    if not compileall.compile_dir(str(stage), quiet=1):
-        shutil.rmtree(stage, ignore_errors=True)
-        return fail("the program didn't compile")
-    if program.exists():
-        program.rename(old)
-    stage.rename(program)
-    shutil.rmtree(old, ignore_errors=True)
-
-    command.parent.mkdir(parents=True, exist_ok=True)
-    tmp = command.with_name(f".{APP}.{os.getpid()}.tmp")
-    tmp.write_text(f"#!/bin/sh\n{COMMAND_TAG}\n"
-                   f"exec {shlex.quote(python)} -I {shlex.quote(str(program / 'run.py'))} \"$@\"\n", encoding="utf-8")
-    tmp.chmod(0o755)
-    tmp.replace(command)
+    # A killed update must not leave half a program: terminate means "clean up and exit", like Ctrl-C.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(1))
+    # One install or update at a time; the job's launcher sees the lock too and doesn't take the
+    # program for missing meanwhile.
+    lock = linux.lock_path(program)
+    try:
+        fd = linux.acquire_lock(lock, wait=300)
+    except linux.InstallBusy as exc:
+        return fail(str(exc))
+    except OSError as exc:
+        return fail(f"can't take the install lock {lock}: {exc.strerror or exc}")
+    try:
+        rc = install_program(program, command, version, python, source)
+    finally:
+        if not program.exists():
+            lock.unlink(missing_ok=True)   # a failed first install leaves nothing, not even this file
+        linux.release_lock(fd)
+    if rc:
+        return rc
 
     print(f"Installed claude-api-cost {version} in {program}; the command is {command}.")
     if not source:

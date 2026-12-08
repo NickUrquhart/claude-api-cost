@@ -130,7 +130,7 @@ REMOVED_NAMES = ("GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "NO_PROXY", "HTTP_PR
                  "http_proxy", "https_proxy", "all_proxy")
 # Programs a test might reach by name; each is replaced by a fake that records the call and fails.
 FAKE_TOOLS = ("launchctl", "systemctl", "schtasks", "schtasks.exe", "taskkill", "taskkill.exe", "brew", "scoop",
-              "git", "gh", "open", "xdg-open", "curl", "wget", "powershell", "pwsh", "reg", "pip", "pipx")
+              "git", "gh", "open", "xdg-open", "curl", "wget", "powershell", "pwsh", "reg", "pip", "pipx", "crontab")
 FAKE_LOG = "calls.log"
 REG_WRITERS = ("CreateKey", "CreateKeyEx", "SetValue", "SetValueEx", "DeleteKey", "DeleteKeyEx", "DeleteValue",
                "OpenKey", "OpenKeyEx", "ConnectRegistry")
@@ -353,6 +353,7 @@ def _refuse_named_call_sites(monkeypatch, guard: Guard):
     monkeypatch.setattr(windows, "_registry", lambda: FakeRegistry())
     monkeypatch.setattr(windows, "_start_tray", refuse("tray"))
     monkeypatch.setattr(linux, "_systemctl", refuse("systemctl --user"))
+    monkeypatch.setattr(linux, "_crontab_list", lambda: "")  # the user's crontab is not looked at
     monkeypatch.setattr(updates, "latest_version", lambda: (_ for _ in ()).throw(updates.CheckFailed("not in tests")))
 
 

@@ -1269,8 +1269,8 @@ def test_linux_launcher_spares_foreign_files_status_lines_and_commands(tmp_path,
 def test_linux_unit_files_quote_and_escape(tmp_path):
     from claude_api_cost import linux
     text = linux.service_text("/usr/bin/python3", Path("/home/a b/50%/launcher.py"))
-    assert 'ExecStart=/usr/bin/python3 -I "/home/a b/50%%/launcher.py"' in text
-    assert "ExecStart=/usr/bin/python3 -I /home/me/.local/share/claude-api-cost/launcher.py" in \
+    assert 'sh /usr/bin/python3 "/home/a b/50%%/launcher.py"\n' in text
+    assert "sh /usr/bin/python3 /home/me/.local/share/claude-api-cost/launcher.py\n" in \
         linux.service_text("/usr/bin/python3", Path("/home/me/.local/share/claude-api-cost/launcher.py"))
     assert "OnCalendar=*-*-* *:*:00" in linux.timer_text()
     with pytest.raises(ValueError):  # a new line would start another directive
@@ -1286,7 +1286,7 @@ def test_linux_start_and_stop(tmp_path, monkeypatch):
     ddir = tmp_path / "data"
     notes = linux.start(install, ddir)
     service = (linux.units_dir() / linux.SERVICE).read_text()
-    assert f"ExecStart=/usr/bin/python3 -I {ddir / 'launcher.py'}" in service
+    assert f"sh /usr/bin/python3 {ddir / 'launcher.py'}\n" in service
     assert (linux.units_dir() / linux.TIMER).exists() and (ddir / "launcher.py").exists()
     assert calls == [("show-environment",), ("daemon-reload",), ("enable", "--now", linux.TIMER),
                      ("start", "--no-block", linux.SERVICE)]
@@ -1341,7 +1341,7 @@ def test_linux_installer_installs_into_home_and_replaces_in_place(tmp_path):
     out = subprocess.run([str(command), "--version"], env=env, capture_output=True, text=True, timeout=60)
     assert out.stdout.strip() == f"claude-api-cost {__version__}"
     assert linux.linux_install(program / "claude_api_cost" / "linux.py")["program"] == program
-    assert install().returncode == 0 and not list(program.parent.glob(".claude-api-cost.*"))  # swapped, nothing left
+    assert install().returncode == 0 and not [p for p in program.parent.glob(".claude-api-cost.*") if p.name != linux.LOCK]  # swapped, nothing left
     command.write_text("#!/bin/sh\nexec pipx-thing\n")
     r = install()
     assert r.returncode == 1 and "wasn't written by this installer" in r.stderr

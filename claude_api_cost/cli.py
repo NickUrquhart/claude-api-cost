@@ -440,17 +440,69 @@ def cmd_open(args):
     return 0
 
 
+# What the background job's code raises when the system refuses (the rest are ValueError and OSError,
+# which main() already reports on one line).
+_JOB_ERRORS = (RuntimeError, subprocess.SubprocessError)
+
+
+def _job_failed(exc: Exception) -> int:
+    print(f"Error: {exc if isinstance(exc, RuntimeError) else _describe(exc)}", file=sys.stderr)
+    return 1
+
+
+def _stop_background(ddir: Path) -> list[str]:
+    if sys.platform == "win32":
+        from . import windows
+        return windows.stop(ddir)
+    if sys.platform.startswith("linux"):
+        from . import linux
+        return linux.stop(ddir)
+    return background.stop(ddir)
+
+
+def _background_set_up(ddir: Path) -> bool:
+    """Is a background job (or our status line setting) in place that depends on this data folder?
+    Only for the default folder, or one holding a launcher (Linux and Windows jobs run it from there)."""
+    if ddir != config.data_dir() and not (ddir / "launcher.py").exists():
+        return False
+    if sys.platform == "win32":
+        from . import windows
+        running = windows.is_running()
+    elif sys.platform.startswith("linux"):
+        from . import linux
+        running = linux.is_running()
+    else:
+        running = background.is_running()
+    return running or background.statusline_is_ours()
+
+
 def cmd_delete_data(args):
+    """Delete the data folder. The background job runs from it (the launcher on Linux and Windows) or
+    would recreate it (macOS), and the status line setting's saved original lives in it, so a job
+    left running would fail every minute or quietly refill the folder. So the job and the status line
+    setting are stopped first, which the question says, and the folder is deleted last."""
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     if not ddir.exists():
         print(f"Nothing to delete: {ddir} does not exist.")
         return 0
-    uninstall.check_data_folder(ddir)
-    if not args.yes and not _confirm(f"Delete {ddir}: settings, usage data, price history and the report?"):
+    uninstall.check_data_folder(ddir)  # refuse up front, before anything is stopped
+    stopping = _background_set_up(ddir)
+    question = f"Delete {ddir}: settings, usage data, price history and the report?"
+    if stopping:
+        question += " The background job and the Claude Code status line setting are stopped first."
+    if not args.yes and not _confirm(question):
         print("Nothing deleted.")
         return 1
+    try:
+        if stopping:
+            print("\n".join(_stop_background(ddir)))
+    except _JOB_ERRORS as exc:
+        print("Nothing deleted.")
+        return _job_failed(exc)
     uninstall.remove_data_folder(ddir)
-    print(f"Deleted {ddir}. To remove the program too, use `claude-api-cost uninstall` instead.")
+    print(f"Deleted {ddir}." + (" To set up again: `claude-api-cost init`, then `claude-api-cost start`."
+                                if stopping else ""))
+    print("To remove the program too, use `claude-api-cost uninstall` instead.")
     return 0
 
 
@@ -485,6 +537,13 @@ def cmd_statusline(args):
 
 
 def cmd_start(args):
+    try:
+        return _start(args)
+    except _JOB_ERRORS as exc:
+        return _job_failed(exc)
+
+
+def _start(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     if sys.platform == "win32":
         from . import windows
@@ -505,14 +564,10 @@ def cmd_start(args):
 
 def cmd_stop(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
-    if sys.platform == "win32":
-        from . import windows
-        print("\n".join(windows.stop(ddir)))
-    elif sys.platform.startswith("linux"):
-        from . import linux
-        print("\n".join(linux.stop(ddir)))
-    else:
-        print("\n".join(background.stop(ddir)))
+    try:
+        print("\n".join(_stop_background(ddir)))
+    except _JOB_ERRORS as exc:
+        return _job_failed(exc)
     return 0
 
 
@@ -558,6 +613,10 @@ def cmd_uninstall(args):
             print(f"Could not remove {p}", file=sys.stderr)
         if problems:
             return 1
+        if sys.platform.startswith("linux"):  # a cron line is the user's own file: say, don't edit
+            from . import linux
+            for note in linux.cron_advice(Path(hb["command"]) if hb and hb.get("command") else None):
+                print(note)
         if args.keep_data and ddir.exists():
             print(f"Removed. Your data folder is kept: {ddir}")
         else:

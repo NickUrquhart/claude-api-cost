@@ -113,6 +113,37 @@ jobs:
           test ! -e "$DATA/last_error.txt"
           echo 'update: newer release installed, everything in place'
 
+      - name: A Python upgrade, an update killed half way, and delete-data
+        run: |
+          . packaging/linux/ci-checks.sh
+          # The Python it was installed with disappears: the command and the job still work.
+          sed -i 's|^py=.*|py=/nonexistent/python3|' ~/.local/bin/claude-api-cost
+          claude-api-cost --version
+          sed -i 's|^ExecStart=/bin/sh -c \(.*\) sh [^ ]* |ExecStart=/bin/sh -c \1 sh /nonexistent/python3 |' ~/.config/systemd/user/claude-api-cost-refresh.service
+          grep -q 'sh /nonexistent/python3 ' ~/.config/systemd/user/claude-api-cost-refresh.service
+          systemctl --user daemon-reload
+          rm -f "$DATA/report.html"
+          systemctl --user start claude-api-cost-refresh.service
+          wait_for "the job to run without its Python" test -f "$DATA/report.html"
+          # An update killed between its two renames: the old program is put back, nothing is cleaned up.
+          mv ~/.local/lib/claude-api-cost ~/.local/lib/.claude-api-cost.1.old
+          sed -i 's/^GRACE = .*/GRACE = 0/' "$DATA/launcher.py"
+          systemctl --user start claude-api-cost-refresh.service
+          wait_for "the program to be put back" test -f ~/.local/lib/claude-api-cost/install.json
+          test -f "$DATA/config.json"
+          claude-api-cost --version
+          # delete-data stops the job and the status line first, so nothing fails or refills the folder.
+          claude-api-cost delete-data --yes
+          test ! -e "$DATA"
+          if systemctl --user is-active --quiet claude-api-cost-refresh.timer; then echo "timer still active"; exit 1; fi
+          test ! -L "$UNITS/timers.target.wants/claude-api-cost-refresh.timer"
+          if our_status_line; then echo "status line still set"; exit 1; fi
+          claude-api-cost init
+          claude-api-cost start
+          assert_installed
+          wait_for "the report" test -f "$DATA/report.html"
+          echo 'lifecycle: fallback Python, killed update and delete-data all fine'
+
       - name: claude-api-cost uninstall --keep-data keeps only the data
         run: |
           . packaging/linux/ci-checks.sh
