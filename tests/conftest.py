@@ -213,6 +213,8 @@ class Guard:
 
 def _write_fakes(folder: Path):
     for name in FAKE_TOOLS:
+        if sys.platform == "win32" and "." in name:
+            continue  # a text file named .exe would be found first and fail to start, not record
         fake = folder / name
         fake.write_text(f'#!/bin/sh\necho "{name} $*" >> "{folder / FAKE_LOG}"\necho "fake {name}" >&2\nexit 99\n')
         fake.chmod(0o755)

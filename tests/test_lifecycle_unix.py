@@ -7,7 +7,7 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -333,6 +333,7 @@ def test_stop_also_stops_the_service_and_waits_for_it(tmp_path, monkeypatch):
     assert calls[:2] == [("disable", "--now", linux.TIMER), ("stop", linux.SERVICE)]   # `stop` returns once it ended
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="background.py is the macOS module (os.getuid)")
 def test_macos_remove_waits_until_the_job_is_unloaded(tmp_path, monkeypatch):
     events = []
     state = {"prints": 0}
@@ -433,7 +434,7 @@ def test_uninstall_prints_the_cron_advice(tmp_path, monkeypatch, capsys):
 # ------------------------------------------------------------------ 8. $ in ExecStart
 
 def test_dollar_signs_in_paths_are_escaped_for_systemd():
-    text = linux.service_text("/usr/bin/python3", Path("/home/a$b/${HOME}/launcher.py"))
+    text = linux.service_text("/usr/bin/python3", PurePosixPath("/home/a$b/${HOME}/launcher.py"))
     line = next(l for l in text.splitlines() if l.startswith("ExecStart="))
     assert '"/home/a$$b/$${HOME}/launcher.py"' in line
     assert not re.search(r"(?<!\$)\$(?!\$)", line.replace("$$", ""))   # every $ is doubled, the script's too

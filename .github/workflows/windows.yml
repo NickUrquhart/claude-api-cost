@@ -340,7 +340,9 @@ jobs:
           scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
           Assert-Installed
+          Suspend-Job   # Scoop refuses to remove Python while the job's pythonw is running
           scoop uninstall python
+          if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/python/current')) { throw 'Python is still installed' }
           if (-not (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost'))) { throw "claude-api-cost went with Python" }
           # Python is gone, so the hook has to do it all in PowerShell.
           scoop uninstall claude-api-cost
@@ -354,9 +356,10 @@ jobs:
           scoop install (Resolve-Path dist/claude-api-cost.json).Path
           claude-api-cost start
           Assert-Installed
+          Suspend-Job   # Scoop refuses to remove Python while the job's pythonw is running
           scoop uninstall python
+          if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/python/current')) { throw 'Python is still installed' }
           # As if Python had been gone for longer than the grace period:
-          Suspend-Job
           $w = Join-Path $Data 'launcher.vbs'
           (Get-Content $w -Raw -Encoding Unicode) -replace '(?m)^Const GRACE = [^\r\n]*', 'Const GRACE = 0' |
             Set-Content $w -NoNewline -Encoding Unicode

@@ -220,6 +220,7 @@ def test_without_sandbox_exec_no_child_starts(guard, monkeypatch, tmp_path):
     assert len(guard.forgive()) == 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandbox profile is macOS's: POSIX paths")
 def test_sandbox_profile_quotes_paths_and_lists_only_what_is_allowed(tmp_path):
     import conftest
     odd = tmp_path / 'we"ird\\name'
@@ -235,6 +236,7 @@ def test_sandbox_profile_quotes_paths_and_lists_only_what_is_allowed(tmp_path):
     assert '(subpath "/Users/someone/.claude")' in profile[allows_end:]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the sandbox profile is macOS's: POSIX paths")
 def test_no_computed_allow_can_cover_the_home_folder(tmp_path):
     import conftest
     home = tmp_path / "home"

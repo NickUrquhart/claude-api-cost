@@ -267,7 +267,7 @@ _LAUNCHER = r'''# claude-api-cost background job (Linux). Written by `claude-api
 # nothing but claude-api-cost's files), the claude-api-cost command (only if it is the
 # installer's), and then this job. An install or update in progress (it holds a lock) never counts
 # as "missing", and an update killed half way is undone (the old program is put back).
-import errno, fcntl, json, os, re, shutil, subprocess, sys, time
+import errno, json, os, re, shutil, subprocess, sys, time
 
 RUN = {run!r}
 DATA = {data!r}
@@ -316,7 +316,11 @@ def take_lock():
     except OSError:
         return -1
     try:
+        import fcntl  # here, not at the top: the shared settings code is also exercised on other systems
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        os.close(fd)
+        return -1
     except OSError as exc:
         os.close(fd)
         return None if exc.errno in (errno.EAGAIN, errno.EACCES) else -1
