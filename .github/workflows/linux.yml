@@ -107,7 +107,7 @@ jobs:
           test "$(claude-api-cost --version)" = "claude-api-cost 99.1.0"
           assert_installed
           test -f "$DATA/report.html"
-          if find ~/.local/lib -maxdepth 1 -name '.claude-api-cost.*' | grep -q .; then exit 1; fi   # nothing left from the swap
+          if find ~/.local/lib -maxdepth 1 -name '.claude-api-cost.*' ! -name '.claude-api-cost.lock' | grep -q .; then exit 1; fi   # nothing left from the swap (the lock stays while installed)
           if find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'claude-api-cost-*' | grep -q .; then exit 1; fi  # nor from the download
           systemctl --user start claude-api-cost-refresh.service              # the job runs the new version
           test ! -e "$DATA/last_error.txt"

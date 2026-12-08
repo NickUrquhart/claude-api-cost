@@ -99,6 +99,8 @@ def _real(path) -> str:
 
 
 def _user_temp_dir() -> list[str]:
+    if sys.platform != "darwin":
+        return []  # only the macOS sandbox uses it (and Windows has no confstr)
     try:
         return [_real(os.confstr(_CS_DARWIN_USER_TEMP_DIR))]
     except (ValueError, OSError):

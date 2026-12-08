@@ -321,9 +321,12 @@ jobs:
           claude-api-cost start
           Assert-Installed
           # As if the program had been gone for longer than the grace period:
+          Suspend-Job
           $l = Join-Path $Data 'launcher.py'
           (Get-Content $l -Raw) -replace '(?m)^RUN = .*$', "RUN = r'C:\nonexistent\run.py'" -replace '(?m)^GRACE = .*$', 'GRACE = 0' |
             Set-Content $l -NoNewline
+          if ((Get-Content $l -Raw) -notmatch "(?m)^GRACE = 0") { throw 'the edit to launcher.py did not take' }
+          Resume-Job
           schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
           Wait-For { -not (Test-Path $Data) } 'the background job to clean up after itself'
           Assert-Removed
@@ -352,9 +355,12 @@ jobs:
           Assert-Installed
           scoop uninstall python
           # As if Python had been gone for longer than the grace period:
+          Suspend-Job
           $w = Join-Path $Data 'launcher.vbs'
           (Get-Content $w -Raw -Encoding Unicode) -replace '(?m)^Const GRACE = [^\r\n]*', 'Const GRACE = 0' |
             Set-Content $w -NoNewline -Encoding Unicode
+          if ((Get-Content $w -Raw -Encoding Unicode) -notmatch '(?m)^Const GRACE = 0') { throw 'the edit to launcher.vbs did not take' }
+          Resume-Job
           # The first run notes that Python is missing, the second cleans up.
           schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
           Start-Sleep 5

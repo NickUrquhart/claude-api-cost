@@ -24,6 +24,16 @@ function Wait-For([scriptblock]$Condition, [string]$What, [int]$Seconds = 90) {
     throw "timed out waiting for $What"
 }
 
+# Before a step edits the job's scripts: a refresh started by `start` may still be running, and a
+# refresh rewrites those scripts to the current version (that is how updates reach them), which
+# would undo the edit. So pause the task and wait until nothing of the job is running.
+function Suspend-Job {
+    schtasks /Change /TN 'claude-api-cost refresh' /DISABLE | Out-Null
+    Wait-For { -not @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='wscript.exe'" |
+                     Where-Object { $_.CommandLine -like '*claude-api-cost*' }).Count } 'the running refresh to finish' 120
+}
+function Resume-Job { schtasks /Change /TN 'claude-api-cost refresh' /ENABLE | Out-Null }
+
 function Test-Task {
     schtasks /Query /TN 'claude-api-cost refresh' *> $null
     $found = $LASTEXITCODE -eq 0
