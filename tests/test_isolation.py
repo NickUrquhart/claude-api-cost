@@ -1,5 +1,6 @@
 """The isolation in conftest.py must itself be proven: if a guard silently stopped working, the next
 careless test could remove the owner's real background jobs again."""
+import json
 import os
 import socket
 import subprocess
@@ -10,7 +11,7 @@ import webbrowser
 from pathlib import Path
 
 import pytest
-from conftest import FakeRegistry, RealSystemTouched
+from conftest import HOME_LIKE, FakeRegistry, RealSystemTouched
 
 pytest_plugins = ["pytester"]  # to run a throwaway test file under the real conftest.py
 
@@ -93,6 +94,25 @@ def test_allowed_children_get_path_with_fakes_first_whatever_env_they_pass(tmp_p
         own.write_text("#!/bin/sh\necho ok\n")
         own.chmod(0o755)
     assert subprocess.run([str(own)], capture_output=True, text=True).stdout.strip() == "ok"  # under the temp folders
+
+
+@pytest.mark.parametrize("given", ["unset", "elsewhere", "own"])
+def test_children_never_get_the_real_home_whatever_env_they_pass(tmp_path, guard, given):
+    # The guards are patches in this process; a child started without HOME would fall back to the
+    # account's real home. So the home-like variables a child sees are the made-up ones, unless the
+    # test points them into its own folders.
+    script = tmp_path / "show.py"
+    script.write_text(f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {HOME_LIKE!r}}}))")
+    env = {k: v for k, v in os.environ.items() if k not in HOME_LIKE}
+    own = str(tmp_path / "own-home")
+    if given == "elsewhere":
+        env.update({k: os.path.abspath(os.sep) for k in HOME_LIKE})  # the root folder: outside the test's folders
+    elif given == "own":
+        env["HOME"] = own
+    out = subprocess.run([sys.executable, "-I", str(script)], env=env, capture_output=True, text=True)
+    seen = json.loads(out.stdout)
+    for key in HOME_LIKE:
+        assert seen[key] == (own if given == "own" and key == "HOME" else guard.hermetic[key]), key
 
 
 # A harmless program outside the test's folders, by absolute path.

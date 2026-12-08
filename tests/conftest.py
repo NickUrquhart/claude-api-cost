@@ -156,6 +156,10 @@ class RealSystemTouched(BaseException):
 
 # Variables that could point a test (or a child) at the real user's tools, accounts or settings.
 REMOVED_PREFIXES = ("HOMEBREW_", "GIT_", "GH_", "SSH_", "ANTHROPIC_", "CLAUDE_", "SCOOP", "XDG_")
+# Variables that name a home, data, config or temporary folder: a child may only have them inside the
+# test's own folders (Guard.child_env).
+HOME_LIKE = ("HOME", "USERPROFILE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "CLAUDE_CONFIG_DIR", "TMPDIR", "TEMP",
+             "TMP", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "GIT_CONFIG_GLOBAL")
 REMOVED_NAMES = ("GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "NO_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                  "http_proxy", "https_proxy", "all_proxy")
 # Programs a test might reach by name; each is replaced by a fake that records the call and fails.
@@ -176,6 +180,7 @@ class Guard:
         self.allowed: set[str] = set()
         self.in_popen = False  # True while an allowed Popen starts its child (3.13 uses os.posix_spawn)
         self.sandbox_writable = [*self.tmp_roots, *_user_temp_dir()]  # macOS: where a child may write
+        self.hermetic: dict[str, str] = {}  # the made-up environment, forced on every child
 
     def violation(self, what: str):
         self.violations.append(what)
@@ -204,9 +209,24 @@ class Guard:
             return True
         return any(real.startswith(root + os.sep) for root in self.tmp_roots)
 
+    def in_tmp(self, value) -> bool:
+        if not value or not os.path.isabs(value):
+            return False
+        real = os.path.realpath(value)
+        return any(real == root or real.startswith(root + os.sep) for root in self.tmp_roots)
+
     def child_env(self, env):
-        """The environment for an allowed child: PATH starts with the fakes."""
-        env = dict(os.environ if env is None else env)
+        """The environment for an allowed child: never the real home, PATH starts with the fakes.
+
+        The guards in this file are patches inside the test process; a child doesn't inherit them.
+        So whatever environment a test hands its child, every home-like variable either points into
+        the test's own folders or gets the made-up value. Left unset, HOME would make the child's
+        expanduser fall back to the account's real home."""
+        env = {k: v for k, v in (os.environ if env is None else env).items() if k not in REMOVED_NAMES}
+        for key, value in self.hermetic.items():
+            if key in HOME_LIKE and self.in_tmp(env.get(key)):
+                continue  # the test's own choice, inside its own folders
+            env[key] = value
         env["PATH"] = os.pathsep.join([str(self.stubs), env.get("PATH", "")]) if env.get("PATH") else str(self.stubs)
         return env
 
@@ -347,7 +367,9 @@ class _Refuser:
         self._guard.violation(f"a test tried to use {self._name}.{attr}")
 
 
-def _hermetic_environment(monkeypatch, home: Path, scratch: Path, stubs: Path):
+def _hermetic_environment(monkeypatch, home: Path, scratch: Path, stubs: Path) -> dict[str, str]:
+    """Set the made-up environment; return it, for the children (Guard.child_env)."""
+    made_up = {}
     for key in list(os.environ):
         if key.startswith(REMOVED_PREFIXES) or key in REMOVED_NAMES:
             monkeypatch.delenv(key)
@@ -360,12 +382,14 @@ def _hermetic_environment(monkeypatch, home: Path, scratch: Path, stubs: Path):
         "LOCALAPPDATA": home / "AppData" / "Local", "CLAUDE_CONFIG_DIR": home / ".claude",
         "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch, **xdg,
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": git_config, "GIT_TERMINAL_PROMPT": "0",
+        "HOMEDRIVE": "",
     }.items():
         monkeypatch.setenv(key, str(value))
-    monkeypatch.setenv("HOMEDRIVE", "")
+        made_up[key] = str(value)
     monkeypatch.setenv("PATH", os.pathsep.join([str(stubs), os.environ.get("PATH", "")]))
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    return made_up
 
 
 def _refuse_named_call_sites(monkeypatch, guard: Guard):
@@ -396,7 +420,7 @@ def _isolate_from_this_computer(tmp_path_factory, monkeypatch):
     stubs = tmp_path_factory.mktemp("fakebin")
     _write_fakes(stubs)
     guard = Guard([tmp_path_factory.getbasetemp()], stubs)
-    _hermetic_environment(monkeypatch, home, scratch, stubs)
+    guard.hermetic = _hermetic_environment(monkeypatch, home, scratch, stubs)
     _patch_processes(monkeypatch, guard)
     _patch_network_and_desktop(monkeypatch, guard)
     _refuse_named_call_sites(monkeypatch, guard)
