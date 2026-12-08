@@ -85,10 +85,10 @@ def test_missing_or_odd_key_is_refused_without_echo(monkeypatch):
     monkeypatch.delenv(chat_export.KEY_VAR)
     with pytest.raises(chat_export.ChatApiError, match="ANTHROPIC_API_KEY"):
         chat_export.CountTokensClient()
-    monkeypatch.setenv(chat_export.KEY_VAR, "sk-ant-bad\nkey")
+    monkeypatch.setenv(chat_export.KEY_VAR, "fake-bad\nkey")
     with pytest.raises(chat_export.ChatApiError) as e:
         chat_export.CountTokensClient()
-    assert "sk-ant" not in str(e.value)
+    assert "fake-bad" not in str(e.value)
 
 
 def test_retries_honour_retry_after_with_cap(monkeypatch):
