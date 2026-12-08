@@ -23,6 +23,12 @@ from pathlib import Path
 from . import background, config
 
 FORMULA = "claude-api-cost"
+TAP = "nickurquhart/claude-api-cost"
+# Homebrew keys a formula's trust entry by its tap's git address (lower case). A tap switched from
+# SSH to HTTPS (or back) keeps an entry under the old address that `untrust` by name no longer
+# finds, so this tap's two addresses are untrusted as well.
+TRUST_KEYS = tuple(f"{address}/{FORMULA}" for address in (
+    "git@github.com:nickurquhart/claude-api-cost.git", "https://github.com/nickurquhart/claude-api-cost.git"))
 REPORT_NAME = "report.html"
 ERROR_NAME = "last_error.txt"
 # Everything this tool ever writes in its data folder. Deletion refuses a folder that
@@ -138,9 +144,10 @@ def plan(ddir: Path, keep_data: bool = False, hb: dict | None = None) -> list[tu
         steps.append(("the program", _brew_step("uninstall", "--formula", full)))
         steps.append(("Homebrew's cached download and install logs for it", _remove_leftovers))
         if hb["tap"]:
+            names = [full, *(TRUST_KEYS if hb["tap"].lower() == TAP else ())]
+            untrust = [_brew_step("untrust", "--formula", n, ok_if=("Not trusted", "Unknown command")) for n in names]
             steps.append((f"Homebrew's trust entry for it and the tap {hb['tap']}",
-                          lambda: (_brew_step("untrust", "--formula", full, ok_if=("Not trusted", "Unknown command"))(),
-                                   _brew_step("untap", hb["tap"])())))
+                          lambda: ([step() for step in untrust], _brew_step("untap", hb["tap"])())))
     return steps
 
 

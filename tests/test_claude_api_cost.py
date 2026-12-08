@@ -453,6 +453,20 @@ def test_uninstall_removes_everything_in_order(tmp_path, monkeypatch):
     assert ("uninstall", "--formula", "someone/claude-api-cost/claude-api-cost") in calls
 
 
+def test_uninstall_removes_this_taps_trust_entries_under_both_addresses(tmp_path, monkeypatch):
+    # Homebrew keys trust by the tap's address: after switching the tap from SSH to HTTPS an entry
+    # under the old address is left, which untrusting by name doesn't find.
+    from claude_api_cost import uninstall
+    calls, _cache, _logs = _fake_brew(tmp_path, monkeypatch)
+    steps = uninstall.plan(tmp_path / "no-data", hb={"prefix": tmp_path, "tap": "nickurquhart/claude-api-cost"})
+    assert uninstall.run(steps) == []
+    untrusted = [c[2] for c in calls if c[0] == "untrust"]
+    assert untrusted == ["nickurquhart/claude-api-cost/claude-api-cost",
+                         "git@github.com:nickurquhart/claude-api-cost.git/claude-api-cost",
+                         "https://github.com/nickurquhart/claude-api-cost.git/claude-api-cost"]
+    assert [c[0] for c in calls if c != ("--cache",)][-1] == "untap"
+
+
 def test_uninstall_refuses_before_touching_anything(tmp_path, monkeypatch):
     from claude_api_cost import uninstall
     calls, _cache, _logs = _fake_brew(tmp_path, monkeypatch)

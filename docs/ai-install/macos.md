@@ -32,8 +32,14 @@ brew tap nickurquhart/claude-api-cost https://github.com/NickUrquhart/claude-api
 
 If `brew tap` says the tap already exists with another address, leave it: it works as it
 is (an SSH address keeps working for people whose SSH key is set up). To switch it to
-HTTPS, with the person's agreement:
-`git -C "$(brew --repository nickurquhart/claude-api-cost)" remote set-url origin https://github.com/NickUrquhart/claude-api-cost.git`.
+HTTPS, with the person's agreement (Homebrew records trust by the tap's address, so untrust
+before and trust again after):
+
+```sh
+brew untrust --formula nickurquhart/claude-api-cost/claude-api-cost
+git -C "$(brew --repository nickurquhart/claude-api-cost)" remote set-url origin https://github.com/NickUrquhart/claude-api-cost.git
+brew trust --formula nickurquhart/claude-api-cost/claude-api-cost
+```
 
 ## 3. Install
 

@@ -69,8 +69,14 @@ claude-api-cost open     # open the report
 Homebrew fetches the repository over HTTPS; nothing is signed in and no token is stored.
 Homebrew only installs third-party formulae you have trusted, hence the `brew trust` line.
 
-If you added the tap earlier with the SSH address, it keeps working. To switch it to HTTPS:
-`git -C "$(brew --repository nickurquhart/claude-api-cost)" remote set-url origin https://github.com/NickUrquhart/claude-api-cost.git`.
+If you added the tap earlier with the SSH address, it keeps working. To switch it to HTTPS
+(Homebrew records trust by the tap's address, so trust the formula again afterwards):
+
+```bash
+brew untrust --formula nickurquhart/claude-api-cost/claude-api-cost
+git -C "$(brew --repository nickurquhart/claude-api-cost)" remote set-url origin https://github.com/NickUrquhart/claude-api-cost.git
+brew trust --formula nickurquhart/claude-api-cost/claude-api-cost
+```
 
 ### Windows 10 or 11 (Scoop)
 
