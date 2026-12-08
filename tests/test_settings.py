@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import sys
 import types
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -17,6 +17,12 @@ OURS = {"type": "command", "command": "/opt/homebrew/opt/claude-api-cost/bin/cla
 KINDS = ["python", "linux", "windows"]
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions and symlinks")
 mac_only = pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS osascript")
+
+
+@pytest.fixture
+def osascript(allow_process):
+    """The JXA tests run the real osascript (sandboxed on files the test made; see conftest.py)."""
+    allow_process("/usr/bin/osascript")
 
 
 @pytest.fixture(autouse=True)
@@ -248,6 +254,7 @@ def test_a_file_that_is_not_a_json_object_is_never_edited(content, tmp_path, mon
         assert snapshot(p) == before and not (tmp_path / "data").exists()
 
 
+@posix_only  # background.py is the macOS module (launchd domain from os.getuid)
 def test_stop_carries_on_with_its_other_steps_when_settings_cannot_be_edited(tmp_path, monkeypatch):
     p = put(b"{broken")
     for label in (background.REFRESH_LABEL, background.MENUBAR_LABEL):
@@ -348,8 +355,9 @@ def test_only_a_dict_with_a_command_string_can_be_ours(value, tmp_path):
 
 def test_what_the_tool_writes_is_what_it_recognises(tmp_path):
     from claude_api_cost import windows
-    for exe in (Path("/opt/homebrew/opt/claude-api-cost/bin/claude-api-cost"),
-                Path("/Users/o'brien/My Tools/claude-api-cost"), Path("/home/me/.local/bin/claude-api-cost")):
+    for exe in (PurePosixPath("/opt/homebrew/opt/claude-api-cost/bin/claude-api-cost"),  # macOS/Linux paths,
+                PurePosixPath("/Users/o'brien/My Tools/claude-api-cost"),             # whatever runs the test
+                PurePosixPath("/home/me/.local/bin/claude-api-cost")):
         assert background.is_ours({"command": background.statusline_command(exe)})
     for base in ("C:/Users/someone/scoop", "C:/Users/Some One/scoop"):
         cmd = windows.statusline_command(Path(base) / "apps/python/current/python.exe",
@@ -363,6 +371,7 @@ def jxa(*args, text=None):
 
 
 @mac_only
+@pytest.mark.usefixtures("osascript")
 @pytest.mark.parametrize("command", OURS_FORMS + NOT_OURS)
 def test_the_macos_wrapper_agrees_on_what_is_ours(command):
     r = jxa("--ours", command)
@@ -457,6 +466,7 @@ def test_linux_start_refuses_an_invalid_settings_file_before_installing_anything
 # ---------------------------------------------------------------- the macOS wrapper's JavaScript
 
 @mac_only
+@pytest.mark.usefixtures("osascript")
 def test_the_macos_wrapper_script_restores_keeps_mode_and_symlink(tmp_path):
     mine = {"type": "command", "command": "mine.sh"}
     real = tmp_path / "dotfiles" / "settings.json"
@@ -478,6 +488,7 @@ def test_the_macos_wrapper_script_restores_keeps_mode_and_symlink(tmp_path):
 
 
 @mac_only
+@pytest.mark.usefixtures("osascript")
 @pytest.mark.parametrize("content", [b"{nope", b"[]", b'{"statusLine": {"command": "~/bin/claude-api-cost-wrapper statusline"}}',
                                      b'{"statusLine": "claude-api-cost statusline"}'])
 def test_the_macos_wrapper_script_leaves_unsafe_or_foreign_files_alone(content, tmp_path):

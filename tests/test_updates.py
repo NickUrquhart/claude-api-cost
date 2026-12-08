@@ -182,7 +182,8 @@ def test_an_old_install_record_with_a_token_is_scrubbed_atomically(tmp_path):
     text = f.read_text()
     assert TOKEN not in text and json.loads(text)["source"] == "https://github.com/o/r.git"
     assert json.loads(text)["commit"] == SHA  # the rest is kept
-    assert (f.stat().st_mode & 0o7777) == 0o640  # permissions kept
+    if os.name != "nt":
+        assert (f.stat().st_mode & 0o7777) == 0o640  # permissions kept
     assert sorted(p.name for p in program.iterdir()) == ["install.json"]  # no temporary file left
     assert updates.scrub_recorded_source(program) is None  # nothing more to do
 
@@ -469,10 +470,11 @@ def test_brew_runs_without_any_prompt(tmp_path, monkeypatch):
 def _linux(tmp_path, source=SSH, commit=SHA):
     program = Path.home() / ".local" / "lib" / "claude-api-cost"
     program.mkdir(parents=True, exist_ok=True)
-    rec = {"installer": "claude-api-cost-linux", "version": "0.8.0", "source": source, "python": "/usr/bin/python3",
+    python = sys.executable  # an absolute path on every OS (the record is refused otherwise)
+    rec = {"installer": "claude-api-cost-linux", "version": "0.8.0", "source": source, "python": python,
            "command": str(Path.home() / ".local" / "bin" / "claude-api-cost")}
     (program / "install.json").write_text(json.dumps(rec))
-    return {"program": program, "source": source, "python": "/usr/bin/python3"}
+    return {"program": program, "source": source, "python": python}
 
 
 def linux_world(monkeypatch, install, *, on_main=0, tag_sha=SHA, recorded=SHA, version="9.9.9", clone_rc=0,

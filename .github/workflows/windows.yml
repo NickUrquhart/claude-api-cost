@@ -145,9 +145,11 @@ jobs:
       - name: Build the release zip and manifest
         shell: pwsh
         run: |
-          rustup target add aarch64-pc-windows-msvc
-          cargo build --locked --release --manifest-path tray/Cargo.toml --target x86_64-pc-windows-msvc
-          cargo build --locked --release --manifest-path tray/Cargo.toml --target aarch64-pc-windows-msvc
+          # Built from inside tray/, so rustup uses the compiler tray/rust-toolchain.toml pins (as the release does).
+          Push-Location tray
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+          Pop-Location
           $t = 'tray/target'
           $ver = (Select-String -Path claude_api_cost/__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
           python packaging/windows/build.py --tray-x64 "$t/x86_64-pc-windows-msvc/release/claude-api-cost-tray.exe" `
