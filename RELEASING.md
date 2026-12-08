@@ -5,7 +5,7 @@ For the maintainer. Nothing here is needed to use the tool.
 A release is a version tag on `main`. The `release` workflow
 (`.github/workflows/release.yml`) refuses to build one unless the tag is a version like
 `v0.8.2`, its commit is on `main`, the version in every file matches the tag, and the
-`windows` and `linux` workflows passed for that very commit.
+`windows`, `linux` and `macos` workflows passed for that very commit.
 
 ## Steps
 
@@ -56,9 +56,3 @@ A release is a version tag on `main`. The `release` workflow
 7. Each computer's menu (or, on Linux, the report) shows the update within a day, and
    `claude-api-cost update` installs it. Linux installs come straight from the tag, so they
    need no extra step.
-
-## Next release: regenerate the bucket manifest
-
-The Scoop uninstaller hook changed since `bucket/claude-api-cost.json` was last generated.
-At the next release, replace the bucket file with the new manifest as in step 5, then
-restore the strict equality check in the bucket test in `tests/test_updates.py`.

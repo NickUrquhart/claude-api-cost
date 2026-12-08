@@ -277,9 +277,7 @@ def test_the_build_and_the_updater_share_one_template_and_the_bucket_matches_it(
     assert scoop_manifest.OWN_UNINSTALL_ENV == uninstall.OWN_UNINSTALL_ENV
     bucket = json.loads((REPO_ROOT / "bucket" / "claude-api-cost.json").read_text())
     rebuilt = scoop_manifest.manifest(bucket["version"], bucket["url"], bucket["hash"])
-    # A release's bucket file is exactly what the template makes. (The hook's text is left out until the
-    # next release rewrites the bucket file: the updater always installs from the template anyway.)
-    assert {**bucket, "uninstaller": None} == {**rebuilt, "uninstaller": None}
+    assert bucket == rebuilt   # a release's bucket file is exactly what the template makes
 
 
 # ------------------------------------------------------------------ Windows: check, download, install
