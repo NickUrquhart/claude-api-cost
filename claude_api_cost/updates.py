@@ -63,10 +63,17 @@ def is_newer(latest: str | None, current: str = __version__) -> bool:
     return bool(a and b and a > b)
 
 
-def _run(cmd: list[str], env: dict | None = None, timeout: int = TIMEOUT, quiet: bool = True):
+# Scoop runs in PowerShell, which writes in the console's code page; git, gh, brew and Python write UTF-8.
+CONSOLE = "oem" if sys.platform == "win32" else "utf-8"
+
+
+def _run(cmd: list[str], env: dict | None = None, timeout: int = TIMEOUT, quiet: bool = True,
+         encoding: str = "utf-8"):
+    """Output is decoded leniently: on a localised Windows a byte the code page doesn't expect
+    must never turn an update into a crash (text=True would use the ANSI code page, strictly)."""
     kw = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # no console window
-    return subprocess.run(cmd, env=env, timeout=timeout, text=True, stdin=subprocess.DEVNULL,
-                          capture_output=quiet, **kw)
+    return subprocess.run(cmd, env=env, timeout=timeout, encoding=encoding, errors="replace",
+                          stdin=subprocess.DEVNULL, capture_output=quiet, **kw)
 
 
 def _last_line(r) -> str:
@@ -403,14 +410,15 @@ def update_scoop(install: dict, version: str, source: Path | None, quiet: bool) 
             if not target.exists():
                 created.insert(0, target)
             target.write_text(json.dumps(m, indent=4) + "\n", encoding="ascii")
-        r = _run([scoop, "update", FORMULA, "--independent"], timeout=INSTALL_TIMEOUT, quiet=quiet)
+        r = _run([scoop, "update", FORMULA, "--independent"], timeout=INSTALL_TIMEOUT, quiet=quiet,
+                 encoding=CONSOLE)
         if r.returncode != 0:
             raise UpdateFailed(f"scoop update: {_last_line(r)}")
         installed = installed_version(install)
         if installed != version:
             raise UpdateFailed(f"Scoop still has {installed or 'no version'} installed, not {version}"
                                + (f" (it read the manifest at {target})" if target else ""))
-        _run([scoop, "cleanup", FORMULA, "--cache"], timeout=INSTALL_TIMEOUT, quiet=True)
+        _run([scoop, "cleanup", FORMULA, "--cache"], timeout=INSTALL_TIMEOUT, quiet=True, encoding=CONSOLE)
     finally:
         if temp is not None:
             shutil.rmtree(temp, ignore_errors=True)

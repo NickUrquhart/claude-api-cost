@@ -21,6 +21,7 @@ from test_claude_api_cost import _pretend_platform
 
 # Taken before any fixture replaces it.
 REAL_LATEST_VERSION = updates.latest_version
+REAL_RUN = updates._run  # the fixture below replaces it
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "ghp_SECRETTOKEN123456"
@@ -69,8 +70,9 @@ class Fake:
         self.calls, self.handlers = [], list(handlers)
         monkeypatch.setattr(updates, "_run", self)
 
-    def __call__(self, cmd, env=None, timeout=60, quiet=True):
+    def __call__(self, cmd, env=None, timeout=60, quiet=True, encoding="utf-8"):
         self.calls.append((list(cmd), env or {}))
+        self.encodings = getattr(self, "encodings", []) + [encoding]
         for h in self.handlers:
             r = h(list(cmd), env or {})
             if isinstance(r, BaseException):
@@ -335,6 +337,10 @@ def test_scoop_update_installs_a_manifest_made_here(tmp_path, monkeypatch, lefto
     assert not w.target.parent.exists() and leftovers() == []
     api = [c for c in w.fake.calls if c[0][1:2] == ["api"]]
     assert [c[0][2] for c in api] == [f"repos/{updates.REPO}/commits/v9.9.9", f"repos/{updates.REPO}/compare/main...{SHA}?per_page=1"]
+    # Scoop's output is in the console code page; everything else (gh) is UTF-8.
+    scoop = [e for (c, _env), e in zip(w.fake.calls, w.fake.encodings) if "--independent" in c or "--cache" in c]
+    others = [e for (c, _env), e in zip(w.fake.calls, w.fake.encodings) if "--independent" not in c and "--cache" not in c]
+    assert scoop and set(scoop) == {updates.CONSOLE} and set(others) == {"utf-8"}
 
 
 @pytest.mark.parametrize("status", ["ahead", "diverged", "", "weird"])
@@ -698,3 +704,19 @@ def test_check_release_logic():
     assert any("pre_install" in p for p in cr.problems("9.9.9", formula, SHA, {**good, "pre_install": "x"}, ZIP_SHA))
     assert any("unexpected" in p or "differs" in p for p in cr.problems("9.9.9", formula, SHA, {**good, "bin": "x"}, ZIP_SHA))
     assert cr.problems("9.9", formula, SHA, good, ZIP_SHA) and cr.problems("9.9.9", formula, SHA, [], ZIP_SHA)
+
+
+def test_program_output_is_decoded_leniently_never_crashing_an_update(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        raw = b"fatal: \x81\xfe not UTF-8 \xe9t\xe9"
+        return subprocess.CompletedProcess(cmd, 1, raw.decode(kw["encoding"], kw["errors"]), "")
+
+    monkeypatch.setattr(updates.subprocess, "run", fake_run)
+    r = REAL_RUN(["git", "status"])
+    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace" and "text" not in seen
+    assert "not UTF-8" in r.stdout and "\ufffd" in r.stdout
+    REAL_RUN(["scoop", "update"], encoding=updates.CONSOLE)
+    assert seen["encoding"] == updates.CONSOLE
