@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import ssl
 import time
 import urllib.error
@@ -237,6 +238,19 @@ class CountTokensClient:
             raise ChatApiError("Anthropic sent a reply that was not a token count.") from None
 
 
+_MSG_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_STAMP = re.compile(r"[0-9T:.Z+-]{1,40}")
+
+
+def cache_key(msg_id, version) -> str | None:
+    """The token cache's key: the export's message id and the message's own timestamp, or None
+    (count without caching) unless both look exactly like those. Nothing else from the export,
+    and nothing derived from the text, is ever stored."""
+    if isinstance(msg_id, str) and isinstance(version, str) and _MSG_ID.fullmatch(msg_id) and _STAMP.fullmatch(version):
+        return f"{msg_id}@{version}"
+    return None
+
+
 class TokenCounter:
     """Counts tokens with Anthropic's count_tokens endpoint, cached in the DB.
 
@@ -261,7 +275,7 @@ class TokenCounter:
     def count(self, model: str, text: str, msg_id: str | None = None, version: str | None = None) -> int:
         if not text:
             return 0
-        key = f"{msg_id}@{version or ''}" if msg_id else None
+        key = cache_key(msg_id, version)
         if key:
             row = self.con.execute("SELECT tokens FROM token_cache WHERE msg_key=? AND model=?", (key, model)).fetchone()
             if row:

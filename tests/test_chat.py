@@ -369,3 +369,32 @@ def test_api_failure_is_reported_without_secrets(tmp_path, monkeypatch, capsys):
     assert run(tmp_path, "--yes") == 1
     out = capsys.readouterr()
     assert "401" in out.err and KEY not in out.out + out.err
+
+
+@pytest.mark.parametrize("msg_id, version, cached", [
+    ("0b6c-11ef", "2026-11-01T10:00:00.123456Z", True),
+    ("0b6c-11ef", None, False),                       # no timestamp: counted, not cached
+    (None, "2026-11-01T10:00:00Z", False),
+    ("../etc", "2026-11-01T10:00:00Z", False),        # odd ids are never stored
+    ("a@b", "2026-11-01T10:00:00Z", False),
+    ("a" * 65, "2026-11-01T10:00:00Z", False),
+    ("ok", "Mon 1 Nov", False),
+])
+def test_cache_keys_are_validated_before_they_are_stored(tmp_path, msg_id, version, cached):
+    con = db.connect(tmp_path / "u.sqlite")
+    tc = chat_export.TokenCounter(con, client=Counting())
+    tc.count("m1", "a b c", msg_id, version)
+    rows = [r[0] for r in con.execute("SELECT msg_key FROM token_cache")]
+    assert rows == ([f"{msg_id}@{version}"] if cached else [])
+
+
+def test_merge_scrubs_chat_titles_whatever_the_spelling_of_the_source(tmp_path):
+    other = tmp_path / "other.sqlite"
+    _old_db(other)
+    raw = sqlite3.connect(other)
+    raw.execute("UPDATE usage SET source=' Chat ' WHERE id='c1'")
+    raw.commit()
+    raw.close()
+    con = db.connect(tmp_path / "u.sqlite")
+    db.merge_db(con, other)
+    assert con.execute("SELECT project FROM usage WHERE id='c1'").fetchone()[0] == db.CHAT_PROJECT_LABEL

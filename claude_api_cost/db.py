@@ -81,9 +81,16 @@ def connect(path: Path) -> sqlite3.Connection:
     return con
 
 
+_IS_CHAT = "lower(trim(source))='chat'"
+
+
 def _neutralise_chat_titles(con: sqlite3.Connection) -> int:
-    return con.execute("UPDATE usage SET project=? WHERE source='chat' AND project IS NOT ?",
-                       (CHAT_PROJECT_LABEL, CHAT_PROJECT_LABEL)).rowcount
+    """Chat rows under the neutral label, and token-cache keys only of the current form."""
+    n = con.execute(f"UPDATE usage SET project=? WHERE {_IS_CHAT} AND project IS NOT ?",
+                    (CHAT_PROJECT_LABEL, CHAT_PROJECT_LABEL)).rowcount
+    if "msg_key" in [r[1] for r in con.execute("PRAGMA table_info(token_cache)")]:
+        n += con.execute("DELETE FROM token_cache WHERE instr(msg_key, '@') = 0").rowcount
+    return n
 
 
 def migrate_chat_privacy(con: sqlite3.Connection) -> None:
@@ -161,9 +168,10 @@ def merge_db(con: sqlite3.Connection, other: Path) -> int:
         cols = ",".join(COLUMNS)
         # The other computer may still hold chat titles: replace them while copying, so they are
         # never written here (not even into pages a later UPDATE would free).
-        picks = ",".join("CASE WHEN source='chat' THEN ? ELSE project END" if c == "project" else c
+        picks = ",".join(f"CASE WHEN {_IS_CHAT} THEN ? ELSE project END" if c == "project" else c
                          for c in COLUMNS)
         con.execute(f"INSERT OR IGNORE INTO usage ({cols}) SELECT {picks} FROM other.usage", (CHAT_PROJECT_LABEL,))
+        _neutralise_chat_titles(con)  # and anything already here, whatever its spelling of "chat"
         con.commit()
     finally:
         con.execute("DETACH DATABASE other")
