@@ -242,6 +242,17 @@ def normalise_model(model: str) -> str:
     return m
 
 
+# Suffixes that name a variant of the same model, not a different one: the price is the base model's.
+VARIANT_SUFFIXES = ("-latest", "-fast", "-thinking", "-1m")
+_MODEL_ID = re.compile(r"claude-([a-z]+)-(\d{1,2}(?:-\d{1,2})*)")
+
+
+def parse_model(model_id: str) -> tuple[str, tuple[int, ...]] | None:
+    """'claude-opus-4-6' -> ('opus', (4, 6)); None if the id does not look like a current Claude model id."""
+    m = _MODEL_ID.fullmatch(model_id)
+    return (m.group(1), tuple(int(x) for x in m.group(2).split("-"))) if m else None
+
+
 @dataclass
 class Rates:
     model: str
@@ -253,6 +264,8 @@ class Rates:
     fast_input: float | None
     fast_output: float | None
     effective_from: str
+    # Set when the model has no price of its own: the model whose price was used instead.
+    priced_as: str | None = None
 
 
 class PriceBook:
@@ -261,9 +274,46 @@ class PriceBook:
         self._by_model: dict[str, list[dict]] = {}
         for e in hist["model_prices"]:
             self._by_model.setdefault(e["model"], []).append(e)
+        self._resolved: dict[str, tuple[str, bool] | None] = {}
+
+    def resolve(self, model: str) -> tuple[str, bool] | None:
+        """(price-list model, is_estimate) for a model id, or None if nothing sensible applies.
+
+        An id with a price of its own is exact. A known variant suffix ('-fast', '-latest') is dropped.
+        Otherwise a new version of a known family (claude-fable-5-3) is priced as the newest known
+        version of that family at or below it (or the oldest above it), and flagged as an estimate."""
+        if model in self._resolved:
+            return self._resolved[model]
+        name = normalise_model(model)
+        out = None
+        for _ in range(3):
+            if name in self._by_model:
+                out = (name, False)
+                break
+            stripped = next((name[:-len(s)] for s in VARIANT_SUFFIXES if name.endswith(s)), None)
+            if stripped is None:
+                break
+            name = stripped
+        if out is None:
+            out = self._nearest(name)
+        self._resolved[model] = out
+        return out
+
+    def _nearest(self, name: str) -> tuple[str, bool] | None:
+        want = parse_model(name)
+        if want is None:
+            return None
+        family, version = want
+        known = sorted((v, mid) for mid in self._by_model
+                       if (p := parse_model(mid)) and p[0] == family for v in [p[1]])
+        if not known:
+            return None
+        at_or_below = [k for k in known if k[0] <= version]
+        return ((at_or_below[-1] if at_or_below else known[0])[1], True)
 
     def rates(self, model: str, ts: str, prompt_tokens: int) -> Rates | None:
-        entries = self._by_model.get(normalise_model(model))
+        found = self.resolve(model)
+        entries = self._by_model.get(found[0]) if found else None
         if not entries:
             return None
         t = parse_ts(ts)
@@ -272,7 +322,8 @@ class PriceBook:
         cands = [e for e in entries if e["tier_min_prompt_tokens"] == tier]
         valid = [e for e in cands if parse_ts(e["effective_from"]) <= t]
         e = max(valid, key=lambda x: x["effective_from"]) if valid else min(cands, key=lambda x: x["effective_from"])
-        return Rates(model=e["model"], effective_from=e["effective_from"], **{f: e.get(f) for f in RATE_FIELDS})
+        return Rates(model=e["model"], effective_from=e["effective_from"], priced_as=e["model"] if found[1] else None,
+                     **{f: e.get(f) for f in RATE_FIELDS})
 
     def other(self, name: str, ts: str) -> float | None:
         t = parse_ts(ts)
@@ -291,19 +342,36 @@ class PriceBook:
         return sorted(out, key=lambda e: e["effective_from"])
 
 
+def _supports_us_geo(model: str) -> bool:
+    """Only Claude 4.6 and later accept inference_geo (and carry the surcharge); older models always
+    use standard pricing (Anthropic's data residency pricing page). Ids we cannot read keep the surcharge."""
+    parsed = parse_model(normalise_model(model))
+    return parsed is None or parsed[1] >= (4, 6)
+
+
 def cost_usd(rec: dict, book: PriceBook, treat_cache_as_input: bool = False) -> tuple[float | None, str | None]:
     """Cost one usage record at API list price. Returns (cost, warning)."""
+    cost, warn, _priced_as = cost_detail(rec, book, treat_cache_as_input)
+    return cost, warn
+
+
+def cost_detail(rec: dict, book: PriceBook, treat_cache_as_input: bool = False
+                ) -> tuple[float | None, str | None, str | None]:
+    """Cost one usage record at API list price. Returns (cost, warning, priced_as).
+
+    `priced_as` is the model whose price stood in for a model with no price of its own (the cost is
+    then an estimate), otherwise None. The cost is None only when no price applies at all."""
     cw5, cw1, cr = rec["cache_write_5m"], rec["cache_write_1h"], rec["cache_read"]
     inp = rec["input_tokens"]
     prompt = inp + cw5 + cw1 + cr
     r = book.rates(rec["model"], rec["ts"], prompt)
     if r is None:
-        return None, f"no price for model {rec['model']}"
-    warn = None
+        return None, f"no price for model {rec['model']}", None
+    warn = f"no price for model {rec['model']}; priced as {r.priced_as} (estimate)" if r.priced_as else None
     p_in, p_out, p_w5, p_w1, p_cr = r.input, r.output, r.cache_write_5m, r.cache_write_1h, r.cache_read
     if rec.get("speed") == "fast":
         if r.fast_input is None:
-            warn = f"fast mode used on {rec['model']} but no fast price listed; standard price used"
+            warn = warn or f"fast mode used on {rec['model']} but no fast price listed; standard price used"
         else:
             # Pricing page: caching multipliers apply on top of fast-mode prices.
             hit_mult = r.cache_read / r.input
@@ -312,9 +380,9 @@ def cost_usd(rec: dict, book: PriceBook, treat_cache_as_input: bool = False) -> 
     if treat_cache_as_input:
         inp, cw5, cw1, cr = prompt, 0, 0, 0
     tokens_cost = (inp * p_in + cw5 * p_w5 + cw1 * p_w1 + cr * p_cr + rec["output_tokens"] * p_out) / 1e6
-    if (rec.get("inference_geo") or "").lower() == "us":
+    if (rec.get("inference_geo") or "").lower() == "us" and _supports_us_geo(rec["model"]):
         tokens_cost *= book.other("us_inference_multiplier", rec["ts"]) or 1.0
     search = rec.get("web_search_requests") or 0
     if search:
         tokens_cost += search * (book.other("web_search_per_search", rec["ts"]) or 0.0)
-    return tokens_cost, warn
+    return tokens_cost, warn, r.priced_as

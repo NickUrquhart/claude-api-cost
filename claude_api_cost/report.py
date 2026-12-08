@@ -7,7 +7,7 @@ import io
 from datetime import datetime
 
 from . import cycles
-from .pricing import PriceBook, cost_usd, normalise_model
+from .pricing import PriceBook, cost_detail, normalise_model
 from .timeutil import parse_ts, utcnow
 
 TOKEN_COLS = ["input_tokens", "cache_write_5m", "cache_write_1h", "cache_read", "output_tokens",
@@ -42,18 +42,22 @@ def build(rows, book: PriceBook, start_day: int, tz, account: str | None = None,
         key = (r["source"], r["account"], group)
         line = c["lines"].setdefault(key, dict(
             source=r["source"], account=r["account"], group=group, requests=0,
-            cost_low=0.0, cost_high=0.0, unpriced=0, **{k: 0 for k in TOKEN_COLS}))
+            cost_low=0.0, cost_high=0.0, unpriced=0, price_estimated=0, estimated_cost=0.0,
+            **{k: 0 for k in TOKEN_COLS}))
         line["requests"] += 1
         for k in TOKEN_COLS:
             line[k] += r[k] or 0
-        low, warn = cost_usd(r, book)
+        low, warn, priced_as = cost_detail(r, book)
         if low is None:
             line["unpriced"] += 1
             c["warnings"].add(warn)
             continue
         if warn:
             c["warnings"].add(warn)
-        high = cost_usd(r, book, treat_cache_as_input=True)[0] if r["estimated"] else low
+        if priced_as:  # a model with no price of its own, costed like its nearest relative
+            line["price_estimated"] += 1
+            line["estimated_cost"] += low
+        high = cost_detail(r, book, treat_cache_as_input=True)[0] if r["estimated"] else low
         line["cost_low"] += low
         line["cost_high"] += high
         day["cost_low"] += low
@@ -68,6 +72,10 @@ def build(rows, book: PriceBook, start_day: int, tz, account: str | None = None,
             "price_changes": book.changes_between(start, end),
             "cost_low": sum(l["cost_low"] for l in lines),
             "cost_high": sum(l["cost_high"] for l in lines),
+            # Requests costed at a related model's price, and requests with no price at all (cost not counted).
+            "price_estimated": sum(l["price_estimated"] for l in lines),
+            "estimated_cost": sum(l["estimated_cost"] for l in lines),
+            "unpriced": sum(l["unpriced"] for l in lines),
         })
     return out
 
@@ -81,7 +89,19 @@ def _money(lo: float, hi: float) -> str:
 
 
 def _times(value: float, price: float) -> str:
-    return f"{value / price:,.1f}x" if price else "-"
+    return cycles.fmt_times(value / price) if price else "-"
+
+
+def price_notes(c: dict) -> list[str]:
+    """Plain sentences about usage whose model has no price of its own, for the report and the page."""
+    notes = []
+    if c.get("price_estimated"):
+        notes.append(f"{c['price_estimated']:,} requests (about ${c['estimated_cost']:,.2f}) are for models with no "
+                     "listed price yet and are costed at the nearest known version of the same model family: "
+                     "an estimate.")
+    if c.get("unpriced"):
+        notes.append(f"{c['unpriced']:,} requests are for models with no price at all and are not in the cost.")
+    return notes
 
 
 def render_text(cycles_data: list[dict], book: PriceBook, cfg: dict, now: datetime | None = None) -> str:
@@ -105,7 +125,8 @@ def render_text(cycles_data: list[dict], book: PriceBook, cfg: dict, now: dateti
         w("-" * (len(hdr) + 10) + "\n")
         for l in c["lines"]:
             src = "Code" if l["source"] == "claude_code" else "Chat (est.)"
-            cost = _money(l["cost_low"], l["cost_high"]) + (f"  [{l['unpriced']} unpriced]" if l["unpriced"] else "")
+            cost = _money(l["cost_low"], l["cost_high"]) + (f"  [{l['unpriced']} unpriced]" if l["unpriced"] else "") \
+                + (f"  [{l['price_estimated']} at a related model's price]" if l["price_estimated"] else "")
             group = l["group"] if len(l["group"]) < width else "…" + l["group"][-(width - 3):]
             w(f"{src:<12}{l['account'][:9]:<10}{group:<{width}}{l['requests']:>9,}"
               f"{_fmt_tokens(l['input_tokens']):>14}{_fmt_tokens(l['cache_write_5m'] + l['cache_write_1h']):>14}"
@@ -123,8 +144,12 @@ def render_text(cycles_data: list[dict], book: PriceBook, cfg: dict, now: dateti
         if c["start"] <= now < c["end"]:
             elapsed = (now - c["start"]).total_seconds()
             length = (c["end"] - c["start"]).total_seconds()
-            if elapsed > 0:
-                f = length / elapsed
+            f = cycles.projection_factor(elapsed, length)
+            if f is None:
+                basis = "so far this cycle"
+                w(f"Projected full cycle: not shown yet ({elapsed / 86400:.1f} of {length / 86400:.0f} days so far; "
+                  f"too early to say, it starts around day {cycles.projection_starts(length / 86400)})\n")
+            else:
                 lo, hi = lo * f, hi * f
                 basis = "projected"
                 w(f"Projected full cycle (linear, {elapsed / 86400:.1f} of {length / 86400:.0f} days so far): "
@@ -142,9 +167,11 @@ def render_text(cycles_data: list[dict], book: PriceBook, cfg: dict, now: dateti
             seat_cost = seats * seat
             w(f"Enterprise, per person: ${seat:,.2f} seat + {_money(lo, hi)} usage = "
               f"{_money(seat + lo, seat + hi)} {basis}\n")
-            w(f"Enterprise, whole organisation: {seats} seats x ${seat:,.2f} = ${seat_cost:,.2f}"
-              f" + usage {_money(lo * mult, hi * mult)} (x{mult:g}) = "
+            w(f"Enterprise, whole organisation: {seats} seats × ${seat:,.2f} = ${seat_cost:,.2f}"
+              f" + usage {_money(lo * mult, hi * mult)} (×{mult:g}) = "
               f"{_money(seat_cost + lo * mult, seat_cost + hi * mult)}\n")
+        for note in price_notes(c):
+            w(f"NOTE: {note}\n")
         if c["price_changes"]:
             w("Price changes during this cycle (costs use the price in effect at each request):\n")
             for e in c["price_changes"]:
@@ -159,12 +186,13 @@ def render_csv(cycles_data: list[dict]) -> str:
     buf = io.StringIO()
     by = cycles_data[0].get("by", "model") if cycles_data else "model"
     cols = ["cycle_start", "cycle_end", "source", "account", by, "requests", *TOKEN_COLS,
-            "cost_usd_low", "cost_usd_high", "unpriced_requests"]
+            "cost_usd_low", "cost_usd_high", "unpriced_requests",
+            "price_estimated_requests"]
     wr = csv.writer(buf)
     wr.writerow(cols)
     for c in cycles_data:
         for l in c["lines"]:
             wr.writerow([f"{c['start']:%Y-%m-%d}", f"{c['end']:%Y-%m-%d}", l["source"], l["account"], l["group"],
                          l["requests"], *[l[k] for k in TOKEN_COLS], f"{l['cost_low']:.6f}",
-                         f"{l['cost_high']:.6f}", l["unpriced"]])
+                         f"{l['cost_high']:.6f}", l["unpriced"], l["price_estimated"]])
     return buf.getvalue()

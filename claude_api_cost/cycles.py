@@ -53,3 +53,27 @@ def recent(now: datetime, start_day: int, tz: tzinfo | None, n: int) -> list[tup
     while len(out) < n:
         out.append(cycle_for(out[-1][0] - timedelta(seconds=1), start_day, tz))
     return out
+
+
+# A straight-line projection from a few hours of usage is noise ($6 ten minutes into a
+# 31-day cycle would "project" to $26,784), so none is made until this share of the cycle has passed.
+MIN_PROJECTION_SHARE = 0.1
+
+
+def projection_factor(elapsed: float, length: float) -> float | None:
+    """What to multiply the cost so far by to estimate the whole cycle; None while it is too early."""
+    if length <= 0 or elapsed < length * MIN_PROJECTION_SHARE:
+        return None
+    return length / min(elapsed, length)
+
+
+def projection_starts(length_days: float) -> int:
+    """The cycle day (1-based) on which the projection begins, for the "too early" message."""
+    return int(length_days * MIN_PROJECTION_SHARE) + 1
+
+
+def fmt_times(ratio: float) -> str:
+    """A cost-to-price ratio as '0.04×', '0.2×', '2.5×' or '1,339×': enough digits to tell small ones apart."""
+    if ratio < 0.1:
+        return f"{ratio:.2f}×"
+    return f"{ratio:,.1f}×" if ratio < 10 else f"{ratio:,.0f}×"

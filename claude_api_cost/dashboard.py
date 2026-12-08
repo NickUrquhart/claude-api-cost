@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import cycles
+from .report import price_notes
 
 TOP_PROJECTS = 12
 
@@ -165,7 +166,9 @@ def _models(lines: list[dict], many_accounts: bool) -> str:
         f'<td class="num">{_compact(l["cache_write_5m"] + l["cache_write_1h"])}</td>'
         f'<td class="num">{_compact(l["cache_read"])}</td><td class="num">{_compact(l["output_tokens"])}</td>'
         f'<td class="num">{_e(_usd_range(l["cost_low"], l["cost_high"]))}'
-        + (f' <span class="flag">{l["unpriced"]:,} unpriced</span>' if l["unpriced"] else "") + "</td></tr>"
+        + (f' <span class="flag">{l["unpriced"]:,} unpriced</span>' if l["unpriced"] else "")
+        + (f' <span class="flag" title="No price of its own: costed at the nearest known version of the same model family">'
+           f'{l["price_estimated"]:,} estimated</span>' if l.get("price_estimated") else "") + "</td></tr>"
         for l in sorted(lines, key=lambda l: -l["cost_high"]))
     return ('<table class="data"><thead><tr><th scope="col">Model</th><th scope="col" class="num">Requests</th>'
             '<th scope="col" class="num">Input</th><th scope="col" class="num">Cache write</th>'
@@ -197,9 +200,11 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
         current = start <= now < end
         length = (end - start).total_seconds()
         elapsed = min(max((now - start).total_seconds(), 1.0), length)
-        f = length / elapsed if current else 1.0
+        # None while it is too early in the cycle for a projection to mean anything.
+        f = cycles.projection_factor(elapsed, length) if current else 1.0
         figures.append(dict(start=start, end=end, m=m, p=projects.get(start, {"lines": []}), lo=lo, hi=hi,
-                            current=current, proj_lo=lo * f, proj_hi=hi * f,
+                            current=current, proj_lo=None if f is None else lo * f,
+                            proj_hi=None if f is None else hi * f,
                             day_no=int(elapsed // 86400) + 1, n_days=round(length / 86400)))
 
     cur = figures[0]
@@ -222,23 +227,30 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
 <p class="sub">{_e(" · ".join(x for x in (sub.get("plan"), f"Updated {local_now.day} {local_now:%b %Y, %H:%M}", f"refreshes every {_every(refresh_seconds)}") if x))}</p>
 </header>
 """)
-    ratio = f"{cur['proj_lo'] / price:,.1f}×" if price else None
-    hero_sub = (f"Day {cur['day_no']} of {cur['n_days']} · projected {_usd_range(cur['proj_lo'], cur['proj_hi'])} for the cycle"
-                + (f" · {ratio} what you pay for {plan}" if price else ""))
+    projected = cur["proj_lo"] is not None
+    p_lo, p_hi = (cur["proj_lo"], cur["proj_hi"]) if projected else (cur["lo"], cur["hi"])
+    ratio = cycles.fmt_times((cur["proj_lo"] if projected else cur["lo"]) / price) if price else None
+    soon = f"projection starts around day {cycles.projection_starts(cur['n_days'])}"
+    hero_sub = (f"Day {cur['day_no']} of {cur['n_days']} · "
+                + (f"projected {_usd_range(p_lo, p_hi)} for the cycle" if projected else soon)
+                + (f" · {ratio} what you pay for {plan}{'' if projected else ' so far'}" if price else ""))
+    notes_html = "".join(f'<div class="hero-sub flag">{_e(n)}</div>\n' for n in price_notes(models.get(cur["start"], {})))
     w.append(f"""<section class="hero card">
 <div class="tile-label">This cycle at API list prices · {_e(_span(cur['start'], cur['end']))}</div>
 <div class="hero-value">{_e(_usd_range(cur['lo'], cur['hi']))}</div>
 <div class="hero-sub">{_e(hero_sub)}</div>
-</section>
+{notes_html}</section>
 <section class="tiles">
 """)
-    w.append(_tile("Projected for this cycle", _usd_range(cur["proj_lo"], cur["proj_hi"]),
-                   f"straight-line projection, day {cur['day_no']} of {cur['n_days']}"))
+    w.append(_tile("Projected for this cycle", _usd_range(p_lo, p_hi) if projected else "Too early",
+                   f"straight-line projection, day {cur['day_no']} of {cur['n_days']}" if projected else soon))
     if price:
-        w.append(_tile(f"Value against {plan}", ratio, f"projected API price ÷ {_usd(price)} a month"))
+        w.append(_tile(f"Value against {plan}", ratio,
+                       f"projected API price ÷ {_usd(price)} a month" if projected
+                       else f"API price so far ÷ {_usd(price)} a month"))
     if seat:
-        w.append(_tile("Enterprise, per person", _usd_range(seat + cur["proj_lo"], seat + cur["proj_hi"]),
-                       f"{_usd(seat)} seat + usage at API rates, projected"))
+        w.append(_tile("Enterprise, per person", _usd_range(seat + p_lo, seat + p_hi),
+                       f"{_usd(seat)} seat + usage at API rates, " + ("projected" if projected else "so far")))
     if len(figures) > 1:
         prev = figures[1]
         w.append(_tile("Previous cycle", _usd_range(prev["lo"], prev["hi"]), _span(prev["start"], prev["end"])))
@@ -253,8 +265,10 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
         status = f"current · day {fig['day_no']} of {fig['n_days']}" if fig["current"] else "complete"
         summary = f"{_usd_range(fig['lo'], fig['hi'])} at API list prices · {reqs:,} requests"
         if price:
-            basis = fig["proj_lo"] if fig["current"] else fig["lo"]
-            summary += f" · {basis / price:,.1f}× {plan}" + (" (projected)" if fig["current"] else "")
+            projected_now = fig["current"] and fig["proj_lo"] is not None
+            basis = fig["proj_lo"] if projected_now else fig["lo"]
+            summary += f" · {cycles.fmt_times(basis / price)} {plan}" + (
+                " (projected)" if projected_now else " (so far)" if fig["current"] else "")
         w.append(f"""<section class="cycle">
 <h2>{_e(_span(fig['start'], fig['end']))} <span class="badge">{_e(status)}</span></h2>
 <p class="sub">{_e(summary)}</p>
@@ -290,15 +304,23 @@ def current_summary(windows, by_model, cfg: dict, now: datetime) -> dict:
     c = next((c for c in by_model if c["start"] == start), None)
     lo, hi = (c["cost_low"], c["cost_high"]) if c else (0.0, 0.0)
     length = (end - start).total_seconds()
-    f = length / min(max((now - start).total_seconds(), 1.0), length)
+    f = cycles.projection_factor((now - start).total_seconds(), length)  # None: too early to project
     sub = cfg.get("subscription") or {}
     price = sub.get("usd_per_month")
     return {
         "cycle": _span(start, end),
         "cost": round(lo, 2), "cost_high": round(hi, 2),
-        "projected": round(lo * f, 2), "projected_high": round(hi * f, 2),
+        # null until enough of the cycle has passed for a projection to mean anything
+        "projected": None if f is None else round(lo * f, 2),
+        "projected_high": None if f is None else round(hi * f, 2),
         "plan": sub.get("plan"), "plan_usd": price,
-        "ratio": round(lo * f / price, 1) if price else None,
+        # projected cost / plan price (null when not projected); ratio_so_far uses the cost so far
+        "ratio": round(lo * f / price, 3) if price and f else None,
+        "ratio_so_far": round(lo / price, 3) if price else None,
+        # requests costed at a related model's price (an estimate) and requests with no price (not counted)
+        "estimated_requests": c.get("price_estimated", 0) if c else 0,
+        "estimated_cost": round(c.get("estimated_cost", 0.0), 2) if c else 0.0,
+        "unpriced_requests": c.get("unpriced", 0) if c else 0,
         "generated_at": int(now.timestamp()),
     }
 

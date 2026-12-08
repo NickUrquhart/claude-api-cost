@@ -313,9 +313,9 @@ def test_subscription_and_enterprise_lines():
     data = report.build(rows, b, 1, ZoneInfo("UTC"))
     cfg = {"subscription": {"plan": "Claude Pro", "usd_per_month": 20}, "enterprise": {"seats": 20}}
     text = report.render_text(data, b, cfg, now=datetime(2026, 11, 27, tzinfo=timezone.utc))
-    assert "Your Claude Pro: $20.00 per cycle. The same usage at API list prices: $40.00 this cycle, 2.0x" in text
+    assert "Your Claude Pro: $20.00 per cycle. The same usage at API list prices: $40.00 this cycle, 2.0×" in text
     assert "Enterprise, per person: $20.00 seat + $40.00 usage = $60.00 this cycle" in text
-    assert "20 seats x $20.00 = $400.00 + usage $40.00 (x1) = $440.00" in text
+    assert "20 seats × $20.00 = $400.00 + usage $40.00 (×1) = $440.00" in text
 
 
 def test_detect_plan(tmp_path, monkeypatch):
@@ -383,8 +383,9 @@ def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
     assert "$20.00" in page and "Prices could not be checked: offline" in page  # 1M Opus 5.5 output tokens
     con = db.connect(ddir / "usage.sqlite")
     assert [r[0] for r in con.execute("SELECT ts FROM usage")] == ["2026-11-10T10:00:00.000Z"]  # August pruned
-    assert sorted(p.name for p in ddir.iterdir()) == ["config.json", "price_history.json", "report.html",
-                                                      "summary.json", "usage.sqlite"]
+    con.close()  # the write-ahead files go with the last connection
+    assert sorted(p.name for p in ddir.iterdir()) == [".refresh.lock", "config.json", "price_history.json",
+                                                      "report.html", "summary.json", "usage.sqlite"]
     if sys.platform != "win32":  # Windows has no POSIX permissions; the folder is in the user's own profile
         assert (ddir / "report.html").stat().st_mode & 0o077 == 0 and ddir.stat().st_mode & 0o077 == 0
     # Nothing changed: the second run leaves the page alone.

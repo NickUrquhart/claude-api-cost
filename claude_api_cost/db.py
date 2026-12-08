@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
+import sys
 from pathlib import Path
 
 SCHEMA = """
@@ -27,7 +30,7 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 
 -- Token counts for chat-export text, so re-importing does not recount.
--- Keyed by the export's message id + text length, never by anything derived from the text.
+-- Keyed by the export's message id and the message's own timestamp, never by anything from the text.
 CREATE TABLE IF NOT EXISTS token_cache (
     msg_key TEXT NOT NULL,
     model   TEXT NOT NULL,
@@ -47,12 +50,33 @@ COLUMNS = [
 ]
 
 
+SCHEMA_VERSION = 1
+BUSY_SECONDS = 30  # how long a reader or writer waits for another process before "database is locked"
+
+
 def connect(path: Path) -> sqlite3.Connection:
+    """Open the database for use by several processes at once (refresh, report, the status line).
+
+    Write-ahead logging lets a report read while a refresh writes, instead of failing with
+    "database is locked"; the data stays in this one folder (the -wal and -shm files are listed in
+    config.DATA_FILES and disappear when the last connection closes). The menu bar app and tray
+    never open the database, they read the JSON files, so the extra files affect nothing else."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
+    con = sqlite3.connect(path, timeout=BUSY_SECONDS)
     con.row_factory = sqlite3.Row
+    con.execute(f"PRAGMA busy_timeout={BUSY_SECONDS * 1000}")
     con.execute("PRAGMA trusted_schema=OFF")  # merge-db attaches files from elsewhere: run no code from them
-    con.executescript(SCHEMA)
+    new_schema = con.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
+    if new_schema:
+        con.execute("PRAGMA auto_vacuum=INCREMENTAL")  # only takes effect on a new file; see _reclaim
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")  # safe with WAL; fewer disk syncs on every minute's write
+    except sqlite3.OperationalError:
+        pass  # e.g. a file system without shared memory: the default journal works, only less concurrently
+    if new_schema:
+        con.executescript(SCHEMA)  # not on every connect: it needs the write lock
+        con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     migrate_chat_privacy(con)
     return con
 
@@ -89,6 +113,34 @@ def migrate_chat_privacy(con: sqlite3.Connection) -> None:
     set_meta(con, "chat_privacy_v1", "done")
 
 
+@contextlib.contextmanager
+def refresh_lock(ddir: Path):
+    """Yields True if this process may refresh, False if another refresh is already running.
+
+    A refresh can outlast its one-minute interval (a big first scan); two at once would only
+    repeat each other's work and fight over the database."""
+    fd = os.open(ddir / ".refresh.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+
+
 def upsert_usage(con: sqlite3.Connection, records: list[dict]) -> int:
     """Insert new records or replace existing ones with the same id. Returns rows new to the DB."""
     before = con.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
@@ -123,8 +175,25 @@ def prune(con: sqlite3.Connection, before_iso: str) -> int:
     n = con.execute("DELETE FROM usage WHERE ts < ?", (before_iso,)).rowcount
     con.commit()
     if n:
-        con.execute("VACUUM")  # release the deleted rows' pages instead of leaving them in the file
+        _reclaim(con)
     return n
+
+
+def _reclaim(con: sqlite3.Connection) -> None:
+    """Give the deleted rows' pages back to the file system. Never allowed to fail the refresh.
+
+    A database in incremental auto-vacuum mode frees them cheaply, a few at a time. An older file
+    is converted once with a full VACUUM (which rewrites the file and needs it to itself); if
+    another process is using the database just then, the next prune tries again."""
+    try:
+        if con.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
+            con.execute("PRAGMA incremental_vacuum").fetchall()  # steps one page per row fetched
+        else:
+            con.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            con.execute("VACUUM")
+        con.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 def set_meta(con, key, value):

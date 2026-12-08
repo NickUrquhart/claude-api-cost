@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import time
 import traceback
@@ -22,10 +23,32 @@ ERROR_NAME = uninstall.ERROR_NAME
 _OPEN: list = []  # database connections, closed when the command ends (Windows can't delete open files)
 
 
+def _is_ours(ddir: Path) -> bool:
+    """True if the folder holds only files this tool writes (the same test delete-data and uninstall use)."""
+    try:
+        uninstall.check_data_folder(ddir)
+    except (ValueError, OSError):
+        return False
+    return True
+
+
+def _positive_int(text: str) -> int:
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of 1 or more")
+    return n
+
+
 def _ctx(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    existed = ddir.exists()
     ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(ddir, 0o700)  # usage data is private: owner only
+    if not existed or _is_ours(ddir):
+        os.chmod(ddir, 0o700)  # usage data is private: owner only
+    # (a folder we did not create and that holds other files, e.g. --data-dir ~/Documents, keeps its permissions)
     cfg = config.load_config(ddir)
     con = db.connect(ddir / "usage.sqlite")
     _OPEN.append(con)
@@ -265,6 +288,23 @@ def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
 
 def _refresh(args) -> int:
     ddir, cfg, con = _ctx(args)
+    with db.refresh_lock(ddir) as mine:
+        if not mine:  # the previous minute's refresh is still running: it does this work
+            if args.verbose:
+                print("Another refresh is already running; nothing to do.")
+            return 0
+        return _refresh_locked(args, ddir, cfg, con)
+
+
+def _scan_signature(sources, since: float) -> str:
+    """What the transcripts in the window look like now: file count, total size and newest change.
+
+    The newest change alone misses files restored or copied in with older timestamps."""
+    sig = [claude_code.transcript_signature(p, since) for p, _a in sources]
+    return repr((sum(s[0] for s in sig), sum(s[1] for s in sig), max((s[2] for s in sig), default=0.0)))
+
+
+def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
     out = ddir / REPORT_NAME
     changed = args.force or not out.exists()
     # Prices: check at most daily; after a failed check, retry hourly.
@@ -282,11 +322,11 @@ def _refresh(args) -> int:
     # Claude Code: rescan only when a transcript in the kept window has changed.
     since = _windows(cfg)[1][-1][0].timestamp()
     sources = [(p, a) for p, a in config.claude_code_sources(cfg) if p.is_dir()]
-    latest = max((mt for p, _a in sources for _f, mt in claude_code.transcript_files(p, since)), default=0.0)
-    if changed or latest > float(db.get_meta(con, "scanned_mtime") or 0):
+    signature = _scan_signature(sources, since)
+    if changed or signature != db.get_meta(con, "scanned_signature"):
         for path, account in sources:
             db.upsert_usage(con, claude_code.scan_dir(path, account, since)[0])
-        db.set_meta(con, "scanned_mtime", repr(latest))
+        db.set_meta(con, "scanned_signature", signature)
         changed = True
     try:  # housekeeping after an upgrade; never allowed to stop the report from refreshing
         if sys.platform == "win32":
@@ -533,6 +573,15 @@ def cmd_prices(args):
     return 0
 
 
+def _describe(exc: Exception) -> str:
+    """One line for an operational failure, e.g. 'Permission denied: /path' or 'database is locked'."""
+    if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
+        return "the usage database is busy (another claude-api-cost is using it); try again in a minute"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{exc.strerror}: {exc.filename}" if exc.filename else exc.strerror
+    return f"{type(exc).__name__}: {exc}"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="claude-api-cost", description=__doc__)
     ap.add_argument("--version", action="version", version=f"claude-api-cost {__version__}")
@@ -559,7 +608,7 @@ def main(argv=None) -> int:
                           ("run", cmd_run, "update-prices + scan + report in the terminal")):
         s = sub.add_parser(name, help=hlp)
         s.add_argument("--account", help="only this account label")
-        s.add_argument("--cycles", type=int, help="number of most recent cycles (default: keep_cycles)")
+        s.add_argument("--cycles", type=_positive_int, help="number of most recent cycles (default: keep_cycles)")
         s.add_argument("--csv", help="write CSV to this file instead of printing")
         s.add_argument("--by", choices=report.GROUPINGS, default="model",
                        help="one line per model (default) or per project folder")
@@ -605,6 +654,9 @@ def main(argv=None) -> int:
     except (ValueError, FileNotFoundError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    except (sqlite3.Error, OSError) as exc:  # expected operational failures: say what, without a traceback
+        print(f"Error: {_describe(exc)}", file=sys.stderr)
+        return 1
     finally:
         while _OPEN:
             _OPEN.pop().close()

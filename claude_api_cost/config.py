@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ SAVED_STATUSLINE = "replaced-statusline.json"
 # background jobs' self-cleaning) refuses a folder holding anything else.
 DATA_FILES = frozenset({
     "config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
-    "usage.sqlite-wal", "usage.sqlite-shm", "report.html", "last_error.txt", "limits.json", ".limits.lock",
+    "usage.sqlite-wal", "usage.sqlite-shm", "report.html", "last_error.txt", "limits.json", ".limits.lock", ".refresh.lock",
     "summary.json", "app",
     # The status line the user had before --replace-statusline put ours in its place (restored on stop).
     SAVED_STATUSLINE,
@@ -94,22 +95,88 @@ def config_path(ddir: Path) -> Path:
     return ddir / "config.json"
 
 
+class ConfigError(ValueError):
+    """config.json is unreadable or a setting is wrong. The message says which file, key and value."""
+
+
+def _number(value, integer: bool):
+    """value as an int or float, or None. Numbers and numeric text ("20") are accepted; booleans are not."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip().lstrip("$"))
+        except ValueError:
+            return None
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    if integer:
+        return int(value) if value == int(value) else None
+    return value
+
+
+def _check(cfg: dict, path: Path, key: str, expected: str, ok, integer: bool = False, nullable: bool = False):
+    """Coerce cfg[key] (a dotted name for nested settings) to a number that passes `ok`, or explain why not."""
+    parent, _, leaf = key.rpartition(".")
+    section = cfg[parent] if parent else cfg
+    value = section.get(leaf)
+    if value is None and nullable:
+        return
+    number = _number(value, integer)
+    if number is None or not ok(number):
+        raise ConfigError(f'{path}: "{key}" must be {expected}, not {json.dumps(value)}')
+    section[leaf] = number
+
+
+def _check_text(cfg: dict, path: Path, key: str, nullable: bool = False) -> None:
+    parent, _, leaf = key.rpartition(".")
+    value = (cfg[parent] if parent else cfg).get(leaf)
+    if not (value is None and nullable) and not (isinstance(value, str) and value.strip()):
+        raise ConfigError(f'{path}: "{key}" must be some text, not {json.dumps(value)}')
+
+
+def validate(cfg: dict, path: Path) -> dict:
+    """Check every setting and convert it to its proper type, so nothing later fails on a bad value."""
+    for section in ("enterprise", "subscription"):
+        if not isinstance(cfg.get(section), dict):
+            raise ConfigError(f'{path}: "{section}" must be an object like {json.dumps(DEFAULT_CONFIG[section])}')
+    _check(cfg, path, "keep_cycles", "a whole number, 1 or more", lambda n: n >= 1, integer=True)
+    _check(cfg, path, "refresh_seconds", "a whole number of seconds, 1 or more", lambda n: n >= 1, integer=True)
+    _check(cfg, path, "cycle_start_day", "a day of the month from 1 to 31", lambda n: 1 <= n <= 31, integer=True)
+    _check(cfg, path, "enterprise.seats", "a whole number of seats, 0 or more", lambda n: n >= 0, integer=True)
+    _check(cfg, path, "enterprise.usage_multiplier", "a number, 0 or more", lambda n: n >= 0)
+    _check(cfg, path, "subscription.usd_per_month", "a price of 0 or more (for example 20), or null",
+           lambda n: n >= 0, nullable=True)
+    for key in ("timezone", "default_account", "chat_default_model"):
+        _check_text(cfg, path, key)
+    _check_text(cfg, path, "subscription.plan", nullable=True)
+    sources = cfg.get("claude_code_sources")
+    if not isinstance(sources, list) or not all(
+            isinstance(s, dict) and isinstance(s.get("path"), str) and s["path"].strip()
+            and isinstance(s.get("account") or "", str) for s in sources):
+        raise ConfigError(f'{path}: "claude_code_sources" must be a list like '
+                          '[{"path": "/folder/projects", "account": "work"}]')
+    return cfg
+
+
 def load_config(ddir: Path) -> dict:
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
     p = config_path(ddir)
     if p.exists():
-        user = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            user = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ConfigError(f"{p} is not valid JSON: {exc.msg} at line {exc.lineno}, column {exc.colno}") from None
+        except UnicodeDecodeError:
+            raise ConfigError(f"{p} is not a text file (UTF-8)") from None
+        if not isinstance(user, dict):
+            raise ConfigError(f"{p} must hold a JSON object like {{\"cycle_start_day\": 1}}")
         for k, v in user.items():
             if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                 cfg[k].update(v)
             else:
                 cfg[k] = v
-    day = int(cfg["cycle_start_day"])
-    if not 1 <= day <= 31:
-        raise ValueError("cycle_start_day must be between 1 and 31")
-    if int(cfg["keep_cycles"]) < 1:
-        raise ValueError("keep_cycles must be at least 1")
-    return cfg
+    return validate(cfg, p)
 
 
 def write_default_config(ddir: Path) -> Path:
