@@ -19,6 +19,9 @@ DATA_FILES = frozenset({
     "config.json", "price_history.json", "price_history.tmp", "usage.sqlite", "usage.sqlite-journal",
     "usage.sqlite-wal", "usage.sqlite-shm", "report.html", "last_error.txt", "limits.json", ".limits.lock", ".refresh.lock",
     "summary.json", "app",
+    # The one folder the sandboxed menu bar app and tray may read: limits.json and summary.json live in it
+    # (the two names above are where older versions kept them, and are removed when the new ones are written).
+    "status",
     # The status line the user had before --replace-statusline put ours in its place (restored on stop).
     SAVED_STATUSLINE,
     # Windows only: the background job's launcher and its two small helpers (the window-less wrapper

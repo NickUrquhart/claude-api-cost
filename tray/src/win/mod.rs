@@ -2,7 +2,7 @@
 //!
 //!   helper (outside the sandbox)  draws the notification-area icon and its menu from display text
 //!                                 it is sent, and opens the report. Reads no data files.
-//!   reader (inside the sandbox)   reads limits.json and summary.json and sends the display text.
+//!   reader (inside the sandbox)   reads status\limits.json and status\summary.json and sends the display text.
 //!
 //! Windows doesn't let a sandboxed program put an icon in the notification area, hence the split.
 //!

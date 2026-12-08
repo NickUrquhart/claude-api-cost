@@ -70,7 +70,8 @@ pub struct State {
     pub updated_at: Option<i64>,
     pub cost: Option<f64>,
     pub projected: Option<f64>,
-    pub ratio: Option<f64>,
+    /// The cost so far as a multiple of the plan's price (not the projection: that stays true early in a cycle).
+    pub so_far: Option<f64>,
     pub plan: Option<String>,
     pub cycle: Option<String>,
     /// When the report was last written, if that was too long ago (the background job stopped).
@@ -121,7 +122,10 @@ pub fn state(limits: Option<&Value>, summary: Option<&Value>, now: i64) -> State
         let num = |k: &str| m.get(k).and_then(Value::num).filter(|v| (0.0..1e12).contains(v));
         s.cost = num("cost");
         s.projected = num("projected");
-        s.ratio = num("ratio").filter(|v| *v > 0.0);
+        // Newer summaries carry ratio_so_far; older ones only a projected "ratio", so work it out from the
+        // cost and the plan's price, as `claude-api-cost statusline` does.
+        let price = num("plan_usd").filter(|p| *p > 0.0);
+        s.so_far = num("ratio_so_far").or_else(|| s.cost.zip(price).map(|(c, p)| c / p)).filter(|v| *v > 0.0);
         let text = |k: &str| m.get(k).and_then(Value::str).map(clean).filter(|t| !t.is_empty());
         s.plan = text("plan");
         s.cycle = text("cycle");
@@ -229,6 +233,26 @@ pub fn dollars(v: f64, decimals: usize) -> String {
     match frac {
         Some(f) => format!("${grouped}.{f}"),
         None => format!("${grouped}"),
+    }
+}
+
+/// A cost-to-price ratio, the same digits as the report and status line (cycles.fmt_times):
+/// "0.04×", "0.2×", "2.5×", "1,339×".
+pub fn times(ratio: f64) -> String {
+    if ratio < 0.1 {
+        format!("{ratio:.2}×")
+    } else if ratio < 10.0 {
+        format!("{ratio:.1}×")
+    } else {
+        let digits = format!("{ratio:.0}");
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        format!("{out}×")
     }
 }
 
@@ -348,8 +372,8 @@ pub fn menu(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> Vec<Line> {
         if let Some(p) = s.projected {
             more.push(format!("Projected {}", dollars(p, 0)));
         }
-        if let (Some(r), Some(plan)) = (s.ratio, &s.plan) {
-            more.push(format!("{r:.0}× your {plan}"));
+        if let (Some(r), Some(plan)) = (s.so_far, &s.plan) {
+            more.push(format!("{} your {plan} so far", times(r)));
         }
         if !more.is_empty() {
             out.push(line(more.join(" · "), None, false, false));
@@ -375,7 +399,7 @@ mod tests {
     fn files() -> (Value, Value) {
         (parse(r#"{"five_hour": {"used_percentage": 17.4, "resets_at": 1764435600},
                    "seven_day": {"used_percentage": 91, "resets_at": 1764849600}, "updated_at": 1764424680}"#).unwrap(),
-         parse(r#"{"cost": 1234.567, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max",
+         parse(r#"{"cost": 1234.567, "projected": 2500.4, "ratio": null, "ratio_so_far": 12.35, "plan_usd": 100, "plan": "Claude Max",
                    "cycle": "1 – 30 Nov 2025", "generated_at": 1764424700}"#).unwrap())
     }
 
@@ -430,7 +454,7 @@ mod tests {
         let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["5-hour limit: 17% used · resets 17:00", "Weekly limit: 91% used · resets Thu 12:00",
                            "Updated 13:58 from Claude Code", "This cycle at API prices: $1,234.57 (1 – 30 Nov 2025)",
-                           "Projected $2,500 · 12× your Claude Max"]);
+                           "Projected $2,500 · 12× your Claude Max so far"]);
         assert_eq!(lines[1].band, Some(Band::Critical));
         assert!(lines[3].separator_before && lines[3].primary && !lines[2].primary);
         let tip = tooltip(&s, utc(NOW), &utc);
@@ -449,6 +473,31 @@ mod tests {
         assert_eq!(icon(&s).text, "–");
         assert_eq!(menu(&s, utc(NOW), &utc)[0].text, "Usage limits appear after your next Claude Code reply");
         assert_eq!(state(None, None, NOW), State::default());
+    }
+
+    #[test]
+    fn times_has_the_same_digits_as_the_report() {
+        let got = [0.0, 0.04, 0.0949, 0.1, 0.25, 2.54, 9.96, 10.0, 12.4, 999.5, 1339.0, 1_234_567.0].map(times);
+        assert_eq!(got, ["0.00×", "0.04×", "0.09×", "0.1×", "0.2×", "2.5×", "10.0×", "10×", "12×", "1,000×",
+                         "1,339×", "1,234,567×"]);
+    }
+
+    #[test]
+    fn the_plan_ratio_is_the_cost_so_far_with_fallbacks() {
+        let so_far = |json: &str| state(None, Some(&parse(json).unwrap()), NOW).so_far;
+        // The summary's own figure wins, even when the projected ratio is missing (null).
+        assert_eq!(so_far(r#"{"cost": 50, "ratio": null, "ratio_so_far": 2.5, "plan_usd": 20}"#), Some(2.5));
+        // An older summary has no ratio_so_far: cost / plan price, not the projection.
+        assert_eq!(so_far(r#"{"cost": 50, "ratio": 99, "plan_usd": 20}"#), Some(2.5));
+        // Nothing to divide by, or nothing spent: no ratio.
+        assert_eq!(so_far(r#"{"cost": 50, "ratio": 99}"#), None);
+        assert_eq!(so_far(r#"{"cost": 50, "plan_usd": 0}"#), None);
+        assert_eq!(so_far(r#"{"cost": 0, "plan_usd": 20}"#), None);
+        // A nonsense figure is ignored in favour of the fallback.
+        assert_eq!(so_far(r#"{"cost": 5, "ratio_so_far": -1, "plan_usd": 20}"#), Some(0.25));
+        let m = parse(r#"{"cost": 50, "ratio_so_far": 2.54, "plan": "Pro"}"#).unwrap();
+        let lines = menu(&state(None, Some(&m), NOW), utc(NOW), &utc);
+        assert_eq!(lines.last().unwrap().text, "2.5× your Pro so far");
     }
 
     #[test]

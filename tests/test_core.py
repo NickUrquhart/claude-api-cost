@@ -153,16 +153,21 @@ def test_projection_starts_after_a_tenth_of_the_cycle():
     assert cycles.projection_factor(month * 2, month) == 1.0  # never more than the whole cycle
 
 
+def _status_file(tmp_path, name):
+    (tmp_path / "status").mkdir(exist_ok=True)
+    return tmp_path / "status" / name
+
+
 def test_ratio_precision_and_symbol():
     assert [cycles.fmt_times(x) for x in (0.04, 0.2, 2.0, 12.34, 1339.4)] == ["0.04×", "0.2×", "2.0×", "12×", "1,339×"]
 
 
 def test_status_line_ratio_is_the_cost_so_far(tmp_path):
-    (tmp_path / "summary.json").write_text(json.dumps(
+    _status_file(tmp_path, "summary.json").write_text(json.dumps(
         {"cost": 6.0, "plan": "Claude Pro", "plan_usd": 20, "ratio": None, "ratio_so_far": 0.3, "projected": None}))
     assert limits.status_text({}, tmp_path, colour=False) == "$6 this cycle at API prices (0.3× Claude Pro)"
     # A summary written by an older version has no ratio_so_far: work it out from cost and price.
-    (tmp_path / "summary.json").write_text(json.dumps({"cost": 6.0, "plan": "Pro", "plan_usd": 20, "ratio": 1339}))
+    _status_file(tmp_path, "summary.json").write_text(json.dumps({"cost": 6.0, "plan": "Pro", "plan_usd": 20, "ratio": 1339}))
     assert "(0.3× Pro)" in limits.status_text({}, tmp_path, colour=False)
 
 
@@ -303,7 +308,7 @@ def test_a_bad_stored_reset_time_does_not_block_later_reports():
 
 
 def test_status_line_survives_unformattable_reset_and_nan_context(tmp_path):
-    (tmp_path / "limits.json").write_text(json.dumps({"five_hour": _w(10, 1e20), "seven_day": _w(20, 3e10)}))
+    _status_file(tmp_path, "limits.json").write_text(json.dumps({"five_hour": _w(10, 1e20), "seven_day": _w(20, 3e10)}))
     out = limits.status_text({"context_window": {"used_percentage": float("nan")}}, tmp_path, now=1.0, colour=False)
     assert "ctx" not in out and "5h" not in out and "7d 20%" in out
     inf = limits.status_text({"context_window": {"used_percentage": float("inf")}}, tmp_path, now=1.0, colour=False)
@@ -471,7 +476,7 @@ def test_write_atomic_never_follows_a_planted_link(tmp_path):
 
 
 def test_status_line_strips_control_characters_from_the_plan_name(tmp_path):
-    (tmp_path / "summary.json").write_text(json.dumps(
+    _status_file(tmp_path, "summary.json").write_text(json.dumps(
         {"cost": 6.0, "plan": "Pro\x1b]0;owned\x07\x1b[2J", "plan_usd": 20, "ratio_so_far": 0.3}))
     line = limits.status_text({}, tmp_path, colour=False)
     assert "\x1b" not in line and "\x07" not in line and "(0.3× Pro]0;owned[2J)" in line

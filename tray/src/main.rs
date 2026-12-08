@@ -1,12 +1,13 @@
 //! claude-api-cost's Windows notification-area ("tray") icon.
 //!
 //! It shows your plan's usage limits, colour-coded, and this billing cycle's cost at API
-//! prices. It only reads two small files that claude-api-cost writes in its data folder:
-//! limits.json (what Claude Code reports to its status line) and summary.json.
+//! prices. It only reads two small files that claude-api-cost writes in the `status` folder
+//! inside its data folder: limits.json (what Claude Code reports to its status line) and
+//! summary.json.
 //!
 //! It runs in a Windows AppContainer sandbox with no capabilities: Windows itself stops it
-//! from using the network and from reading anything outside the data folder, which it can
-//! only read. A tiny helper outside the sandbox starts it, restarts it if it crashes, and
+//! from using the network and from reading anything outside that status folder, which it can
+//! only read (not the usage history, settings or report beside it). A tiny helper outside the sandbox starts it, restarts it if it crashes, and
 //! opens the report when you click "Open Report"; that is all the helper does.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]

@@ -94,15 +94,19 @@ fn run_selftest(exe: &Path, dir: &Path) -> i32 {
         let _ = writeln!(out, "{text}");
     };
     say(selftest::line("the helper can show the icon (outside the sandbox)", tray::probe()));
-    let sid = match sandbox::profile().and_then(|sid| sandbox::grant_read(dir, &sid).map(|()| sid)) {
+    let sid = match sandbox::profile().and_then(|sid| sandbox::prepare(exe, dir, &sid).map(|()| sid)) {
         Ok(s) => s,
         Err(e) => {
             say(format!("FAIL sandbox setup: {e}"));
             return 1;
         }
     };
-    let probe = dir.join(selftest::PROBE);
-    let _ = std::fs::write(&probe, b"probe");
+    // The same file in the status folder (which the reader may read) and in the data folder itself
+    // (which it may not): the reader checks both.
+    let probes = [sandbox::status_dir(dir).join(selftest::PROBE), dir.join(selftest::PROBE)];
+    for probe in &probes {
+        let _ = std::fs::write(probe, b"probe");
+    }
     match sandbox::spawn(exe, dir, &sid, true) {
         Ok(child) => {
             let mut report = Vec::new();
@@ -125,7 +129,9 @@ fn run_selftest(exe: &Path, dir: &Path) -> i32 {
         }
         Err(e) => say(format!("FAIL start the reader in its sandbox: {e}")),
     }
-    let _ = std::fs::remove_file(&probe);
+    for probe in &probes {
+        let _ = std::fs::remove_file(probe);
+    }
     let _ = writeln!(std::io::stdout(), "{}", if ok { "All checks passed." } else { "Some checks failed." });
     if ok { 0 } else { 1 }
 }
@@ -167,7 +173,7 @@ pub fn run(selftest: bool) -> i32 {
         Some(m) => tray::hold_single_instance(m),
         None => return 0,
     }
-    let ready = sandbox::profile().and_then(|sid| sandbox::grant_read(&dir, &sid));
+    let ready = sandbox::profile().and_then(|sid| sandbox::prepare(&exe, &dir, &sid));
     let Some(hwnd) = tray::create(&exe, &dir) else { return 1 };
     match ready {
         Ok(()) => {

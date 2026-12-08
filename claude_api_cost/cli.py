@@ -300,7 +300,7 @@ def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
     summary = dashboard.current_summary(wins, report.build(rows, book, day, tz), cfg, now)
     if notice:
         summary["update"] = notice
-    dashboard.write_atomic(ddir / limits.SUMMARY, json.dumps(summary, sort_keys=True) + "\n")
+    limits.write_status(ddir, limits.SUMMARY, json.dumps(summary, sort_keys=True) + "\n")
     return out
 
 

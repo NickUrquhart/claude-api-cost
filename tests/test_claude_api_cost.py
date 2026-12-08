@@ -385,7 +385,7 @@ def test_refresh_writes_one_report_and_prunes(tmp_path, monkeypatch):
     assert [r[0] for r in con.execute("SELECT ts FROM usage")] == ["2026-11-10T10:00:00.000Z"]  # August pruned
     con.close()  # the write-ahead files go with the last connection
     assert sorted(p.name for p in ddir.iterdir()) == [".refresh.lock", "config.json", "price_history.json",
-                                                      "report.html", "summary.json", "usage.sqlite"]
+                                                      "report.html", "status", "usage.sqlite"]
     if sys.platform != "win32":  # Windows has no POSIX permissions; the folder is in the user's own profile
         assert (ddir / "report.html").stat().st_mode & 0o077 == 0 and ddir.stat().st_mode & 0o077 == 0
     # Nothing changed: the second run leaves the page alone.
@@ -515,10 +515,10 @@ def test_statusline_records_only_numbers_and_never_fails(tmp_path, monkeypatch, 
     assert cli.main(["--data-dir", str(ddir), "statusline"]) == 0
     out = capsys.readouterr().out
     assert "Opus · ctx 12% · 5h 82%" in out and "7d 41%" in out
-    stored = (ddir / "limits.json").read_text()
+    stored = (ddir / "status" / "limits.json").read_text()
     assert "secret" not in stored and "/home/x" not in stored and "session" not in stored
     if sys.platform != "win32":
-        assert (ddir / "limits.json").stat().st_mode & 0o077 == 0
+        assert (ddir / "status" / "limits.json").stat().st_mode & 0o077 == 0
     monkeypatch.setattr("sys.stdin", io.StringIO("not json {"))
     assert cli.main(["--data-dir", str(ddir), "statusline"]) == 0  # garbage in: still a clean exit
     monkeypatch.delenv("NO_COLOR")
@@ -537,7 +537,7 @@ def test_refresh_writes_summary_for_menu_bar(tmp_path, monkeypatch):
     monkeypatch.setattr(pricing, "update_prices", lambda d: ([], []))
     monkeypatch.setattr(cli, "utcnow", lambda: datetime(2026, 11, 16, tzinfo=timezone.utc))
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
-    s = json.loads((ddir / "summary.json").read_text())
+    s = json.loads((ddir / "status" / "summary.json").read_text())
     assert s["cost"] == 20.0 and s["plan"] == "Claude Pro" and s["projected"] == pytest.approx(40.0)
     assert s["ratio"] == 2.0 and s["cycle"] == "1 – 30 Nov 2026"
 
@@ -688,7 +688,8 @@ def test_uninstall_also_removes_background_pieces(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and /bin/sh")
 @pytest.mark.parametrize("name", [
-    "config.json", "report.html", ".limits.lock", "app", "price_history.tmp", "replaced-statusline.json",
+    "config.json", "report.html", ".limits.lock", "app", "status", "limits.json", "summary.json", "price_history.tmp",
+    "replaced-statusline.json", "status2", "Status", "status.tmp", ".status.12.tmp",
     ".replaced-statusline.json.42.tmp",
     ".report.html.42.tmp", ".usage.sqlite.7.tmp", ".config.json.123456.tmp",
     ".diary.tmp", ".tmp", "..tmp", ".report.html.tmp", ".report.html.x.tmp", ".report.html.1.2.tmp",
@@ -836,7 +837,7 @@ def test_task_definition_is_valid_and_escaped(tmp_path):
 
 
 @pytest.mark.parametrize("name", [
-    "config.json", "report.html", ".limits.lock", "launcher.py", "claude-api-cost-tray.exe",
+    "config.json", "report.html", ".limits.lock", "launcher.py", "claude-api-cost-tray.exe", "status", "status2",
     ".claude-api-cost-tray.exe.1764424800123456789.tmp", ".task.xml.42.tmp", "program-missing-since",
     ".diary.tmp", ".report.html.tmp", ".report.html.evil.12.tmp", "notes.txt", "Launcher.py", "desktop.ini",
 ])
@@ -1085,12 +1086,12 @@ def test_refresh_checks_daily_and_tells_the_menu_bar_and_tray(tmp_path, monkeypa
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
     assert len(checks) == 1  # at most once a day
-    s = json.loads((ddir / "summary.json").read_text())
+    s = json.loads((ddir / "status" / "summary.json").read_text())
     assert s["update"] == {"version": "99.0.0", "state": "available"}
     assert "Update available: 99.0.0. Run: claude-api-cost update" in (ddir / "report.html").read_text()
     (ddir / "config.json").write_text(json.dumps({"updates": "off"}))
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
-    assert "update" not in json.loads((ddir / "summary.json").read_text())
+    assert "update" not in json.loads((ddir / "status" / "summary.json").read_text())
 
 
 @pytest.mark.parametrize("answer", ["up to date", "check fails"])
@@ -1105,7 +1106,7 @@ def test_refresh_shows_nothing_when_up_to_date_or_the_check_fails(tmp_path, monk
 
     monkeypatch.setattr(updates, "latest_version", latest)
     assert cli.main(["--data-dir", str(ddir), "refresh", "--force"]) == 0
-    assert "update" not in json.loads((ddir / "summary.json").read_text())
+    assert "update" not in json.loads((ddir / "status" / "summary.json").read_text())
     assert "Update available" not in (ddir / "report.html").read_text()
 
 
@@ -1123,7 +1124,7 @@ def test_auto_update_tries_once_a_day_and_says_when_it_failed(tmp_path, monkeypa
     assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
     assert cli.main(["--data-dir", str(ddir), "refresh"]) == 0
     assert tries == ["99.0.0"]
-    assert json.loads((ddir / "summary.json").read_text())["update"] == {"version": "99.0.0", "state": "failed"}
+    assert json.loads((ddir / "status" / "summary.json").read_text())["update"] == {"version": "99.0.0", "state": "failed"}
 
 
 def test_update_command(tmp_path, monkeypatch, capsys):

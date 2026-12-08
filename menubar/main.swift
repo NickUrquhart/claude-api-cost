@@ -1,10 +1,11 @@
 // Claude API Cost: menu bar view of your plan's usage limits and this cycle's API-price cost.
 //
-// It only reads two small JSON files in the data folder: limits.json (written by
-// `claude-api-cost statusline` from what Claude Code reports) and summary.json
+// It only reads two small JSON files in the data folder's status subfolder: limits.json
+// (written by `claude-api-cost statusline` from what Claude Code reports) and summary.json
 // (written by the background refresh). It has no network code, and it runs in the
-// App Sandbox without the network entitlement, with read-only access to that folder,
-// so macOS itself stops it from going online or reading anything else.
+// App Sandbox without the network entitlement, with read-only access to that subfolder
+// only, so macOS itself stops it from going online or reading anything else (the usage
+// history, settings and report beside it included).
 
 import AppKit
 
@@ -55,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The account's real home folder (inside the sandbox, NSHomeDirectory() is the container).
         let home = String(cString: getpwuid(getuid()).pointee.pw_dir)
         dataDir = URL(fileURLWithPath: home)
-            .appendingPathComponent("Library/Application Support/claude-api-cost", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/claude-api-cost/status", isDirectory: true)
         super.init()
     }
 
@@ -75,6 +76,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let data = try? Data(contentsOf: dataDir.appendingPathComponent(name)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return obj
+    }
+
+    /// The cost so far as a multiple of the plan's price (not the projection, which is only there
+    /// once enough of the cycle has passed). Older summaries lack ratio_so_far: work it out.
+    private func costSoFarRatio(_ s: [String: Any]) -> Double? {
+        func number(_ key: String) -> Double? {
+            guard let v = (s[key] as? NSNumber)?.doubleValue, v.isFinite, v >= 0, v < 1e12 else { return nil }
+            return v
+        }
+        var ratio = number("ratio_so_far")
+        if ratio == nil, let cost = number("cost"), let price = number("plan_usd"), price > 0 { ratio = cost / price }
+        guard let r = ratio, r > 0 else { return nil }
+        return r
     }
 
     private func limitWindows() -> (windows: [LimitWindow], updated: Date?) {
@@ -153,8 +167,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let projected = (s["projected"] as? NSNumber)?.doubleValue {
                 line = "Projected \(dollars(projected, decimals: 0))"
             }
-            if let ratio = (s["ratio"] as? NSNumber)?.doubleValue, let plan = s["plan"] as? String {
-                line += String(format: " · %.0f× your %@", ratio, plan)
+            if let ratio = costSoFarRatio(s), let plan = s["plan"] as? String {
+                line += (line.isEmpty ? "" : " · ") + "\(times(ratio)) your \(plan) so far"
             }
             if !line.isEmpty { menu.addItem(info(line)) }
             // The background job rewrites this at least every 10 minutes; much older means it stopped.
@@ -211,6 +225,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         f.maximumFractionDigits = decimals
         f.minimumFractionDigits = decimals
         return f.string(from: NSNumber(value: value)) ?? "$\(value)"
+    }
+
+    /// "0.04×", "0.2×", "2.5×", "1,339×": the same digits as the report and the status line
+    /// (cycles.fmt_times), enough to tell small ratios apart.
+    private func times(_ ratio: Double) -> String {
+        let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US")
+        f.numberStyle = .decimal
+        let digits = ratio < 0.1 ? 2 : (ratio < 10 ? 1 : 0)
+        f.minimumFractionDigits = digits
+        f.maximumFractionDigits = digits
+        f.roundingMode = .halfEven
+        return (f.string(from: NSNumber(value: ratio)) ?? String(format: "%.1f", ratio)) + "×"
     }
 
     private func resetText(_ date: Date) -> String {

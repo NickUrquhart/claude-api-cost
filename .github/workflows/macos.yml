@@ -47,14 +47,14 @@ jobs:
           codesign --force --sign - --options runtime --entitlements menubar/entitlements.plist "$app"
           codesign --verify --strict "$app"
           # Check the signed entitlements exactly, values included: App Sandbox on and nothing granted
-          # but read-only access to the data folder (no network, no wider path, nothing added later).
+          # but read-only access to the status subfolder of the data folder (no network, no wider path, nothing added later).
           codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/signed-entitlements.plist"
           python - "$RUNNER_TEMP/signed-entitlements.plist" menubar/entitlements.plist <<'PY'
           import plistlib, sys
           expected = {
               "com.apple.security.app-sandbox": True,
               "com.apple.security.temporary-exception.files.home-relative-path.read-only":
-                  ["/Library/Application Support/claude-api-cost/"],
+                  ["/Library/Application Support/claude-api-cost/status/"],
           }
           for path, what in ((sys.argv[1], "signed app"), (sys.argv[2], "menubar/entitlements.plist")):
               with open(path, "rb") as f:

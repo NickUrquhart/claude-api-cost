@@ -1,23 +1,23 @@
-//! The AppContainer sandbox: a profile with no capabilities (so no network), read-and-run access
-//! to the data folder only. The reader runs inside it, and also inside a job object that stops it
-//! starting any other program or touching the clipboard and other programs' windows, and ends
+//! The AppContainer sandbox: a profile with no capabilities (so no network), read access to the
+//! data folder's `status` subfolder only (and to run the program's own file). The reader runs inside it, and also inside a job
+//! object that stops it starting any other program or touching the clipboard and other programs' windows, and ends
 //! it when the helper ends.
 
 use std::mem::{size_of, size_of_val, zeroed};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, REVOKE_ACCESS,
     NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName};
 use windows_sys::Win32::Security::{
     EqualSid, FreeSid, GetAce, GetAclInformation, GetTokenInformation, TokenIsAppContainer, AclSizeInformation,
-    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE, NO_INHERITANCE,
     OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
     SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
 };
@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTUPINFOEXW,
 };
 
-use super::util::wide;
+use super::util::{wide, STATUS_DIR_NAME};
 
 /// The sandbox's name. Windows keeps its profile under %LOCALAPPDATA%\Packages\<name>;
 /// `claude-api-cost uninstall` deletes it.
@@ -90,8 +90,19 @@ pub fn profile() -> Result<Sid, String> {
     Ok(Sid(sid))
 }
 
-/// Whether the folder's access list already lets the sandbox read and run what's in it.
-unsafe fn has_grant(dacl: *const ACL, sid: PSID) -> bool {
+/// Which of the sandbox's entries in an access list to look for.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// Read-and-run that new files and folders inside inherit too (what a folder is given).
+    Folder,
+    /// Read-and-run on the object itself (what the program's own file is given).
+    File,
+    /// Any entry of its own for the sandbox, whatever it allows (what an older version left).
+    Any,
+}
+
+/// Whether the access list has what `look` asks for, for this sandbox.
+unsafe fn has_entry(dacl: *const ACL, sid: PSID, look: Look) -> bool {
     if dacl.is_null() {
         return false;
     }
@@ -107,38 +118,46 @@ unsafe fn has_grant(dacl: *const ACL, sid: PSID) -> bool {
         }
         let ace = &*(ace as *const ACCESS_ALLOWED_ACE);
         let flags = u32::from(ace.Header.AceFlags);
-        if u32::from(ace.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-            && ace.Mask & ACCESS == ACCESS
-            && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
-            && flags & INHERIT_ONLY_ACE == 0
-            && EqualSid((&ace.SidStart as *const u32) as PSID, sid) != 0
-        {
+        let kind_ok = u32::from(ace.Header.AceType) == ACCESS_ALLOWED_ACE_TYPE;
+        let shape_ok = match look {
+            Look::Folder => {
+                ace.Mask & ACCESS == ACCESS
+                    && flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+                    && flags & INHERIT_ONLY_ACE == 0
+            }
+            Look::File => ace.Mask & ACCESS == ACCESS && flags & INHERIT_ONLY_ACE == 0,
+            // Only an entry set on this object itself: an inherited one goes when its source does.
+            Look::Any => flags & INHERITED_ACE == 0,
+        };
+        if kind_ok && shape_ok && EqualSid((&ace.SidStart as *const u32) as PSID, sid) != 0 {
             return true;
         }
     }
     false
 }
 
-/// Let the sandbox read (and run) the data folder and everything in it. Nothing else.
-pub fn grant_read(dir: &Path, sid: &Sid) -> Result<(), String> {
-    let path = wide(dir);
+/// Change the access list of `path` with one entry for the sandbox (`mode`: grant it `ACCESS`, or
+/// revoke every entry of its own), unless the list already is as wanted: `look` is found in it
+/// when `want_present` is true, or not found when it is false.
+fn edit_acl(path: &Path, sid: &Sid, mode: ACCESS_MODE, inherit: u32, look: Look, want_present: bool) -> Result<(), String> {
+    let wpath = wide(path);
     // SAFETY: the descriptor and new ACL are freed with LocalFree; pointers are valid for the calls.
     unsafe {
         let mut dacl: *mut ACL = null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        let e = GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(),
+        let e = GetNamedSecurityInfoW(wpath.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(),
                                       &mut dacl, null_mut(), &mut sd);
         if e != 0 {
-            return Err(format!("could not read the data folder's permissions (error {e})"));
+            return Err(format!("could not read the permissions of {} (error {e})", path.display()));
         }
-        if has_grant(dacl, sid.0) {
+        if has_entry(dacl, sid.0, look) == want_present {
             LocalFree(sd);
             return Ok(());
         }
         let ea = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: ACCESS,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            grfAccessPermissions: if mode == GRANT_ACCESS { ACCESS } else { 0 },
+            grfAccessMode: mode,
+            grfInheritance: inherit,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: null_mut(),
                 MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
@@ -151,17 +170,55 @@ pub fn grant_read(dir: &Path, sid: &Sid) -> Result<(), String> {
         let e = SetEntriesInAclW(1, &ea, dacl, &mut new_acl);
         if e != 0 {
             LocalFree(sd);
-            return Err(format!("could not build the data folder's permissions (error {e})"));
+            return Err(format!("could not build the permissions of {} (error {e})", path.display()));
         }
-        let e = SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(),
+        let e = SetNamedSecurityInfoW(wpath.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(),
                                       new_acl, null());
         LocalFree(new_acl.cast());
         LocalFree(sd);
         if e != 0 {
-            return Err(format!("could not set the data folder's permissions (error {e})"));
+            return Err(format!("could not set the permissions of {} (error {e})", path.display()));
         }
     }
     Ok(())
+}
+
+/// Let the sandbox read (and run) this folder and everything in it. Nothing else: the parent
+/// folder gets no entry, and an entry on a folder never reaches upwards.
+fn grant_folder(dir: &Path, sid: &Sid) -> Result<(), String> {
+    edit_acl(dir, sid, GRANT_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT, Look::Folder, true)
+}
+
+/// Let the sandbox read and run this one file (the program itself), with no inheritance.
+fn grant_file(file: &Path, sid: &Sid) -> Result<(), String> {
+    edit_acl(file, sid, GRANT_ACCESS, NO_INHERITANCE, Look::File, true)
+}
+
+/// Take back what an older version gave: it let the sandbox read the whole data folder (the usage
+/// history and settings too), and Windows copied that entry onto everything inside. Removing the
+/// entry from the folder removes the copies as well. Does nothing when there is no such entry.
+fn revoke_folder(dir: &Path, sid: &Sid) -> Result<(), String> {
+    edit_acl(dir, sid, REVOKE_ACCESS, NO_INHERITANCE, Look::Any, false)
+}
+
+/// The data folder's subfolder the sandbox reads. It holds only limits.json and summary.json.
+pub fn status_dir(dir: &Path) -> PathBuf {
+    dir.join(STATUS_DIR_NAME)
+}
+
+/// Set up what the sandbox may touch: read-only access to the `status` subfolder (made here if it
+/// is missing, so the grant is in place before the first file arrives), and to the program's own
+/// file so it can start. Not the data folder itself. Order matters: first take back an older
+/// whole-folder grant (that also clears the copies Windows put on the files inside, and on a
+/// `status` folder made while the old grant was still in place), then give the narrow one.
+pub fn prepare(exe: &Path, dir: &Path, sid: &Sid) -> Result<(), String> {
+    revoke_folder(dir, sid)?;
+    let status = status_dir(dir);
+    if !status.is_dir() {
+        std::fs::create_dir(&status).map_err(|e| format!("could not create {} ({e})", status.display()))?;
+    }
+    grant_folder(&status, sid)?;
+    grant_file(exe, sid)
 }
 
 pub struct Child {
@@ -251,7 +308,7 @@ pub fn spawn(exe: &Path, dir: &Path, sid: &Sid, selftest: bool) -> Result<Child,
         let mut cmd = wide(format!("\"{}\" --sandboxed {}{}", exe.display(), write as usize,
                                    if selftest { " --selftest" } else { "" }));
         let app = wide(exe);
-        let cwd = wide(dir);
+        let cwd = wide(status_dir(dir)); // a folder the sandbox may open: its working folder
         let mut pi: PROCESS_INFORMATION = zeroed();
         let started = CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), null(), null(), TRUE,
                                      EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, null(), cwd.as_ptr(),

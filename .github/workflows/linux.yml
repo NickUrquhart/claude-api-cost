@@ -148,7 +148,7 @@ jobs:
         run: |
           . packaging/linux/ci-checks.sh
           claude-api-cost uninstall --yes --keep-data
-          for f in config.json report.html summary.json; do test -f "$DATA/$f"; done
+          for f in config.json report.html status/summary.json; do test -f "$DATA/$f"; done
           assert_removed_except_data
           rm -rf "$DATA"
           echo 'keep-data: data folder kept, everything else removed'

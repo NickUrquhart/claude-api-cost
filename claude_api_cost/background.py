@@ -8,7 +8,8 @@ status line:
   Claude Code settings.json      statusLine = `claude-api-cost statusline`
 
 The menu bar app runs in Apple's App Sandbox with no network access and read-only
-access to the data folder; it only displays limits.json and summary.json.
+access to the data folder's status folder only (limits.json and summary.json, nothing else of
+yours); it only displays those two files.
 
 Self-cleaning. Homebrew gives formulae no way to run anything on `brew uninstall`,
 so each agent runs through a short shell wrapper kept in its own job file. If the

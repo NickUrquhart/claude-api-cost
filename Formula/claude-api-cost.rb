@@ -32,7 +32,7 @@ class ClaudeApiCost < Formula
     SH
     return unless OS.mac?
 
-    # The menu bar app: App Sandbox, no network entitlement, read-only access to the data folder.
+    # The menu bar app: App Sandbox, no network entitlement, read-only access to the data folder's status subfolder.
     app = libexec/"Claude API Cost.app"
     (app/"Contents/MacOS").mkpath
     system "swiftc", "-O", "-target", "#{Hardware::CPU.arch}-apple-macos13.0",
@@ -67,12 +67,12 @@ class ClaudeApiCost < Formula
     if OS.mac?
       app = libexec/"Claude API Cost.app"
       # The signed entitlements, exactly (values included): App Sandbox on and nothing else granted
-      # but read-only access to the data folder (no network, no wider path, nothing added later).
+      # but read-only access to the status subfolder of the data folder (no network, no wider path, nothing added later).
       require "json"
       plist = shell_output("codesign -d --entitlements - --xml '#{app}' 2>/dev/null | plutil -convert json -o - -")
       assert_equal({ "com.apple.security.app-sandbox"                                            => true,
                      "com.apple.security.temporary-exception.files.home-relative-path.read-only" =>
-                       ["/Library/Application Support/claude-api-cost/"] },
+                       ["/Library/Application Support/claude-api-cost/status/"] },
                    JSON.parse(plist))
     end
   end

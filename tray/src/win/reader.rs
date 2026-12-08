@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 
+use super::sandbox::status_dir;
 use super::util::{local, now, read_json};
 use crate::{frame, model};
 
@@ -27,11 +28,12 @@ pub fn write_all(pipe: HANDLE, mut bytes: &[u8]) -> bool {
 }
 
 pub fn run(pipe: HANDLE, dir: &Path) -> i32 {
+    let status = status_dir(dir);
     let mut last: Vec<u8> = Vec::new();
     let mut sent = Instant::now();
     loop {
         let t = now();
-        let s = model::state(read_json(&dir.join("limits.json")).as_ref(), read_json(&dir.join("summary.json")).as_ref(), t);
+        let s = model::state(read_json(&status.join("limits.json")).as_ref(), read_json(&status.join("summary.json")).as_ref(), t);
         let frame = frame::encode(&model::icon(&s), &model::tooltip(&s, local(t), &local), &model::menu(&s, local(t), &local));
         if frame != last || sent.elapsed() >= AT_LEAST {
             let mut msg = (frame.len() as u32).to_le_bytes().to_vec();

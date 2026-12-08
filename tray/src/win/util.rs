@@ -10,6 +10,8 @@ use crate::json::{self, Value};
 use crate::model::{self, Local};
 
 pub const DATA_DIR_NAME: &str = "claude-api-cost";
+/// The subfolder of the data folder that holds only limits.json and summary.json: all the sandbox may read.
+pub const STATUS_DIR_NAME: &str = "status";
 pub const REPORT: &str = "report.html";
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {

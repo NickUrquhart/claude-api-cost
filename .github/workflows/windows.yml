@@ -64,8 +64,9 @@ jobs:
         run: |
           $dir = Join-Path $env:LOCALAPPDATA 'claude-api-cost'
           $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          Set-Content (Join-Path $dir 'limits.json') ('{"five_hour": {"used_percentage": 63.2, "resets_at": ' + ($now + 9000) + '}, "seven_day": {"used_percentage": 91.0, "resets_at": ' + ($now + 345600) + '}, "updated_at": ' + ($now - 120) + '}')
-          Set-Content (Join-Path $dir 'summary.json') '{"cost": 1234.56, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max", "cycle": "1 – 30 Nov 2026"}'
+          New-Item -ItemType Directory -Force (Join-Path $dir 'status') | Out-Null
+          Set-Content (Join-Path $dir 'status\limits.json') ('{"five_hour": {"used_percentage": 63.2, "resets_at": ' + ($now + 9000) + '}, "seven_day": {"used_percentage": 91.0, "resets_at": ' + ($now + 345600) + '}, "updated_at": ' + ($now - 120) + '}')
+          Set-Content (Join-Path $dir 'status\summary.json') '{"cost": 1234.56, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max", "cycle": "1 – 30 Nov 2026"}'
           Set-Content (Join-Path $dir 'report.html') '<!doctype html><title>report</title>'
           $helper = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -PassThru
           . packaging/windows/ci-checks.ps1
@@ -299,7 +300,7 @@ jobs:
           claude-api-cost uninstall --yes --keep-data
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
           Write-Host "data folder after: $(if (Test-Path $Data) { (Get-ChildItem -Force $Data).Name -join ', ' } else { 'gone' })"
-          foreach ($f in 'config.json', 'report.html', 'summary.json') {
+          foreach ($f in 'config.json', 'report.html', 'status\summary.json') {
             if (-not (Test-Path (Join-Path $Data $f))) { throw "--keep-data lost $f" }
           }
           $left = @()

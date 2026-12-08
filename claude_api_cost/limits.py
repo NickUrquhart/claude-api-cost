@@ -3,7 +3,8 @@
 Claude Code passes `rate_limits.five_hour` and `rate_limits.seven_day` (percent
 used, 0-100, and the reset time in epoch seconds) to the status line command on
 stdin. That is the only source used: no login cookie, token or network request.
-Only those numbers are kept, in limits.json in the private data folder.
+Only those numbers are kept, in limits.json in the private data folder's status folder, the
+one folder the sandboxed menu bar app and tray are allowed to read (with summary.json beside it).
 
 Several Claude Code sessions can run at once, and an idle one may report older
 figures. Within one limit window usage only goes up, so the highest figure for
@@ -26,8 +27,10 @@ from .cycles import fmt_times
 WINDOWS = ("five_hour", "seven_day")
 LABELS = {"five_hour": "5h", "seven_day": "7d"}
 FILE = "limits.json"
+# The lock stays in the data folder itself: only writers use it, and the sandboxed readers need not see it.
 LOCK = ".limits.lock"
 SUMMARY = "summary.json"
+STATUS = "status"
 SAME_WINDOW_SECONDS = 120
 
 # Colour bands: below 50% fine, 50-75% watch, 75-90% close, 90% and over critical.
@@ -94,9 +97,28 @@ def merge(old: dict | None, rate_limits, now: float) -> dict | None:
     return out
 
 
+def status_dir(ddir: Path) -> Path:
+    """Where the two display files are kept: a folder of their own, so a sandbox can be given that and nothing else."""
+    return ddir / STATUS
+
+
+def write_status(ddir: Path, name: str, text: str) -> None:
+    """Write limits.json or summary.json in the status folder (made private if it is new).
+
+    Older versions kept these two files in the data folder itself, where the sandboxed readers
+    could also reach everything else. The old copy is removed once the new one is in place, so no
+    stale figures are left behind and nothing reads them (only these two exact names are touched)."""
+    from .dashboard import write_atomic
+
+    folder = status_dir(ddir)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_atomic(folder / name, text)
+    (ddir / name).unlink(missing_ok=True)
+
+
 def read(ddir: Path) -> dict:
     try:
-        data = json.loads((ddir / FILE).read_text(encoding="utf-8"))
+        data = json.loads((status_dir(ddir) / FILE).read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -114,8 +136,6 @@ def _lock(fd: int) -> None:
 
 def record(ddir: Path, rate_limits, now: float | None = None) -> dict | None:
     """Store newly reported limits (only the numbers). Safe with several sessions at once."""
-    from .dashboard import write_atomic
-
     ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(ddir / LOCK, os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -123,7 +143,7 @@ def record(ddir: Path, rate_limits, now: float | None = None) -> dict | None:
         try:
             merged = merge(read(ddir), rate_limits, time.time() if now is None else now)
             if merged is not None:
-                write_atomic(ddir / FILE, json.dumps(merged, sort_keys=True) + "\n")
+                write_status(ddir, FILE, json.dumps(merged, sort_keys=True) + "\n")
             return merged
         finally:
             if sys.platform == "win32":  # Windows releases a lock on close only "eventually"
@@ -165,7 +185,7 @@ def status_text(session: dict, ddir: Path, now: float | None = None, colour: boo
                 reset = None
             parts.append(f"{LABELS[w]} {_paint(f'{used:.0f}%', used, colour)}" + (f" (resets {reset})" if reset else ""))
     try:
-        s = json.loads((ddir / SUMMARY).read_text(encoding="utf-8"))
+        s = json.loads((status_dir(ddir) / SUMMARY).read_text(encoding="utf-8"))
         cost = f"${s['cost']:,.0f} this cycle at API prices"
         # The cost so far against the plan's price: a projection is not used, so it stays true early in a cycle.
         price = s.get("plan_usd")
