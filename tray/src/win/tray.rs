@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -147,9 +147,8 @@ fn hand_over_if_updated(app: &App) -> bool {
 
 /// From any thread: show this next.
 pub fn post(hwnd: isize, d: Display) {
-    if let Ok(mut p) = PENDING.lock() {
-        *p = Some(d);
-    }
+    // A panic caught elsewhere can poison the lock; the slot is a plain Option, so it is still sound.
+    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(d);
     // SAFETY: posting to our own window; harmless if it has gone.
     unsafe { PostMessageW(hwnd as HWND, WM_DISPLAY, 0, 0) };
 }
@@ -364,7 +363,7 @@ fn refresh(hwnd: HWND, force: bool) {
 
 /// Take the newest display from the reader thread, if there is one.
 fn apply_pending(app: &mut App) {
-    if let Some(d) = PENDING.lock().ok().and_then(|mut p| p.take()) {
+    if let Some(d) = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take() {
         app.display = d;
     }
 }
