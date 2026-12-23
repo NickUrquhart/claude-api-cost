@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   mac:
-    # One lean job (macOS minutes cost 10x). Nothing here installs or loads a job: the Python
-    # tests that touch launchd and osascript run against a temporary HOME (the test fixture
-    # isolates them), and the app is built into a temporary folder.
+    # One lean job (macOS minutes cost 10x). The Python tests that touch launchd and osascript run
+    # against a temporary HOME (the test fixture isolates them), and the app is built into a temporary
+    # folder. Only the `open` step loads a real launchd job, on the runner, and `stop` removes it.
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -72,10 +72,14 @@ jobs:
       - name: "`open` shows the report in the one app launchd runs, and `stop` stops it"
         run: |
           cat > "$RUNNER_TEMP/windows.swift" <<'SWIFT'
-          // How many ordinary windows a process has on screen.
-          import CoreGraphics
+          // How many ordinary windows a process has on screen; with "quit", asks it to quit, as its menu does.
+          import AppKit
+          let pid = Int32(CommandLine.arguments[1])!
+          if CommandLine.arguments.count > 2 {
+              exit(NSRunningApplication(processIdentifier: pid)?.terminate() == true ? 0 : 1)
+          }
           let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-          print(all.filter { $0[kCGWindowOwnerPID as String] as? Int == Int(CommandLine.arguments[1]) && $0[kCGWindowLayer as String] as? Int == 0 }.count)
+          print(all.filter { $0[kCGWindowOwnerPID as String] as? Int == Int(pid) && $0[kCGWindowLayer as String] as? Int == 0 }.count)
           SWIFT
           swiftc -o "$RUNNER_TEMP/windows" "$RUNNER_TEMP/windows.swift"
           status="$HOME/Library/Application Support/claude-api-cost/status"
@@ -90,7 +94,7 @@ jobs:
           b.program_paths = lambda prefix: (Path("/usr/bin/true"), exe)
           data = Path.home() / "Library/Application Support/claude-api-cost"
           job = b.jobs(None, data)[b.MENUBAR_LABEL]
-          b._install(b.MENUBAR_LABEL, dict(job, RunAtLoad=False))  # set up but not running, as after Quit
+          b._install(b.MENUBAR_LABEL, job)
 
           def pids():
               return subprocess.run(["pgrep", "-f", f"^{exe}"], capture_output=True, text=True).stdout.split()
@@ -104,7 +108,14 @@ jobs:
                   time.sleep(1)
               sys.exit(f"{what}: processes {got}, windows {windows}, wanted {want}")
 
-          shown([], "not running to begin with")
+          app = shown([0], "launchd starts the app, with no window")
+          for _ in range(20):  # until macOS lists it as an app that can be asked
+              if subprocess.run([tmp / "windows", *app, "quit"]).returncode == 0:
+                  break
+              time.sleep(1)
+          shown([], "gone after Quit")
+          time.sleep(12)  # launchd waits 10 seconds before it starts a job again
+          shown([], "and launchd leaves it closed")
           assert live.open_in_app(data)
           first = shown([1], "one app, with the report window")
           assert "state = running" in b._launchctl("print", f"{b._domain()}/{b.MENUBAR_LABEL}").stdout
