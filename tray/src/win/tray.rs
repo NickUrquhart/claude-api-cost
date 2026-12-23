@@ -448,13 +448,27 @@ pub fn probe() -> Result<String, String> {
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
         copy_wide(&mut nid.szTip, "claude-api-cost self-test");
-        let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-        let err = GetLastError();
+        // Explorer can be busy (just after sign-in, say). The tray keeps trying, so this does too, for a while;
+        // and as in `refresh`, an add that was reported as failed may have worked.
+        let (mut added, mut err, mut tries) = (false, 0, 0);
+        while !added && tries < 15 {
+            if tries > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            tries += 1;
+            added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            err = GetLastError();
+            added = added || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+        }
         if added {
             Shell_NotifyIconW(NIM_DELETE, &nid);
         }
         DestroyWindow(hwnd);
-        if added { Ok("yes".into()) } else { Err(format!("Windows refused (error {err})")) }
+        match (added, tries) {
+            (true, 1) => Ok("yes".into()),
+            (true, n) => Ok(format!("yes, at try {n}")),
+            _ => Err(format!("Windows refused {tries} times (error {err})")),
+        }
     }
 }
 
