@@ -128,6 +128,7 @@ def test_the_menu_bar_app_is_only_ever_run_by_its_own_job(monkeypatch):
         calls.append(verb)
         return subprocess.CompletedProcess(verb, state["kickstart"] if verb == "kickstart" else 0, stdout=state["print"])
 
+    monkeypatch.setattr(background, "_domain", lambda: "gui/501")  # Windows has no os.getuid
     monkeypatch.setattr(background, "_launchctl", launchctl)
     monkeypatch.setattr(background, "_reload", lambda label, p: calls.append(("reload", label)))
     monkeypatch.setattr("time.sleep", lambda s: None)
