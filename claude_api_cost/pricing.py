@@ -21,11 +21,10 @@ import html
 import json
 import re
 import shutil
-import urllib.request
-from dataclasses import dataclass
 from datetime import datetime
-from importlib import resources
+from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 from .timeutil import parse_ts, to_iso, utcnow
 
@@ -143,6 +142,7 @@ MAX_PAGE_BYTES = 10_000_000
 def fetch(url: str, timeout: int = 30) -> str:
     if not url.startswith("https://"):
         raise ValueError(f"refusing to fetch prices over an unencrypted connection: {url}")
+    import urllib.request  # slow to load, and needed once a day
     req = urllib.request.Request(url, headers={"User-Agent": "claude-api-cost"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         body = r.read(MAX_PAGE_BYTES + 1)
@@ -160,6 +160,7 @@ def history_path(ddir: Path) -> Path:
 def load_history(ddir: Path) -> dict:
     p = history_path(ddir)
     if not p.exists():
+        from importlib import resources
         ddir.mkdir(parents=True, exist_ok=True)
         with resources.files(__package__).joinpath("price_seed.json").open("rb") as src, \
                 p.open("wb") as dst:
@@ -233,6 +234,7 @@ def update_prices(ddir: Path, fetcher=fetch) -> tuple[list[str], list[str]]:
 
 # --------------------------------------------------------------------------- lookup
 
+@lru_cache(maxsize=1024)
 def normalise_model(model: str) -> str:
     m = model.strip().lower()
     m = re.sub(r"\[.*?\]$", "", m)                 # e.g. claude-opus-4-6[1m]
@@ -253,8 +255,7 @@ def parse_model(model_id: str) -> tuple[str, tuple[int, ...]] | None:
     return (m.group(1), tuple(int(x) for x in m.group(2).split("-"))) if m else None
 
 
-@dataclass
-class Rates:
+class Rates(NamedTuple):
     model: str
     input: float
     cache_write_5m: float
@@ -275,6 +276,10 @@ class PriceBook:
         for e in hist["model_prices"]:
             self._by_model.setdefault(e["model"], []).append(e)
         self._resolved: dict[str, tuple[str, bool] | None] = {}
+        # Filled on first use, so a report over many thousands of requests reads each date only once.
+        self._tiers: dict[str, dict[int, list[tuple[datetime, dict]]]] = {}
+        self._others: dict[str, list[tuple[datetime, dict]]] = {}
+        self._rates: dict[tuple[int, bool], Rates] = {}
 
     def resolve(self, model: str) -> tuple[str, bool] | None:
         """(price-list model, is_estimate) for a model id, or None if nothing sensible applies.
@@ -311,27 +316,50 @@ class PriceBook:
         at_or_below = [k for k in known if k[0] <= version]
         return ((at_or_below[-1] if at_or_below else known[0])[1], True)
 
-    def rates(self, model: str, ts: str, prompt_tokens: int) -> Rates | None:
+    def _model_tiers(self, name: str) -> dict[int, list[tuple[datetime, dict]]]:
+        """{prompt size a tier starts at: its price entries, dated}, smallest tier first."""
+        tiers = self._tiers.get(name)
+        if tiers is None:
+            by_tier: dict[int, list] = {}
+            for e in self._by_model.get(name, ()):
+                by_tier.setdefault(e["tier_min_prompt_tokens"], []).append((parse_ts(e["effective_from"]), e))
+            tiers = self._tiers[name] = dict(sorted(by_tier.items()))
+        return tiers
+
+    @staticmethod
+    def _in_effect(entries: list[tuple[datetime, dict]], when: datetime) -> dict:
+        """The newest entry in effect at `when`, or the oldest there is if none was yet."""
+        valid = [e for t, e in entries if t <= when]
+        if valid:
+            return max(valid, key=lambda e: e["effective_from"])
+        return min((e for _t, e in entries), key=lambda e: e["effective_from"])
+
+    def rates(self, model: str, ts: str | datetime, prompt_tokens: int) -> Rates | None:
         found = self.resolve(model)
-        entries = self._by_model.get(found[0]) if found else None
+        tiers = self._model_tiers(found[0]) if found else None
+        if not tiers:
+            return None
+        tier = next(iter(tiers))
+        for t in tiers:
+            if t <= prompt_tokens:
+                tier = t
+        e = self._in_effect(tiers[tier], ts if isinstance(ts, datetime) else parse_ts(ts))
+        key = (id(e), found[1])  # the entries live as long as this book does
+        r = self._rates.get(key)
+        if r is None:
+            r = self._rates[key] = Rates(model=e["model"], effective_from=e["effective_from"],
+                                         priced_as=e["model"] if found[1] else None,
+                                         **{f: e.get(f) for f in RATE_FIELDS})
+        return r
+
+    def other(self, name: str, ts: str | datetime) -> float | None:
+        entries = self._others.get(name)
+        if entries is None:
+            entries = self._others[name] = [(parse_ts(e["effective_from"]), e)
+                                            for e in self.hist["other_prices"] if e["name"] == name]
         if not entries:
             return None
-        t = parse_ts(ts)
-        tiers = sorted({e["tier_min_prompt_tokens"] for e in entries})
-        tier = max(x for x in tiers if x <= prompt_tokens) if any(x <= prompt_tokens for x in tiers) else tiers[0]
-        cands = [e for e in entries if e["tier_min_prompt_tokens"] == tier]
-        valid = [e for e in cands if parse_ts(e["effective_from"]) <= t]
-        e = max(valid, key=lambda x: x["effective_from"]) if valid else min(cands, key=lambda x: x["effective_from"])
-        return Rates(model=e["model"], effective_from=e["effective_from"], priced_as=e["model"] if found[1] else None,
-                     **{f: e.get(f) for f in RATE_FIELDS})
-
-    def other(self, name: str, ts: str) -> float | None:
-        t = parse_ts(ts)
-        cands = [e for e in self.hist["other_prices"] if e["name"] == name]
-        valid = [e for e in cands if parse_ts(e["effective_from"]) <= t]
-        if valid:
-            return max(valid, key=lambda x: x["effective_from"])["value"]
-        return min(cands, key=lambda x: x["effective_from"])["value"] if cands else None
+        return self._in_effect(entries, ts if isinstance(ts, datetime) else parse_ts(ts))["value"]
 
     def changes_between(self, start: datetime, end: datetime) -> list[dict]:
         out = []
@@ -342,6 +370,7 @@ class PriceBook:
         return sorted(out, key=lambda e: e["effective_from"])
 
 
+@lru_cache(maxsize=1024)
 def _supports_us_geo(model: str) -> bool:
     """Only Claude 4.6 and later accept inference_geo (and carry the surcharge); older models always
     use standard pricing (Anthropic's data residency pricing page). Ids we cannot read keep the surcharge."""
@@ -355,16 +384,17 @@ def cost_usd(rec: dict, book: PriceBook, treat_cache_as_input: bool = False) -> 
     return cost, warn
 
 
-def cost_detail(rec: dict, book: PriceBook, treat_cache_as_input: bool = False
-                ) -> tuple[float | None, str | None, str | None]:
+def cost_detail(rec: dict, book: PriceBook, treat_cache_as_input: bool = False,
+                when: datetime | None = None) -> tuple[float | None, str | None, str | None]:
     """Cost one usage record at API list price. Returns (cost, warning, priced_as).
 
     `priced_as` is the model whose price stood in for a model with no price of its own (the cost is
     then an estimate), otherwise None. The cost is None only when no price applies at all."""
+    when = when or parse_ts(rec["ts"])  # a caller that has already read the time passes it in
     cw5, cw1, cr = rec["cache_write_5m"], rec["cache_write_1h"], rec["cache_read"]
     inp = rec["input_tokens"]
     prompt = inp + cw5 + cw1 + cr
-    r = book.rates(rec["model"], rec["ts"], prompt)
+    r = book.rates(rec["model"], when, prompt)
     if r is None:
         return None, f"no price for model {rec['model']}", None
     warn = f"no price for model {rec['model']}; priced as {r.priced_as} (estimate)" if r.priced_as else None
@@ -381,8 +411,8 @@ def cost_detail(rec: dict, book: PriceBook, treat_cache_as_input: bool = False
         inp, cw5, cw1, cr = prompt, 0, 0, 0
     tokens_cost = (inp * p_in + cw5 * p_w5 + cw1 * p_w1 + cr * p_cr + rec["output_tokens"] * p_out) / 1e6
     if (rec.get("inference_geo") or "").lower() == "us" and _supports_us_geo(rec["model"]):
-        tokens_cost *= book.other("us_inference_multiplier", rec["ts"]) or 1.0
+        tokens_cost *= book.other("us_inference_multiplier", when) or 1.0
     search = rec.get("web_search_requests") or 0
     if search:
-        tokens_cost += search * (book.other("web_search_per_search", rec["ts"]) or 0.0)
+        tokens_cost += search * (book.other("web_search_per_search", when) or 0.0)
     return tokens_cost, warn, r.priced_as

@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .cycles import fmt_times
+from .files import write_atomic
 
 WINDOWS = ("five_hour", "seven_day")
 LABELS = {"five_hour": "5h", "seven_day": "7d"}
@@ -108,8 +109,6 @@ def write_status(ddir: Path, name: str, text: str) -> None:
     Older versions kept these two files in the data folder itself, where the sandboxed readers
     could also reach everything else. The old copy is removed once the new one is in place, so no
     stale figures are left behind and nothing reads them (only these two exact names are touched)."""
-    from .dashboard import write_atomic
-
     folder = status_dir(ddir)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_atomic(folder / name, text)

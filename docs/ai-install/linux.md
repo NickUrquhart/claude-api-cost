@@ -32,6 +32,7 @@ repo=https://github.com/NickUrquhart/claude-api-cost.git
 tag=$(git ls-remote --tags --refs --sort=-v:refname "$repo" 'v*' | head -1 | sed 's|.*refs/tags/||')
 d=$(mktemp -d) && git clone --quiet --depth 1 --branch "$tag" "$repo" "$d" && python3 -I "$d/packaging/linux/install.py"
 rm -rf "$d"
+export PATH="$HOME/.local/bin:$PATH"   # for this terminal, if the installer says it isn't on the PATH
 ```
 
 That installs the latest release: the program goes in `~/.local/lib/claude-api-cost`

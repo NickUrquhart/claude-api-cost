@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Time for a bad release to be noticed and withdrawn first (security updates don't wait).
+    cooldown:
+      default-days: 14
     groups:
       actions:
         patterns: ["*"]
@@ -11,6 +14,9 @@ updates:
     directory: /tray
     schedule:
       interval: weekly
+    # Time for a bad release to be noticed and withdrawn first (security updates don't wait).
+    cooldown:
+      default-days: 14
     groups:
       cargo:
         patterns: ["*"]

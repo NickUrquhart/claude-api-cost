@@ -598,7 +598,7 @@ def test_start_and_stop(tmp_path, monkeypatch):
     legacy = background.plist_path(background.LEGACY_BREW_LABEL)
     legacy.parent.mkdir(parents=True)
     legacy.write_text("old")
-    ddir = tmp_path / "data"
+    ddir = tmp_path / "Library" / "Application Support" / "claude-api-cost"
     notes = background.start(prefix, ddir)  # someone else's status line: left alone unless asked...
     assert "--replace-statusline" in " ".join(notes) and "other.sh" in settings.read_text()
     assert background.plist_path(background.REFRESH_LABEL).exists()  # ...but the jobs are installed anyway
@@ -615,6 +615,37 @@ def test_start_and_stop(tmp_path, monkeypatch):
     assert not background.plist_path(background.MENUBAR_LABEL).exists()
     assert json.loads(settings.read_text()) == {"statusLine": {"type": "command", "command": "other.sh"},
                                                 "theme": "dark"}  # their own status line is back
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd")
+def test_a_custom_or_relative_data_folder_gets_the_job_but_no_menu_bar_app(tmp_path, monkeypatch):
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    notes = background.start(prefix, Path("elsewhere"))
+    assert any("menu bar app was not set up" in n for n in notes)
+    assert not background.plist_path(background.MENUBAR_LABEL).exists()
+    assert str(tmp_path / "elsewhere") in background.plist_path(background.REFRESH_LABEL).read_text()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and Linux")
+def test_jobs_are_told_where_claude_codes_folder_is(tmp_path, monkeypatch):
+    from claude_api_cost import linux, windows
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    folder = str(tmp_path / "claude")  # CLAUDE_CONFIG_DIR, set by _home
+    jobs = background.jobs(prefix, tmp_path / "data")
+    assert all(j["EnvironmentVariables"] == {"CLAUDE_CONFIG_DIR": folder} for j in jobs.values())
+    linux_job = linux.launcher_source({"program": tmp_path, "command": tmp_path / "c"}, tmp_path / "d")
+    for source in (linux_job, windows.launcher_source(tmp_path / "run.py", tmp_path / "d")):
+        ns = {"__name__": "launcher"}
+        exec(source, ns)
+        assert ns["ENV"] == {"CLAUDE_CONFIG_DIR": folder}
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    assert "EnvironmentVariables" not in background.jobs(prefix, tmp_path / "data")[background.REFRESH_LABEL]
+
+
+def test_upkeep_leaves_the_jobs_of_a_copy_not_from_homebrew_alone(tmp_path, monkeypatch):
+    from claude_api_cost import background
+    assert background.sync_jobs(None, tmp_path) == []  # launchd's PATH can't find it: no failure every minute
 
 
 def _assert_no_real_tools_called():
@@ -1321,7 +1352,7 @@ def test_linux_start_without_systemd_sets_the_status_line_only(tmp_path, monkeyp
     monkeypatch.setattr(linux, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 1, "", "no bus"))
     notes = linux.start(install, tmp_path / "data")
     assert background.statusline_is_ours() and not any(p.exists() for p in linux.unit_paths())
-    assert "crontab -e" in notes[-1] and "claude-api-cost refresh" in notes[-1]
+    assert "crontab -e" in notes[-1] and f"--data-dir {tmp_path / 'data'} refresh" in notes[-1]
 
 
 @linux_only_paths

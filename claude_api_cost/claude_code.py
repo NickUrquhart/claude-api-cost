@@ -39,6 +39,7 @@ import json
 import math
 import os
 import re
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -208,7 +209,7 @@ def transcript_files(root: Path, since: float | None = None):
             st = f.stat()
         except OSError:  # e.g. a broken symlink
             continue
-        if f.is_file() and (since is None or st.st_mtime >= since):
+        if stat.S_ISREG(st.st_mode) and (since is None or st.st_mtime >= since):
             yield f, st
 
 

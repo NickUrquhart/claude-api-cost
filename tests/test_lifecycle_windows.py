@@ -250,6 +250,46 @@ def test_the_wrapper_has_its_paths_built_by_vbs_and_no_const_with_a_function():
     assert not re.search(r"^Const \w+ = .*ChrW", src, re.M)  # a Const can't call a function in VBScript
 
 
+def test_without_vbscript_the_task_runs_python_directly(tmp_path, monkeypatch):
+    monkeypatch.setattr(windows, "vbscript_present", lambda: False)  # optional in Windows from 2027
+    _w, install, paths = _scoop(tmp_path)
+    _ran, xml = recorder(monkeypatch)
+    windows.start(install, tmp_path / "data", menubar=False)
+    assert "pythonw.exe" in xml[0] and "wscript" not in xml[0] and not (tmp_path / "data" / windows.WRAPPER).exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs the wrapper with the Windows Script Host")
+@pytest.mark.parametrize("versions, cleans", [(["3.15.3"], False), ([], True), (None, True)])
+def test_an_interrupted_python_update_is_not_a_removal(tmp_path, allow_process, versions, cleans):
+    """`scoop update python` takes the `current` link away before it installs: the usage data must survive
+    that being interrupted. The clean-up script here is a harmless stand-in that only leaves a mark."""
+    import os
+    import time
+    cscript = str(windows.system32() / "cscript.exe")
+    allow_process(cscript)
+    ddir, apps, mark = tmp_path / "data", tmp_path / "apps" / "python", tmp_path / "cleaned"
+    ddir.mkdir()
+    if versions is not None:
+        apps.mkdir(parents=True)
+        for v in versions:
+            (apps / v).mkdir()
+            (apps / v / "pythonw.exe").write_text("")
+    (ddir / windows.CLEANUP).write_text(f"New-Item -ItemType File -Path {windows._ps(str(mark))}", encoding="utf-8-sig")
+    marker = ddir / windows.PY_MARKER
+    marker.write_text("")
+    hour_ago = time.time() - 3600
+    os.utime(marker, (hour_ago, hour_ago))
+    script = ddir / windows.WRAPPER
+    script.write_text(windows.wrapper_source(apps / "current" / "pythonw.exe", ddir / "launcher.py", ddir), encoding="utf-16")
+    r = subprocess.run([cscript, "//B", "//Nologo", str(script)], capture_output=True, timeout=60)
+    assert r.returncode == 0
+    for _ in range(100 if cleans else 20):
+        if mark.exists():
+            break
+        time.sleep(0.25)
+    assert mark.exists() == cleans
+
+
 def _parse_script(ps_exe, text, tmp_path):
     """The string constants PowerShell's own parser finds in `text`, and its parse errors. The text is
     only parsed (never run): Parser.ParseInput builds a syntax tree and executes nothing."""

@@ -529,7 +529,9 @@ def test_cron_line_is_guarded_and_start_says_how_to_remove_it(tmp_path, monkeypa
     install = _install()
     monkeypatch.setattr(linux, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 1, "", "no bus"))
     notes = linux.start(install, tmp_path / "data")
-    line = linux.cron_line(Path(install["command"]))
+    line = linux.cron_line(Path(install["command"]), tmp_path / "data")
+    assert f"--data-dir {tmp_path / 'data'} refresh" in line
+    assert "--data-dir" not in linux.cron_line(Path(install["command"]), Path.home() / ".local/share/claude-api-cost")
     assert line in notes[-1] and "[ -x " in line and "remove it" in notes[-1]
     job = line.removeprefix("* * * * * ")
     command = Path(install["command"])

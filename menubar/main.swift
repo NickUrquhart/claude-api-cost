@@ -5,7 +5,8 @@
 // (written by the background refresh). It has no network code, and it runs in the
 // App Sandbox without the network entitlement, with read-only access to that subfolder
 // only, so macOS itself stops it from going online or reading anything else (the usage
-// history, settings and report beside it included).
+// history, settings and report beside it included). It can't open the report either, so "Open
+// Report" starts a tiny helper inside this app (open-report), which takes no input and only opens it.
 
 import AppKit
 
@@ -51,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let dataDir: URL
     private var timer: Timer?
+    private var shownTitle: NSAttributedString?
+    /// When the Mac last woke (or this app started): the background job needs a moment after that.
+    private var lastWake = Date()
 
     override init() {
         // The account's real home folder (inside the sandbox, NSHomeDirectory() is the container).
@@ -67,7 +71,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         statusItem.button?.toolTip = "Claude API Cost"
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in self?.refresh() }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        // The tolerance lets macOS do this together with other work instead of waking up for it.
+        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.refresh() }
+        t.tolerance = 10
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    @objc private func didWake() {
+        lastWake = Date()
+        refresh()
     }
 
     // MARK: data
@@ -126,8 +141,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             title.append(dot(Band(w.used), font: font))
             title.append(NSAttributedString(string: " \(w.label) \(percent(w.used))", attributes: plain))
         }
+        if let shown = shownTitle, shown.isEqual(to: title) { return }  // nothing to redraw
+        shownTitle = title
         button.attributedTitle = title
-        button.setAccessibilityLabel(windows.map {
+        button.setAccessibilityLabel(windows.isEmpty ? "Claude API cost this cycle: \(title.string)" : windows.map {
             "\($0.label == "5h" ? "5-hour" : "weekly") limit \(percent($0.used)) used, \(Band($0.used).word)"
         }.joined(separator: ", "))
     }
@@ -171,9 +188,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 line += (line.isEmpty ? "" : " · ") + "\(times(ratio)) your \(plan) so far"
             }
             if !line.isEmpty { menu.addItem(info(line)) }
-            // The background job rewrites this at least every 10 minutes; much older means it stopped.
+            // The background job rewrites this at least every 10 minutes; much older means it stopped
+            // (unless the Mac has only just woken up, and the job hasn't had its turn yet).
             if let generated = (s["generated_at"] as? NSNumber)?.doubleValue,
-               Date().timeIntervalSince1970 - generated > 20 * 60 {
+               Date().timeIntervalSince1970 - generated > 20 * 60, Date().timeIntervalSince(lastWake) > 180 {
                 menu.addItem(.separator())
                 let since = timeText(Date(timeIntervalSince1970: generated))
                 menu.addItem(info("⚠︎ Not updated since \(since). Run: claude-api-cost start", primary: true))
@@ -198,7 +216,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openReport() {
-        NSWorkspace.shared.open(dataDir.appendingPathComponent("report.html"))
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Open Report.app")
+        let options = NSWorkspace.OpenConfiguration()
+        options.addsToRecentItems = false
+        NSWorkspace.shared.openApplication(at: helper, configuration: options) { _, error in
+            if error != nil { NSSound.beep() }
+        }
     }
 
     // MARK: helpers
@@ -220,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func dollars(_ value: Double, decimals: Int) -> String {
         let f = NumberFormatter()
+        f.locale = Locale(identifier: "en_US")  // "$12", as in the report and status line; some regions write "US$12"
         f.numberStyle = .currency
         f.currencyCode = "USD"
         f.maximumFractionDigits = decimals

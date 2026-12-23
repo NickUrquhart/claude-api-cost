@@ -39,6 +39,14 @@ class ClaudeApiCost < Formula
     system "swiftc", "-O", "-target", "#{Hardware::CPU.arch}-apple-macos13.0",
            "-o", app/"Contents/MacOS/claude-api-cost-menubar", "menubar/main.swift"
     (app/"Contents/Info.plist").write File.read("menubar/Info.plist").gsub("VERSION", version.to_s)
+    # What "Open Report" starts, because the sandboxed app can't open the report itself (releases after 0.9.0).
+    if File.directory?("menubar/open-report")
+      helper = app/"Contents/Helpers/Open Report.app/Contents"
+      (helper/"MacOS").install "menubar/open-report/open-report"
+      chmod 0755, helper/"MacOS/open-report"
+      (helper/"Info.plist").write File.read("menubar/open-report/Info.plist").gsub("VERSION", version.to_s)
+      system "codesign", "--force", "--sign", "-", helper.parent
+    end
     system "codesign", "--force", "--sign", "-", "--options", "runtime",
            "--entitlements", "menubar/entitlements.plist", app
   end

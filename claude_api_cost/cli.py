@@ -3,22 +3,48 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
-import sqlite3
-import subprocess
 import sys
 import time
-import traceback
-import webbrowser
 from pathlib import Path
 
-from . import (__version__, background, chat_export, claude_code, config, cycles, dashboard, db, limits, pricing,
-               report, sources, uninstall, updates)
+from . import __version__, config, files
 from .timeutil import parse_ts, to_iso, utcnow
 
-REPORT_NAME = uninstall.REPORT_NAME
-ERROR_NAME = uninstall.ERROR_NAME
+REPORT_NAME = config.REPORT_NAME
+ERROR_NAME = config.ERROR_NAME
+
+
+class _Lazy:
+    """A module loaded the first time it is used.
+
+    The status line runs after every Claude Code reply and the refresh every minute, and most of
+    their time went on loading modules those commands never use (HTTP, plist and zip handling)."""
+
+    def __init__(self, name: str, package: str | None = None):
+        self._name, self._package = name, package
+
+    def _load(self):
+        return importlib.import_module(self._name, self._package)
+
+    def __getattr__(self, attr):
+        return getattr(self._load(), attr)
+
+
+(background, chat_export, claude_code, cycles, dashboard, db, limits, pricing, report, sources, uninstall,
+ updates) = _OURS = tuple(_Lazy(f".{name}", __package__) for name in (
+     "background", "chat_export", "claude_code", "cycles", "dashboard", "db", "limits", "pricing", "report",
+     "sources", "uninstall", "updates"))
+sqlite3, subprocess, traceback, webbrowser = (_Lazy(n) for n in ("sqlite3", "subprocess", "traceback", "webbrowser"))
+
+
+def load_everything() -> None:
+    """Load every module now: before an update replaces the program's files under this process, and for
+    `--version`, which the installers run to check that a new copy is complete and works."""
+    for module in _OURS:
+        module._load()
 
 
 _OPEN: list = []  # database connections, closed when the command ends (Windows can't delete open files)
@@ -77,8 +103,10 @@ def _retention_warning() -> str | None:
     days = None
     try:
         days = json.loads(p.read_text(encoding="utf-8")).get("cleanupPeriodDays")
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         pass
+    if isinstance(days, bool) or not isinstance(days, (int, float)):
+        days = None  # absent, or not a number: Claude Code's default applies
     if days is None or days < 60:
         return (f"Claude Code deletes transcripts older than {days or 30} days. This tool keeps what it has already "
                 "read (the background job reads new usage every minute), so only usage from before it was set up is "
@@ -129,6 +157,7 @@ def cmd_scan(args):
         print(f"{path} [{account}]: {stats['files']} files, {len(recs)} API responses, {new} new"
               + (f", {stats['bad_lines']} unreadable lines skipped" if stats["bad_lines"] else ""))
     _prune(con, cfg)
+    _report_is_stale(con)
     w = _retention_warning()
     if w:
         print("NOTE:", w)
@@ -172,6 +201,7 @@ def cmd_import_chat(args):
         return 1
     new = db.upsert_usage(con, recs)
     _prune(con, cfg)
+    _report_is_stale(con)
     print(f"{stats['conversations']} conversations, {stats['assistant_replies']} replies, {new} new records.")
     if stats["model_assumed"]:
         print(f"NOTE: the export did not name the model for {stats['model_assumed']} conversations; "
@@ -188,6 +218,7 @@ def cmd_merge_db(args):
     _ddir, cfg, con = _ctx(args)
     print(f"{db.merge_db(con, Path(args.file).expanduser())} new records merged.")
     _prune(con, cfg)
+    _report_is_stale(con)
     return 0
 
 
@@ -256,11 +287,14 @@ SCRUBBED_NOTE_HOURS = 24 * 7
 
 def _scrub_update_source(con) -> list[str]:
     """Remove a token from the recorded update source (Linux), and keep telling about it for a week."""
-    try:
-        if updates.scrub_recorded_source():
-            db.set_meta(con, "source_scrubbed", to_iso(utcnow()))
-    except Exception:
-        pass  # never allowed to stop the report from refreshing
+    # The installers refuse a token, so only an old install can have one: looking once a day will do.
+    if _hours_since(db.get_meta(con, "source_checked")) >= 24:
+        try:
+            if updates.scrub_recorded_source():
+                db.set_meta(con, "source_scrubbed", to_iso(utcnow()))
+            db.set_meta(con, "source_checked", to_iso(utcnow()))
+        except Exception:
+            pass  # never allowed to stop the report from refreshing
     when = db.get_meta(con, "source_scrubbed")
     return [updates.SCRUBBED] if when and _hours_since(when) < SCRUBBED_NOTE_HOURS else []
 
@@ -268,7 +302,7 @@ def _scrub_update_source(con) -> list[str]:
 def _update_notice(cfg: dict, con) -> dict | None:
     """What the menu bar app and tray show about a newer release, if there is one."""
     latest = db.get_meta(con, "update_latest")
-    if _updates_mode(cfg) == "off" or not updates.is_newer(latest):
+    if _updates_mode(cfg) == "off" or not latest or latest == __version__ or not updates.is_newer(latest):
         return None
     return {"version": latest, "state": "failed" if db.get_meta(con, "update_failed") == latest else "available"}
 
@@ -293,11 +327,12 @@ def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
     notice = _update_notice(cfg, con)
     if notice:
         notes = [update_text(notice), *notes]
-    page = dashboard.render(wins, report.build(rows, book, day, tz), report.build(rows, book, day, tz, by="project"),
-                            book, cfg, now, tz, notes, int(cfg["refresh_seconds"]))
+    built = report.build_all(rows, book, day, tz)
+    page = dashboard.render(wins, built["model"], built["project"], book,
+                            cfg, now, tz, notes, int(cfg["refresh_seconds"]))
     out = ddir / REPORT_NAME
-    dashboard.write_atomic(out, page)
-    summary = dashboard.current_summary(wins, report.build(rows, book, day, tz), cfg, now)
+    files.write_atomic(out, page)
+    summary = dashboard.current_summary(wins, built["model"], cfg, now)
     if notice:
         summary["update"] = notice
     limits.write_status(ddir, limits.SUMMARY, json.dumps(summary, sort_keys=True) + "\n")
@@ -322,9 +357,40 @@ def _scan_signature(sources, since: float) -> str:
     return repr((sum(s[0] for s in sig), sum(s[1] for s in sig), max((s[2] for s in sig), default=0.0)))
 
 
+def _report_inputs(ddir: Path, cfg: dict) -> str:
+    """What the page depends on besides usage: this version, the settings, the prices and the day. (Usage
+    added by hand, with scan, import-chat or merge-db, clears the saved copy: see _report_is_stale.)"""
+    tz, _wins = _windows(cfg)
+    today = utcnow().astimezone(tz).date()
+    stamps = []
+    for p in (config.config_path(ddir), pricing.history_path(ddir)):
+        try:
+            st = p.stat()
+            stamps.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            stamps.append(None)
+    return repr((__version__, today.isoformat(), *stamps))
+
+
+def _report_is_stale(con) -> None:
+    """Have the next refresh rewrite the page, instead of within ten minutes."""
+    db.set_meta(con, "report_inputs", "")
+
+
+def _needs_full_read(con, sources, since: float) -> set[str]:
+    """Transcript folders whose files must be read again from the start, because of a changed setting: a
+    longer window brings back usage that was pruned, and a new account label applies to usage already read."""
+    try:
+        before = json.loads(db.get_meta(con, "scanned_settings") or "{}")
+        accounts, start = before["accounts"], float(before["since"])
+    except (ValueError, KeyError, TypeError):
+        return set()  # first run of this version: nothing to compare with
+    return {str(p) for p, a in sources if since < start or accounts.get(str(p), a) != a}
+
+
 def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
     out = ddir / REPORT_NAME
-    changed = args.force or not out.exists()
+    changed = args.force or not out.exists() or db.get_meta(con, "report_inputs") != _report_inputs(ddir, cfg)
     # Prices: check at most daily; after a failed check, retry hourly.
     hist = pricing.load_history(ddir)
     if _hours_since(hist.get("last_successful_check")) >= 20 and _hours_since(hist.get("last_checked")) >= 1:
@@ -343,8 +409,10 @@ def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
     sources = [(p, a) for p, a in config.claude_code_sources(cfg) if p.is_dir()]
     signature = _scan_signature(sources, since)
     if changed or signature != db.get_meta(con, "scanned_signature"):
+        reread = _needs_full_read(con, sources, since)
         for path, account in sources:
-            claude_code.refresh_source(con, path, account, since)
+            claude_code.refresh_source(con, path, account, since, full=str(path) in reread)
+        db.set_meta(con, "scanned_settings", json.dumps({"since": since, "accounts": {str(p): a for p, a in sources}}))
         db.set_meta(con, "scanned_signature", signature)
         changed = True
     try:  # housekeeping after an upgrade; never allowed to stop the report from refreshing
@@ -366,18 +434,42 @@ def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
         notes.append(f"Background job upkeep failed: {exc}")
     # Last, because it replaces the program this process is running from.
     if mode == "auto":
+        load_everything()  # the rest of this refresh must not load files of the new version
         changed |= _auto_update(con)
     # Otherwise rewrite every 10 minutes anyway, so the projection and cycle roll-over stay current.
     if not changed and time.time() - out.stat().st_mtime < 600:
         return 0
     _prune(con, cfg)
+    inputs = _report_inputs(ddir, cfg)  # before writing: an edit made meanwhile is seen next time
     write_report(ddir, cfg, con, notes)
+    db.set_meta(con, "report_inputs", inputs)
     if args.verbose:
         print(f"Report updated: {out}")
     return 0
 
 
+def _exit_on_sigterm():
+    """Stopping the job, signing out and shutting down send SIGTERM, which ends Python on the spot. Exit
+    normally instead, so that half-written and temporary files are removed. Returns what undoes this."""
+    if sys.platform == "win32":
+        return lambda: None
+    import signal
+    try:
+        old = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    except ValueError:  # not in the main thread
+        return lambda: None
+    return lambda: signal.signal(signal.SIGTERM, old or signal.SIG_DFL)
+
+
 def cmd_refresh(args):
+    restore = _exit_on_sigterm()
+    try:
+        return _refresh_recorded(args)
+    finally:
+        restore()
+
+
+def _refresh_recorded(args) -> int:
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     err = ddir / ERROR_NAME
     try:
@@ -385,7 +477,7 @@ def cmd_refresh(args):
     except Exception:
         # Scheduled runs have no terminal: keep only the latest failure, in one file.
         if ddir.is_dir():
-            dashboard.write_atomic(err, f"{utcnow():%Y-%m-%d %H:%M:%S} UTC\n{traceback.format_exc()}")
+            files.write_atomic(err, f"{utcnow():%Y-%m-%d %H:%M:%S} UTC\n{traceback.format_exc()}")
         raise
     err.unlink(missing_ok=True)
     return rc
@@ -436,13 +528,16 @@ def cmd_open(args):
         args.force, args.verbose = True, False
         cmd_refresh(args)
     print(out)
-    webbrowser.open(out.as_uri())
+    if not webbrowser.open(out.as_uri()):
+        print("No browser could be started from here. Open that file yourself, or use: claude-api-cost report")
+        return 1
     return 0
 
 
 # What the background job's code raises when the system refuses (the rest are ValueError and OSError,
 # which main() already reports on one line).
-_JOB_ERRORS = (RuntimeError, subprocess.SubprocessError)
+def _is_job_error(exc: Exception) -> bool:
+    return isinstance(exc, (RuntimeError, subprocess.SubprocessError))
 
 
 def _job_failed(exc: Exception) -> int:
@@ -496,7 +591,9 @@ def cmd_delete_data(args):
     try:
         if stopping:
             print("\n".join(_stop_background(ddir)))
-    except _JOB_ERRORS as exc:
+    except Exception as exc:
+        if not _is_job_error(exc):
+            raise
         print("Nothing deleted.")
         return _job_failed(exc)
     uninstall.remove_data_folder(ddir)
@@ -515,10 +612,12 @@ def _confirm(question: str) -> bool:
 
 def cmd_statusline(args):
     """Run by Claude Code after each reply. Never fails and never prints errors into Claude Code."""
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")  # Windows would otherwise use its legacy code page
-    except (AttributeError, ValueError):
-        pass
+    # Windows would otherwise use its legacy code page, and fail on a folder name outside it.
+    for stream, errors in ((sys.stdout, None), (sys.stdin, "replace")):
+        try:
+            stream.reconfigure(encoding="utf-8", errors=errors)
+        except (AttributeError, ValueError):
+            pass
     try:
         session = json.loads(sys.stdin.read() or "{}")
         session = session if isinstance(session, dict) else {}
@@ -539,7 +638,9 @@ def cmd_statusline(args):
 def cmd_start(args):
     try:
         return _start(args)
-    except _JOB_ERRORS as exc:
+    except Exception as exc:
+        if not _is_job_error(exc):
+            raise
         return _job_failed(exc)
 
 
@@ -566,7 +667,9 @@ def cmd_stop(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
     try:
         print("\n".join(_stop_background(ddir)))
-    except _JOB_ERRORS as exc:
+    except Exception as exc:
+        if not _is_job_error(exc):
+            raise
         return _job_failed(exc)
     return 0
 
@@ -583,6 +686,12 @@ def cmd_check_sandbox(args):
     rc, text = windows.check_sandbox(ddir)
     print(text)
     return rc
+
+
+def cmd_doctor(args):
+    from . import doctor
+    ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
+    return doctor.run(ddir)
 
 
 def cmd_uninstall(args):
@@ -663,9 +772,16 @@ def _describe(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+class _Version(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        load_everything()
+        print(f"claude-api-cost {__version__}")
+        parser.exit()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="claude-api-cost", description=__doc__)
-    ap.add_argument("--version", action="version", version=f"claude-api-cost {__version__}")
+    ap.add_argument("--version", action=_Version, nargs=0, help="show the version and exit")
     ap.add_argument("--data-dir", help="data folder (default: the per-OS app data folder). Goes before the command: "
                     "claude-api-cost --data-dir DIR report")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -693,7 +809,7 @@ def main(argv=None) -> int:
         s.add_argument("--account", help="only this account label")
         s.add_argument("--cycles", type=_positive_int, help="number of most recent cycles (default: keep_cycles)")
         s.add_argument("--csv", help="write CSV to this file instead of printing")
-        s.add_argument("--by", choices=report.GROUPINGS, default="model",
+        s.add_argument("--by", choices=config.GROUPINGS, default="model",
                        help="one line per model (default) or per project folder")
         s.add_argument("--path", help=argparse.SUPPRESS)
         s.set_defaults(fn=fn)
@@ -727,6 +843,8 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_update)
     sub.add_parser("check-sandbox", help="Windows: prove the tray's sandbox works on this PC") \
         .set_defaults(fn=cmd_check_sandbox)
+    sub.add_parser("doctor", help="check that everything is set up and working; changes nothing") \
+        .set_defaults(fn=cmd_doctor)
     s = sub.add_parser("delete-data", help="delete only the data folder, to start afresh")
     s.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     s.set_defaults(fn=cmd_delete_data)

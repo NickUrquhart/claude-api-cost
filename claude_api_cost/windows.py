@@ -169,6 +169,7 @@ _LAUNCHER = r'''# claude-api-cost background job (Windows). Written by `claude-a
 # `current` link again) the program is not "removed": the wait is {pending} seconds instead.
 import json, os, re, shutil, subprocess, sys, time
 
+ENV = {env!r}
 RUN = {run!r}
 DATA = {data!r}
 SETTINGS = {settings!r}
@@ -255,6 +256,7 @@ def clean_up():
 
 
 def main():
+    os.environ.update(ENV)
     # Never work from inside the data folder: Windows can't delete a folder a program is in.
     try:
         os.chdir(os.path.expanduser('~'))
@@ -294,7 +296,7 @@ def launcher_source(run: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
     return _LAUNCHER.format(run=str(run), data=str(ddir), settings=str(background.settings_path()), task=TASK,
                             run_value=RUN_VALUE, run_keys=(RUN_KEY, APPROVED_KEY), tray=TRAY, sandbox=SANDBOX,
                             grace=int(grace), pending=max(int(grace), PENDING_SECONDS), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
-                            settings_code=background.settings_code())
+                            settings_code=background.settings_code(), env=background.job_env())
 
 
 def task_xml(pythonw: Path, launcher: Path, workdir: Path, wrapper: Path | None = None) -> str:
@@ -363,10 +365,13 @@ def task_xml(pythonw: Path, launcher: Path, workdir: Path, wrapper: Path | None 
 _WRAPPER = r"""' claude-api-cost background job (Windows). Written by `claude-api-cost start`; Task Scheduler runs
 ' it every minute. While Scoop's Python is there it runs launcher.py. If Python has been missing for
 ' {grace} seconds (`scoop uninstall python`, Scoop's folder deleted) it runs cleanup.ps1, which removes
-' everything claude-api-cost set up (and this job) with PowerShell alone.
+' everything claude-api-cost set up (and this job) with PowerShell alone. While Scoop's folder for Python
+' still holds a version (`scoop update python` is running, or was interrupted) Python was not
+' removed: the wait is {pending} seconds instead.
 Option Explicit
 Const GRACE = {grace}
-Dim PYTHONW, LAUNCHER, MARKER, CLEANUP, sh, fso, Q
+Const PENDING = {pending}
+Dim PYTHONW, LAUNCHER, MARKER, CLEANUP, sh, fso, Q, wait, apps, d, found
 PYTHONW = {pythonw}
 LAUNCHER = {launcher}
 MARKER = {marker}
@@ -381,9 +386,22 @@ If fso.FileExists(PYTHONW) Then
     WScript.Quit sh.Run(Q & PYTHONW & Q & " -I " & Q & LAUNCHER & Q, 0, True)
 End If
 On Error Resume Next
+' Anything unexpected here leaves the long wait.
+wait = PENDING
+found = False
+apps = fso.GetParentFolderName(fso.GetParentFolderName(PYTHONW))
+If fso.FolderExists(apps) Then
+    For Each d In fso.GetFolder(apps).SubFolders
+        If LCase(d.Name) <> "current" Then
+            If fso.FileExists(fso.BuildPath(d.Path, "pythonw.exe")) Then found = True
+        End If
+    Next
+End If
+If Err.Number = 0 And Not found Then wait = GRACE
+Err.Clear
 If Not fso.FileExists(MARKER) Then
     fso.CreateTextFile(MARKER, True).Close
-ElseIf DateDiff("s", fso.GetFile(MARKER).DateLastModified, Now) >= GRACE Then
+ElseIf DateDiff("s", fso.GetFile(MARKER).DateLastModified, Now) >= wait Then
     sh.Run Q & sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe" & Q & _
         " -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " & Q & CLEANUP & Q, 0, False
 End If
@@ -414,7 +432,8 @@ def _vbs(text: str) -> str:
 
 def wrapper_source(pythonw: Path, launcher: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
     return _WRAPPER.format(pythonw=_vbs(str(pythonw)), launcher=_vbs(str(launcher)), marker=_vbs(str(ddir / PY_MARKER)),
-                           cleanup=_vbs(str(ddir / CLEANUP)), grace=int(grace))
+                           cleanup=_vbs(str(ddir / CLEANUP)), grace=int(grace),
+                           pending=max(int(grace), PENDING_SECONDS))
 
 
 # PowerShell ends a single-quoted string at any of these, not just at ': U+2018, U+2019, U+201A and
@@ -507,7 +526,7 @@ def uninstaller_script() -> list[str]:
 def _write(path: Path, text: str, encoding: str = "utf-8") -> bool:
     """Write the file if its content differs. Returns whether it changed. `encoding` other than
     UTF-8 is for the two scripts Windows' own interpreters read (a BOM tells them which)."""
-    from .dashboard import replace, write_atomic
+    from .files import replace, write_atomic
     if encoding == "utf-8":
         try:
             if path.read_text(encoding="utf-8") == text:
@@ -542,11 +561,17 @@ def wsh_enabled() -> bool:
     return True
 
 
+def vbscript_present() -> bool:
+    """False if Windows has no VBScript, which launcher.vbs needs: Microsoft makes it an optional
+    feature, off by default, in 2027. The task then runs Python directly, as in wsh_enabled."""
+    return sys.platform != "win32" or (system32() / "vbscript.dll").is_file()
+
+
 def write_job_files(paths: dict[str, Path], ddir: Path) -> tuple[bool, list[str]]:
     """The launcher and, if the Script Host is on, its wrapper and the Python-free clean-up.
     Returns whether the task should run the wrapper, and the names of the files that changed."""
     files = [(LAUNCHER, launcher_source(paths["run"], ddir), "utf-8")]
-    wrapped = wsh_enabled()
+    wrapped = wsh_enabled() and vbscript_present()
     if wrapped:
         files += [(WRAPPER, wrapper_source(paths["pythonw"], ddir / LAUNCHER, ddir), "utf-16"),
                   (CLEANUP, cleanup_script(), "utf-8-sig")]
@@ -802,7 +827,8 @@ def sync(install: dict | None, ddir: Path) -> list[str]:
     updated = []
     if (ddir / LAUNCHER).exists():
         had_wrapper = (ddir / WRAPPER).exists()
-        wrapped, changed = write_job_files(paths, ddir)
+        with background.with_job_env(background.launcher_env(ddir / LAUNCHER)):
+            wrapped, changed = write_job_files(paths, ddir)
         if wrapped != had_wrapper or WRAPPER in changed:  # a job from before the wrapper, or its text changed
             _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home(), ddir / WRAPPER if wrapped else None), ddir)
             if not wrapped:  # the Script Host was switched off: the task no longer uses these

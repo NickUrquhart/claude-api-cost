@@ -22,6 +22,7 @@ and `brew reinstall`, which remove the program for a moment, never trigger it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import plistlib
@@ -264,7 +265,44 @@ exit 0
 """
 
 
+def job_env() -> dict[str, str]:
+    """Settings from the terminal that a background job must have too. Jobs don't read shell profiles, so
+    without this one the job would look for transcripts and settings.json in the wrong folder."""
+    return {"CLAUDE_CONFIG_DIR": os.path.abspath(config.claude_home())} if os.environ.get("CLAUDE_CONFIG_DIR") else {}
+
+
+@contextlib.contextmanager
+def with_job_env(env: dict | None):
+    """Upkeep writes a job's files for the Claude Code folder that `start` gave it, whatever the terminal
+    of a `refresh` run by hand says. None (the job's files can't be read): this process's own."""
+    name = "CLAUDE_CONFIG_DIR"
+    before = os.environ.get(name)
+    if env is not None:
+        os.environ.pop(name, None)
+        if isinstance(env.get(name), str):
+            os.environ[name] = env[name]
+    try:
+        yield
+    finally:
+        os.environ.pop(name, None)
+        if before is not None:
+            os.environ[name] = before
+
+
+def launcher_env(launcher: Path) -> dict | None:
+    """What with_job_env needs, from a launcher.py (Linux and Windows) written by `start`."""
+    import ast
+    try:
+        line = next((x for x in launcher.read_text(encoding="utf-8").splitlines() if x.startswith("ENV = ")), None)
+        env = ast.literal_eval(line[len("ENV = "):]) if line else {}  # none in versions up to 0.9.0
+    except (OSError, ValueError, SyntaxError):
+        return None
+    return env if isinstance(env, dict) else None
+
+
 def _job(label: str, script: str, **extra) -> dict:
+    if env := job_env():
+        extra["EnvironmentVariables"] = env
     return {"Label": label, "ProgramArguments": ["/bin/sh", "-c", script],
             "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null", **extra}
 
@@ -346,6 +384,7 @@ def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusl
     if sys.platform != "darwin":
         raise ValueError("`start` sets up macOS launchd jobs. On Linux run `claude-api-cost refresh` from cron "
                          "every minute.")
+    ddir = Path(os.path.abspath(ddir))  # launchd jobs start in /: no relative paths
     command, app = program_paths(prefix)
     if menubar and not app.exists():
         raise ValueError(f"Menu bar app not found at {app.parent.parent.parent}. It is built by the Homebrew "
@@ -358,7 +397,12 @@ def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusl
     defs = jobs(prefix, ddir)
     _install(REFRESH_LABEL, defs[REFRESH_LABEL])
     notes.append(f"Report refreshes every {INTERVAL_SECONDS} seconds in the background.")
-    if menubar:
+    default = Path.home() / "Library" / "Application Support" / config.APP
+    if menubar and os.path.realpath(ddir) != os.path.realpath(default):
+        # Any menu bar app already running shows the default folder: leave it as it is.
+        notes.append(f"The menu bar app was not set up: its sandbox only lets it read {default}, and this data "
+                     f"folder is {ddir}. The background job and the report work as usual.")
+    elif menubar:
         _install(MENUBAR_LABEL, defs[MENUBAR_LABEL])
         notes.append("Menu bar app started, and opens at login.")
     elif _remove(MENUBAR_LABEL):
@@ -393,15 +437,23 @@ def sync_jobs(prefix: Path | None, ddir: Path) -> list[str]:
     `claude-api-cost start`; until then the old definition runs the new program anyway.
     """
     updated = []
-    for label, job in jobs(prefix, ddir).items():
+    if prefix is None:  # not from Homebrew (pipx, a checkout): launchd's PATH can't tell where it is
+        return updated
+    for label in (REFRESH_LABEL, MENUBAR_LABEL):
         p = plist_path(label)
         if not p.exists():
             continue
         try:
-            if plistlib.loads(p.read_bytes()) == job:
-                continue
+            old = plistlib.loads(p.read_bytes())
+            script, env = old["ProgramArguments"][2], old.get("EnvironmentVariables") or {}
         except Exception:  # unreadable: rewrite it
-            pass
+            old, script, env = None, "", None
+        if "\nd=" in script and f"\nd={shlex.quote(str(ddir))}\n" not in script:
+            continue  # the job of another data folder: this is a refresh by hand with --data-dir
+        with with_job_env(env):
+            job = jobs(prefix, ddir)[label]
+        if old == job:
+            continue
         _write_plist(label, job)
         if label == MENUBAR_LABEL:
             _reload(label, p)

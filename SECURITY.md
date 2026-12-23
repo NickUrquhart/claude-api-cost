@@ -30,7 +30,8 @@ already write to your home folder, and Anthropic's own services.
 - **Owner-only files.** The data folder is `0700` and its files `0600` (on Windows it is in
   your own `AppData\Local`). A custom `--data-dir` that other users can write to is refused.
 - **Sandboxed readers.** The macOS menu bar app runs in the App Sandbox with no network and
-  read-only access to the data folder's `status` subfolder. The Windows tray reader runs in
+  read-only access to the data folder's `status` subfolder. Its *Open Report* starts a small
+  helper script outside the sandbox, which opens the default `report.html` and takes no input. The Windows tray reader runs in
   an AppContainer with no capabilities, can read only that `status` folder, and cannot start
   programs. `claude-api-cost check-sandbox` proves this on Windows.
 - **Isolated Python.** The program runs with `python -I`, from files compiled at install

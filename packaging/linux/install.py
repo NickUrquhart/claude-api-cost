@@ -89,7 +89,7 @@ def wrapper(python: str, run: Path) -> str:
     return (f"#!/bin/sh\n{COMMAND_TAG}\n"
             f"py={shlex.quote(python)}\n"
             f"[ -x \"$py\" ] && exec \"$py\" -I {shlex.quote(str(run))} \"$@\"\n"
-            "for py in python3 python3.13 python3.12 python3.11 python3.10; do\n"
+            "for py in python3 python3.15 python3.14 python3.13 python3.12 python3.11 python3.10; do\n"
             "  \"$py\" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null && "
             f"exec \"$py\" -I {shlex.quote(str(run))} \"$@\"\n"
             "done\n"

@@ -11,6 +11,9 @@ from pathlib import Path
 APP = "claude-api-cost"
 
 SAVED_STATUSLINE = "replaced-statusline.json"
+REPORT_NAME = "report.html"
+ERROR_NAME = "last_error.txt"
+GROUPINGS = ("model", "project")  # what `report --by` offers
 
 # Everything this tool ever writes in its data folder. Files being written are named
 # .<name>.<pid>.tmp until they replace <name>. Deletion (uninstall, delete-data and the

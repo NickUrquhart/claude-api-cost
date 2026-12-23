@@ -14,8 +14,10 @@ use super::util::{locations, wide};
 use super::{sandbox, selftest, tray};
 use crate::frame::{self, Display};
 
-const MAX_RESTARTS: usize = 5;
-const RESTART_WINDOW: Duration = Duration::from_secs(600);
+/// After this many failures in a row the icon says so, rather than showing old figures.
+const QUIET_FAILURES: u32 = 6;
+/// A reader that ran this long was working: the next failure counts as the first.
+const STEADY: Duration = Duration::from_secs(600);
 /// How long a new tray waits for an old one to let go of the mutex: 25 x 200 ms.
 const HAND_OVER_TRIES: u32 = 25;
 const HAND_OVER_WAIT: Duration = Duration::from_millis(200);
@@ -50,27 +52,42 @@ fn close(child: &sandbox::Child) {
     }
 }
 
+/// Set the sandbox up and keep the reader running in it, for as long as this program runs. A failure
+/// is tried again, less and less often, so one that passes (a busy sign-in, a virus scan) mends itself.
 fn supervise(exe: PathBuf, dir: PathBuf, hwnd: isize) {
-    let sid = match sandbox::profile() {
-        Ok(s) => s,
-        Err(e) => return tray::post(hwnd, Display::waiting(&format!("Can't start: {e}"))),
-    };
-    let mut stops: Vec<Instant> = Vec::new();
+    let mut sid = None;
+    let mut failures = 0u32;
     loop {
-        match sandbox::spawn(&exe, &dir, &sid, false) {
-            Ok(child) => {
-                relay(child.pipe, hwnd);
-                close(&child);
+        let began = Instant::now();
+        if sid.is_none() {
+            match sandbox::profile().and_then(|s| sandbox::prepare(&exe, &dir, &s).map(|()| s)) {
+                Ok(s) => sid = Some(s),
+                Err(e) => tray::post(hwnd, Display::waiting(&format!("Can't start: {e}"))),
             }
-            Err(e) => tray::post(hwnd, Display::waiting(&format!("Can't start: {e}"))),
         }
-        stops.retain(|t| t.elapsed() < RESTART_WINDOW);
-        stops.push(Instant::now());
-        if stops.len() > MAX_RESTARTS {
-            return tray::post(hwnd, Display::waiting("Stopped updating. Run: claude-api-cost start"));
+        if let Some(s) = &sid {
+            match sandbox::spawn(&exe, &dir, s, false) {
+                Ok(child) => {
+                    relay(child.pipe, hwnd);
+                    close(&child);
+                }
+                Err(e) => {
+                    tray::post(hwnd, Display::waiting(&format!("Can't start: {e}")));
+                    sid = None; // set the sandbox up again next time
+                }
+            }
         }
-        std::thread::sleep(Duration::from_secs(5));
+        failures = if began.elapsed() >= STEADY { 1 } else { failures.saturating_add(1) };
+        if failures == QUIET_FAILURES {
+            tray::post(hwnd, Display::waiting("Not updating; trying again"));
+        }
+        std::thread::sleep(retry_delay(failures));
     }
+}
+
+/// 5 s after the first failure in a row, doubling to at most 10 minutes.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((5u64 << failures.saturating_sub(1).min(7)).min(600))
 }
 
 /// `supervise`, started again if it ever panics (the helper unwinds rather than aborts, see
@@ -173,14 +190,19 @@ pub fn run(selftest: bool) -> i32 {
         Some(m) => tray::hold_single_instance(m),
         None => return 0,
     }
-    let ready = sandbox::profile().and_then(|sid| sandbox::prepare(&exe, &dir, &sid));
     let Some(hwnd) = tray::create(&exe, &dir) else { return 1 };
-    match ready {
-        Ok(()) => {
-            let (e, d) = (exe.clone(), dir.clone());
-            std::thread::spawn(move || supervise_always(e, d, hwnd));
-        }
-        Err(e) => tray::post(hwnd, Display::waiting(&format!("Can't start: {e}"))),
-    }
+    std::thread::spawn(move || supervise_always(exe, dir, hwnd));
     tray::run_loop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_and_never_stop() {
+        let secs: Vec<u64> = (1..=9).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [5, 10, 20, 40, 80, 160, 320, 600, 600]);
+        assert_eq!(retry_delay(u32::MAX).as_secs(), 600);
+    }
 }

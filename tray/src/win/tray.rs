@@ -73,6 +73,8 @@ struct App {
     icon: Option<(Icon, i32, HICON)>,
     tip: String,
     added: bool,
+    /// Whether Windows accepted the current message format for the icon; clicks do nothing without it.
+    versioned: bool,
 }
 
 thread_local! {
@@ -300,7 +302,7 @@ fn apply(app: &mut App, force: bool) -> bool {
     let size = icon_size();
     let tip = app.display.tooltip();
     let icon_changed = !matches!(&app.icon, Some((s, z, _)) if *s == spec && *z == size);
-    if !icon_changed && tip == app.tip && app.added && !force {
+    if !icon_changed && tip == app.tip && app.added && app.versioned && !force {
         return true;
     }
     let mut nid = notify_data(app.hwnd);
@@ -331,21 +333,23 @@ fn apply(app: &mut App, force: bool) -> bool {
         copy_wide(&mut nid.szTip, &tip);
         // Modify first: it succeeds whenever the icon is there, and fails when it is not (never
         // added, or Explorer restarted); only then add it. Adding an icon that exists would fail.
-        if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
-            app.added = true;
-        } else {
+        app.added = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+        if !app.added {
+            app.versioned = false;
             app.added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-            if app.added {
-                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &nid);
-            }
+        }
+        // Apart from adding: a busy Explorer can report a failed add for an icon it did add, and the
+        // next pass then finds it already there.
+        if app.added && !app.versioned {
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            app.versioned = Shell_NotifyIconW(NIM_SETVERSION, &nid) != 0;
         }
         if let Some(h) = old {
             DestroyIcon(h);
         }
     }
     app.tip = tip;
-    ok && app.added
+    ok && app.added && app.versioned
 }
 
 /// Run `apply` now if the App is free; if not (the window procedure was re-entered from inside
@@ -584,7 +588,7 @@ pub fn create(exe: &Path, dir: &Path) -> Option<isize> {
         APP.with(|a| {
             *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), exe: exe.to_path_buf(), exe_id: file_id(exe),
                                          display: Display::waiting("Starting…"), icon: None, tip: String::new(),
-                                         added: false });
+                                         added: false, versioned: false });
         });
         refresh(hwnd, false);
         SetTimer(hwnd, UPDATE_TIMER, UPDATE_EVERY_MS, None);

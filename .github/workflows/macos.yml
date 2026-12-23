@@ -38,14 +38,19 @@ jobs:
       - name: Menu bar app builds, and its plists and signature are valid
         run: |
           # The same commands as Formula/claude-api-cost.rb, into a temporary folder.
-          plutil -lint menubar/Info.plist menubar/entitlements.plist
+          plutil -lint menubar/Info.plist menubar/entitlements.plist menubar/open-report/Info.plist
           app="$RUNNER_TEMP/Claude API Cost.app"
           mkdir -p "$app/Contents/MacOS"
           swiftc -O -target "$(uname -m)-apple-macos13.0" \
             -o "$app/Contents/MacOS/claude-api-cost-menubar" menubar/main.swift
           sed 's/VERSION/0.0.0/' menubar/Info.plist > "$app/Contents/Info.plist"
+          helper="$app/Contents/Helpers/Open Report.app"
+          mkdir -p "$helper/Contents/MacOS"
+          install -m 755 menubar/open-report/open-report "$helper/Contents/MacOS/open-report"
+          sed 's/VERSION/0.0.0/' menubar/open-report/Info.plist > "$helper/Contents/Info.plist"
+          codesign --force --sign - "$helper"
           codesign --force --sign - --options runtime --entitlements menubar/entitlements.plist "$app"
-          codesign --verify --strict "$app"
+          codesign --verify --strict --deep "$app"
           # Check the signed entitlements exactly, values included: App Sandbox on and nothing granted
           # but read-only access to the status subfolder of the data folder (no network, no wider path, nothing added later).
           codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/signed-entitlements.plist"
