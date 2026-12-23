@@ -225,11 +225,13 @@ impl Layout<'_> {
     fn tiles(&mut self, tiles: &[[String; 3]]) {
         let gap = self.px(12);
         let across = ((self.w + gap) / (self.px(200) + gap)).clamp(1, tiles.len().max(1) as i32);
-        let w = (self.w - gap * (across - 1)) / across;
+        // Each edge is rounded on its own, so the last tile ends exactly where the cards do.
+        let edge = |i: i32| i * (self.w + gap) / across;
+        let edges: Vec<i32> = (0..=across).map(edge).collect();
         for row in tiles.chunks(across as usize) {
             let mut cards = Vec::new();
             for (i, t) in row.iter().enumerate() {
-                let x = self.x + i as i32 * (w + gap);
+                let (x, w) = (self.x + edges[i], edges[i + 1] - edges[i] - gap);
                 cards.push(self.card(x, self.y, w, |l, x, y, w| {
                     let mut h = l.wrapped(x, y, w, Font::Body, Ink::Muted, &t[0]);
                     let big = l.line_height(Font::Value);

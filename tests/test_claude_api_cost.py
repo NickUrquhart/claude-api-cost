@@ -152,6 +152,13 @@ def test_seed_matches_official_page_values():
     assert b.other("enterprise_seat_usd_per_month", "2026-11-27T00:00:00Z") == 20
 
 
+def test_seed_prices_the_models_released_since():
+    b = book()
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6"):
+        assert b.rates(model, "2026-12-23T12:00:00Z", 1000).input > 0, model
+    assert not {"last_checked", "last_successful_check"} & set(SEED)  # those say what this computer has checked
+
+
 def test_mid_cycle_price_change_uses_price_in_effect():
     hist = json.loads(json.dumps(SEED))
     snap = {"models": [dict(next(e for e in hist["model_prices"] if e["model"] == "claude-opus-5-5"), input=6.0)]}
@@ -897,6 +904,7 @@ def _launcher(tmp_path, monkeypatch, grace):
     """The generated launcher, with Windows' programs and registry replaced by recorders."""
     import os
     import types
+    monkeypatch.setenv("USERNAME", "a user")
     monkeypatch.chdir(tmp_path)  # the launcher changes folder; put it back afterwards
     monkeypatch.setattr(sys, "argv", list(sys.argv))  # main() sets it; put it back afterwards
     monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
@@ -945,7 +953,8 @@ def test_windows_launcher_cleans_up_after_program_removed(tmp_path, monkeypatch)
     assert not ddir.exists()
     assert json.loads(settings.read_text()) == {"theme": "dark"}
     assert FakeRegistry.store[windows.RUN_KEY] == {"Other": "y"}
-    assert calls[0][:2] == ("taskkill.exe", "/F") and calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
+    assert calls[0] == ("taskkill.exe", "/F", "/T", "/FI", "USERNAME eq a user", "/IM", windows.TRAY)  # nobody else's
+    assert calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
     assert ("remove_profile",) in calls
     assert Path.cwd() != ddir  # it moved out of the data folder before deleting it
 

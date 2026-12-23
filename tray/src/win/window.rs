@@ -335,8 +335,11 @@ pub fn show() {
 unsafe fn create() -> Option<HWND> {
     let class = wide("ClaudeApiCostReport");
     let hinst = GetModuleHandleW(null());
+    // The program's own icon (build.rs); a test build has none.
+    let own = LoadIconW(hinst, 1 as _);
+    let icon = if own.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { own };
     let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                         hIcon: LoadIconW(null_mut(), IDI_APPLICATION), ..zeroed() };
+                         hIcon: icon, ..zeroed() };
     RegisterClassW(&wc); // fails harmlessly the second time
     let title = wide("Claude API Cost");
     let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, CW_USEDEFAULT, CW_USEDEFAULT, 980, 800, null_mut(), null_mut(), hinst, null());

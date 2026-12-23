@@ -188,6 +188,8 @@ OWN = {own!r}
 SAVED = {saved!r}
 SYSTEM32 = os.path.join(os.environ.get('SystemRoot') or 'C:\\Windows', 'System32')
 NO_WINDOW = 0x08000000
+USER = os.environ.get('USERNAME')
+MINE = ['/FI', 'USERNAME eq ' + USER] if USER else []  # never another user's tray
 
 {settings_code}
 
@@ -237,7 +239,7 @@ def clean_up():
                 winreg.DeleteValue(k, RUN_VALUE)
         except OSError:
             pass
-    system('taskkill.exe', '/F', '/T', '/IM', TRAY)
+    system('taskkill.exe', '/F', '/T', *MINE, '/IM', TRAY)
     time.sleep(2)
     remove_profile()
     try:
@@ -249,7 +251,7 @@ def clean_up():
             shutil.rmtree(DATA, ignore_errors=True)
             if not os.path.exists(DATA):
                 break
-            system('taskkill.exe', '/F', '/T', '/IM', TRAY)
+            system('taskkill.exe', '/F', '/T', *MINE, '/IM', TRAY)
             time.sleep(1)
     else:
         try:
@@ -567,15 +569,21 @@ def _remove_run_entry() -> bool:
     return found
 
 
+def _mine() -> list[str]:
+    """Only this user's processes: an administrator can see, and stop, other people's trays too."""
+    user = os.environ.get("USERNAME")
+    return ["/FI", f"USERNAME eq {user}"] if user else []
+
+
 def tray_running() -> bool:
-    r = _run("tasklist.exe", "/FI", f"IMAGENAME eq {TRAY}", "/FO", "CSV", "/NH")
+    r = _run("tasklist.exe", *_mine(), "/FI", f"IMAGENAME eq {TRAY}", "/FO", "CSV", "/NH")
     return TRAY.lower() in r.stdout.lower()
 
 
 def _stop_tray() -> bool:
     running = tray_running()
     if running:
-        _run("taskkill.exe", "/F", "/T", "/IM", TRAY)
+        _run("taskkill.exe", "/F", "/T", *_mine(), "/IM", TRAY)
         for _ in range(20):
             if not tray_running():
                 break

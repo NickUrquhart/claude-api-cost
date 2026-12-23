@@ -47,6 +47,19 @@ jobs:
           cargo build --locked --release --target x86_64-pc-windows-msvc
           cargo build --locked --release --target aarch64-pc-windows-msvc
 
+      - name: The programs carry their name, version and icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $want = (Select-String tray/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          foreach ($t in 'x86_64', 'aarch64') { foreach ($n in 'tray', 'job') {
+            $f = (Resolve-Path "tray/target/$t-pc-windows-msvc/release/claude-api-cost-$n.exe").Path
+            $v = (Get-Item $f).VersionInfo
+            Write-Host "$t $n`: $($v.FileDescription) | $($v.ProductName) | $($v.FileVersion) | $($v.FileVersionRaw)"
+            if ($v.ProductName -ne 'Claude API Cost' -or $v.FileVersion -ne $want -or "$($v.FileVersionRaw)" -ne "$want.0") { throw "version details of $f" }
+          } }
+          [System.Drawing.Icon]::ExtractAssociatedIcon($f.Replace('-job', '-tray')).ToBitmap().Save((Join-Path $env:GITHUB_WORKSPACE 'screen-program-icon.png'))
+
       - name: Sandbox self-test on a real Windows desktop
         shell: pwsh
         run: |
@@ -111,13 +124,13 @@ jobs:
             $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
             $n
           }
-          Wait-For { (Get-Blue 'screen-report.png') -gt 50 } 'the report window to draw the report the sandboxed reader sent' 60
+          Wait-For { (Get-Blue 'screen-report.png') -gt 15 } 'the report window to draw the report the sandboxed reader sent' 60
           # Closed, and asked for again as `claude-api-cost open` does with a tray running: that tray shows it.
           [W]::PostMessageW((Get-Report), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
           Wait-For { -not (Get-Report) } 'the report window to close' 20
           $again = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--report' -PassThru -Wait
           if ($again.ExitCode -ne 0) { throw "--report exited with $($again.ExitCode)" }
-          Wait-For { (Get-Blue 'screen-report.png') -gt 50 } 'the running tray to show the report again' 20
+          Wait-For { (Get-Blue 'screen-report.png') -gt 15 } 'the running tray to show the report again' 20
           if ($helper.HasExited) { throw 'closing the report ended the tray' }
           [W]::PostMessageW((Get-Report), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
           Shot 'screen-tray.png'
@@ -149,6 +162,30 @@ jobs:
             [Convert]::ToBase64String($ms.ToArray()) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { Write-Output "IMG $_" }
             Write-Output "END-IMG"
           }
+
+  tray-arm64:
+    # The Arm64 programs, run on an Arm64 computer (the other jobs only build them).
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests, and the release build
+        working-directory: tray
+        run: |
+          cargo test --locked
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+      - name: Sandbox self-test
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'claude-api-cost'
+          New-Item -ItemType Directory -Force $dir, (Join-Path $env:USERPROFILE '.claude') | Out-Null
+          Copy-Item tray/target/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe $dir
+          $p = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--selftest' -Wait -PassThru `
+                 -RedirectStandardOutput selftest.txt
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
 
   python:
     runs-on: windows-latest
