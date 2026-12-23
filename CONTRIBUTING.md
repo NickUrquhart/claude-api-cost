@@ -12,6 +12,16 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
+The macOS menu bar app is written in Swift (`menubar/`). This checks its report window against
+the same sample report the Python tests use, and with a folder as a second argument also saves
+pictures of it there. It opens no window:
+
+```bash
+swiftc -o /tmp/report-test menubar/Report.swift tests/swift/main.swift && /tmp/report-test tests/data/report.json
+```
+
+After a deliberate change to what the report says, run `python tests/make_report_fixture.py`.
+
 The Windows tray is written in Rust (`tray/`, with the toolchain pinned in
 `tray/rust-toolchain.toml`):
 

@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 
 from . import cycles
+from .config import GROUPINGS
 from .pricing import PriceBook, cost_detail, normalise_model
 from .timeutil import parse_ts, utcnow
 
 TOKEN_COLS = ["input_tokens", "cache_write_5m", "cache_write_1h", "cache_read", "output_tokens",
               "web_search_requests"]
-GROUPINGS = ("model", "project")
 CHAT_PROJECT = "(Claude.ai chats)"
 
 
@@ -25,59 +25,80 @@ def _group(r: dict, by: str) -> str:
 def build(rows, book: PriceBook, start_day: int, tz, account: str | None = None,
           by: str = "model") -> list[dict]:
     """Return one dict per cycle (newest first) with per-(source, account, model or project) lines."""
-    if by not in GROUPINGS:
-        raise ValueError(f"unknown grouping {by!r}; use one of {', '.join(GROUPINGS)}")
+    return build_all(rows, book, start_day, tz, account, (by,))[by]
+
+
+def build_all(rows, book: PriceBook, start_day: int, tz, account: str | None = None,
+              groupings: tuple[str, ...] = GROUPINGS) -> dict[str, list[dict]]:
+    """build() for several groupings at once: each request is read, dated and costed only once."""
+    for by in groupings:
+        if by not in GROUPINGS:
+            raise ValueError(f"unknown grouping {by!r}; use one of {', '.join(GROUPINGS)}")
     cyc: dict[tuple, dict] = {}
+    current = None  # the cycle of the previous request: usually the next one's too
     for r in rows:
         r = dict(r)
         if account and r["account"] != account:
             continue
         ts = parse_ts(r["ts"])
-        start, end = cycles.cycle_for(ts, start_day, tz)
-        c = cyc.setdefault((start, end), {"start": start, "end": end, "lines": {}, "warnings": set(), "days": {}})
+        if current is None or not current["from"] <= ts < current["to"]:
+            start, end = cycles.cycle_for(ts, start_day, tz)
+            current = cyc.setdefault((start, end), {
+                "start": start, "end": end, "lines": {by: {} for by in groupings}, "warnings": set(), "days": {},
+                "from": start.astimezone(timezone.utc), "to": end.astimezone(timezone.utc)})
+        c = current
         local_day = (ts.astimezone(tz) if tz is not None else ts.astimezone()).date()
-        day = c["days"].setdefault(local_day, {"requests": 0, "cost_low": 0.0, "cost_high": 0.0})
+        day = c["days"].get(local_day)
+        if day is None:
+            day = c["days"][local_day] = {"requests": 0, "cost_low": 0.0, "cost_high": 0.0}
         day["requests"] += 1
-        group = _group(r, by)
-        key = (r["source"], r["account"], group)
-        line = c["lines"].setdefault(key, dict(
-            source=r["source"], account=r["account"], group=group, requests=0,
-            cost_low=0.0, cost_high=0.0, unpriced=0, price_estimated=0, estimated_cost=0.0,
-            **{k: 0 for k in TOKEN_COLS}))
-        line["requests"] += 1
-        for k in TOKEN_COLS:
-            line[k] += r[k] or 0
-        low, warn, priced_as = cost_detail(r, book)
-        if low is None:
-            line["unpriced"] += 1
-            c["warnings"].add(warn)
-            continue
+        low, warn, priced_as = cost_detail(r, book, when=ts)
         if warn:
             c["warnings"].add(warn)
-        if priced_as:  # a model with no price of its own, costed like its nearest relative
-            line["price_estimated"] += 1
-            line["estimated_cost"] += low
-        high = cost_detail(r, book, treat_cache_as_input=True)[0] if r["estimated"] else low
-        line["cost_low"] += low
-        line["cost_high"] += high
-        day["cost_low"] += low
-        day["cost_high"] += high
-    out = []
-    for (start, end), c in sorted(cyc.items(), key=lambda kv: kv[0][0], reverse=True):
-        lines = sorted(c["lines"].values(), key=lambda l: (l["source"], l["account"], -l["cost_high"]))
-        out.append({
-            "start": start, "end": end, "label": cycles.label(start, end), "lines": lines, "by": by,
-            "days": c["days"],
-            "warnings": sorted(w for w in c["warnings"] if w),
-            "price_changes": book.changes_between(start, end),
-            "cost_low": sum(l["cost_low"] for l in lines),
-            "cost_high": sum(l["cost_high"] for l in lines),
-            # Requests costed at a related model's price, and requests with no price at all (cost not counted).
-            "price_estimated": sum(l["price_estimated"] for l in lines),
-            "estimated_cost": sum(l["estimated_cost"] for l in lines),
-            "unpriced": sum(l["unpriced"] for l in lines),
-        })
-    return out
+        high = low
+        if low is not None:
+            if r["estimated"]:
+                high = cost_detail(r, book, treat_cache_as_input=True, when=ts)[0]
+            day["cost_low"] += low
+            day["cost_high"] += high
+        for by, lines in c["lines"].items():
+            group = _group(r, by)
+            key = (r["source"], r["account"], group)
+            line = lines.get(key)
+            if line is None:
+                line = lines[key] = dict(
+                    source=r["source"], account=r["account"], group=group, requests=0,
+                    cost_low=0.0, cost_high=0.0, unpriced=0, price_estimated=0, estimated_cost=0.0,
+                    **{k: 0 for k in TOKEN_COLS})
+            line["requests"] += 1
+            for k in TOKEN_COLS:
+                line[k] += r[k] or 0
+            if low is None:
+                line["unpriced"] += 1
+                continue
+            if priced_as:  # a model with no price of its own, costed like its nearest relative
+                line["price_estimated"] += 1
+                line["estimated_cost"] += low
+            line["cost_low"] += low
+            line["cost_high"] += high
+    newest_first = sorted(cyc.values(), key=lambda c: c["start"], reverse=True)
+    return {by: [_finish(c, by, book) for c in newest_first] for by in groupings}
+
+
+def _finish(c: dict, by: str, book: PriceBook) -> dict:
+    lines = sorted(c["lines"][by].values(), key=lambda l: (l["source"], l["account"], -l["cost_high"]))
+    return {
+        "start": c["start"], "end": c["end"], "label": cycles.label(c["start"], c["end"]), "lines": lines, "by": by,
+        "days": c["days"],
+        "warnings": sorted(c["warnings"]),
+        "price_changes": book.changes_between(c["start"], c["end"]),
+        "cost_low": sum(l["cost_low"] for l in lines),
+        "cost_high": sum(l["cost_high"] for l in lines),
+        # Requests costed at a related model's price, and requests with no price at all (cost not counted).
+        "price_estimated": sum(l["price_estimated"] for l in lines),
+        "estimated_cost": sum(l["estimated_cost"] for l in lines),
+        "unpriced": sum(l["unpriced"] for l in lines),
+    }
 
 
 def _fmt_tokens(n: int) -> str:

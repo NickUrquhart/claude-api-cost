@@ -1,4 +1,4 @@
-//! A small, strict JSON reader for the two files the tray shows. Malformed input gives None.
+//! A small, strict JSON reader for the three files the tray shows. Malformed input gives None.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {

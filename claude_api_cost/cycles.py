@@ -8,12 +8,12 @@ from __future__ import annotations
 import calendar
 import sys
 from datetime import datetime, timedelta, tzinfo
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 def get_tz(name: str) -> tzinfo | None:
     if not name or name == "local":
         return None
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError  # only when needed: most use "local"
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):

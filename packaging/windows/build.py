@@ -2,8 +2,8 @@
 
     python packaging/windows/build.py --tray-x64 X.exe --tray-arm64 A.exe --out dist [--url URL]
 
-The zip holds the Python program, the tray program for both processor types, and the
-two small launchers. The zip is reproducible (same inputs, same bytes, same hash) given the same
+The zip holds the Python program, the tray and job programs for both processor types (each job
+program is taken from beside its tray program, where cargo puts both), and the two small launchers. The zip is reproducible (same inputs, same bytes, same hash) given the same
 Rust toolchain, which tray/rust-toolchain.toml pins.
 """
 
@@ -33,7 +33,9 @@ def version() -> str:
 def files(tray_x64: Path, tray_arm64: Path) -> list[tuple[str, Path]]:
     out = [("claude-api-cost.cmd", HERE / "claude-api-cost.cmd"), ("run.py", HERE / "run.py"),
            ("README.md", ROOT / "README.md"),
-           ("tray/x64/claude-api-cost-tray.exe", tray_x64), ("tray/arm64/claude-api-cost-tray.exe", tray_arm64)]
+           ("tray/x64/claude-api-cost-tray.exe", tray_x64), ("tray/arm64/claude-api-cost-tray.exe", tray_arm64),
+           ("tray/x64/claude-api-cost-job.exe", tray_x64.with_name("claude-api-cost-job.exe")),
+           ("tray/arm64/claude-api-cost-job.exe", tray_arm64.with_name("claude-api-cost-job.exe"))]
     for p in sorted((ROOT / "claude_api_cost").iterdir()):
         if p.suffix in (".py", ".json") and p.is_file():
             out.append((f"claude_api_cost/{p.name}", p))

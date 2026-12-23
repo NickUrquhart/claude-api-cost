@@ -195,6 +195,8 @@ def upsert_usage(con: sqlite3.Connection, records: list[dict]) -> int:
 
     A record is never replaced by a less complete one (a stale partial copy of a response, read
     again from another file or after a restart); equal or better, or unknown, replaces it."""
+    if not records:
+        return 0
     before = con.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
     sets = ",".join(f"{c}=excluded.{c}" for c in COLUMNS if c != "id")
     sql = (
@@ -216,9 +218,11 @@ def load_marks(con: sqlite3.Connection, root: str) -> dict[str, tuple]:
 
 def save_marks(con: sqlite3.Connection, root: str, marks: dict[str, tuple]) -> None:
     """Replace root's saved positions; files no longer listed (deleted, or out of the window) are forgotten."""
-    con.execute("DELETE FROM scanned_files WHERE root=?", (root,))
-    con.executemany("INSERT INTO scanned_files VALUES (?,?,?,?,?,?)",
-                    [(root, p, *m) for p, m in marks.items()])
+    known = load_marks(con, root)  # usually one or two files changed: write only those
+    con.executemany("DELETE FROM scanned_files WHERE root=? AND path=?",
+                    [(root, p) for p in known if p not in marks])
+    con.executemany("INSERT OR REPLACE INTO scanned_files VALUES (?,?,?,?,?,?)",
+                    [(root, p, *m) for p, m in marks.items() if known.get(p) != tuple(m)])
     con.commit()
 
 

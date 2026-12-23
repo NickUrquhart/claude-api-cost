@@ -29,8 +29,7 @@ TAP = "nickurquhart/claude-api-cost"
 # finds, so this tap's two addresses are untrusted as well.
 TRUST_KEYS = tuple(f"{address}/{FORMULA}" for address in (
     "git@github.com:nickurquhart/claude-api-cost.git", "https://github.com/nickurquhart/claude-api-cost.git"))
-REPORT_NAME = "report.html"
-ERROR_NAME = "last_error.txt"
+REPORT_NAME, ERROR_NAME = config.REPORT_NAME, config.ERROR_NAME
 # Everything this tool ever writes in its data folder. Deletion refuses a folder that
 # holds anything else, so a mistyped --data-dir can't wipe unrelated files.
 OWN_FILES = config.DATA_FILES

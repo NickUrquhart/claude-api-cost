@@ -1,5 +1,5 @@
 //! The notification-area icon and its menu, in the helper. It shows the display text the reader
-//! sends (already checked by frame::decode) and opens the report. It reads no data files.
+//! sends (already checked by frame::decode) and shows the report window. It reads no data files.
 
 use std::cell::RefCell;
 use std::mem::{size_of, zeroed};
@@ -22,24 +22,29 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetMenuItemCount, GetMessageW, InsertMenuItemW, KillTimer, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    DestroyWindow, AllowSetForegroundWindow, DispatchMessageW, FindWindowW, GetWindowThreadProcessId, GetMenuItemCount, GetMessageW, InsertMenuItemW, KillTimer, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SMTO_ABORTIFHUNG, SetTimer, TrackPopupMenu,
     TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFT_STRING,
     MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK,
-    SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NULL, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
-use super::util::{copy_wide, wide, REPORT};
+use super::util::{copy_wide, wide};
+use super::window;
 use crate::frame::Display;
 use crate::model::Icon;
+use crate::model::STALE;
 use crate::raster;
+use crate::report::Report;
 
+/// How the messages begin that say the figures are old or not coming (model::menu, launcher::supervise).
+const OLD: [&str; 3] = [STALE, "Not updating", "Can't start"];
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_DISPLAY: u32 = WM_APP + 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -51,6 +56,11 @@ const ICON_ID: u32 = 1;
 /// up to date. Used instead of acting at once wherever the window procedure might have been
 /// re-entered while the App is borrowed (Shell_NotifyIconW can pump messages).
 const WM_REFRESH: u32 = WM_APP + 3;
+/// Sent by `claude-api-cost-tray.exe --report`: show the report window.
+const WM_REPORT: u32 = WM_APP + 4;
+/// The answer to it. (A window that doesn't know the message answers 0.)
+const SHOWN: LRESULT = 1;
+const CLASS: &str = "ClaudeApiCostTray";
 const UPDATE_TIMER: usize = 2;
 /// One-shot: look again shortly (after a failure, or once a scale or Explorer change has settled).
 const REFRESH_TIMER: usize = 3;
@@ -73,6 +83,8 @@ struct App {
     icon: Option<(Icon, i32, HICON)>,
     tip: String,
     added: bool,
+    /// Whether Windows accepted the current message format for the icon; clicks do nothing without it.
+    versioned: bool,
 }
 
 thread_local! {
@@ -81,6 +93,9 @@ thread_local! {
 
 /// The latest display from the reader thread, picked up by the window on WM_DISPLAY.
 static PENDING: Mutex<Option<Display>> = Mutex::new(None);
+
+/// The latest report from the reader thread, picked up the same way.
+static PENDING_REPORT: Mutex<Option<Report>> = Mutex::new(None);
 
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
@@ -123,7 +138,7 @@ fn hand_over_if_updated(app: &App) -> bool {
     }
     use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
     let exe = wide(&app.exe);
-    let mut cmd = wide(format!("\"{}\"", app.exe.display()));
+    let mut cmd = wide(format!("\"{}\"{}", app.exe.display(), if window::is_open() { " --take-over" } else { "" }));
     let cwd = wide(&app.dir);
     // SAFETY: starts the new build. Our mutex is kept until that has worked, so a failed start
     // leaves this tray running and still guarding the sign-in; the new build waits a few seconds
@@ -151,6 +166,43 @@ pub fn post(hwnd: isize, d: Display) {
     *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(d);
     // SAFETY: posting to our own window; harmless if it has gone.
     unsafe { PostMessageW(hwnd as HWND, WM_DISPLAY, 0, 0) };
+}
+
+/// From any thread: the report window shows this next.
+pub fn post_report(hwnd: isize, r: Report) {
+    *PENDING_REPORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
+    // SAFETY: as in `post`.
+    unsafe { PostMessageW(hwnd as HWND, WM_DISPLAY, 0, 0) };
+}
+
+/// Ask the tray that is running to show its report window: None if there is none, and Some(false) if it
+/// doesn't answer (a version from before it had one, about to be replaced, or one that is stuck).
+pub fn ask_running_tray_for_report() -> Option<bool> {
+    // SAFETY: finds our own window class and sends it a message that carries nothing. The tray may come to the
+    // front only if the program the user is in (this one) allows it.
+    unsafe {
+        let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        AllowSetForegroundWindow(pid);
+        let mut answer = 0;
+        let sent = SendMessageTimeoutW(hwnd, WM_REPORT, 0, 0, SMTO_ABORTIFHUNG, 3000, &mut answer);
+        Some(sent != 0 && answer == SHOWN as usize)
+    }
+}
+
+/// Pass a new report, and any warning that the figures are old, to the report window.
+fn update_report() {
+    if let Some(r) = PENDING_REPORT.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        window::set_report(r);
+    }
+    let note = with_app(|app| app.display.lines.iter().map(|l| &l.text).find(|t| OLD.iter().any(|o| t.starts_with(o))).cloned());
+    if let Some(note) = note {
+        window::set_stale(note);
+    }
 }
 
 // ------------------------------------------------------------------ drawing
@@ -300,7 +352,7 @@ fn apply(app: &mut App, force: bool) -> bool {
     let size = icon_size();
     let tip = app.display.tooltip();
     let icon_changed = !matches!(&app.icon, Some((s, z, _)) if *s == spec && *z == size);
-    if !icon_changed && tip == app.tip && app.added && !force {
+    if !icon_changed && tip == app.tip && app.added && app.versioned && !force {
         return true;
     }
     let mut nid = notify_data(app.hwnd);
@@ -331,21 +383,23 @@ fn apply(app: &mut App, force: bool) -> bool {
         copy_wide(&mut nid.szTip, &tip);
         // Modify first: it succeeds whenever the icon is there, and fails when it is not (never
         // added, or Explorer restarted); only then add it. Adding an icon that exists would fail.
-        if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
-            app.added = true;
-        } else {
+        app.added = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+        if !app.added {
+            app.versioned = false;
             app.added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-            if app.added {
-                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &nid);
-            }
+        }
+        // Apart from adding: a busy Explorer can report a failed add for an icon it did add, and the
+        // next pass then finds it already there.
+        if app.added && !app.versioned {
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            app.versioned = Shell_NotifyIconW(NIM_SETVERSION, &nid) != 0;
         }
         if let Some(h) = old {
             DestroyIcon(h);
         }
     }
     app.tip = tip;
-    ok && app.added
+    ok && app.added && app.versioned
 }
 
 /// Run `apply` now if the App is free; if not (the window procedure was re-entered from inside
@@ -399,30 +453,34 @@ pub fn probe() -> Result<String, String> {
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
         copy_wide(&mut nid.szTip, "claude-api-cost self-test");
-        let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-        let err = GetLastError();
+        // Explorer can be busy (just after sign-in, say). The tray keeps trying, so this does too, for a while;
+        // and as in `refresh`, an add that was reported as failed may have worked.
+        let (mut added, mut err, mut tries) = (false, 0, 0);
+        while !added && tries < 15 {
+            if tries > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            tries += 1;
+            added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            err = GetLastError();
+            added = added || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+        }
         if added {
             Shell_NotifyIconW(NIM_DELETE, &nid);
         }
         DestroyWindow(hwnd);
-        if added { Ok("yes".into()) } else { Err(format!("Windows refused (error {err})")) }
+        match (added, tries) {
+            (true, 1) => Ok("yes".into()),
+            (true, n) => Ok(format!("yes, at try {n}")),
+            _ => Err(format!("Windows refused {tries} times (error {err})")),
+        }
     }
 }
 
 // ------------------------------------------------------------------ the menu
 
-fn open_report(dir: &Path) {
-    let report = dir.join(REPORT);
-    if !report.is_file() {
-        return;
-    }
-    let (verb, file) = (wide("open"), wide(&report));
-    // SAFETY: valid strings; opens the report (a fixed file) in the default browser.
-    unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) };
-}
-
 fn show_menu(hwnd: HWND, x: i32, y: i32) {
-    let Some((lines, dir)) = with_app(|app| (app.display.lines.clone(), app.dir.clone())) else { return };
+    let Some(lines) = with_app(|app| app.display.lines.clone()) else { return };
     // SAFETY: metric query. At the taskbar's scale, as the menu opens from there.
     let dot = unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, taskbar_dpi()) }.clamp(12, 64);
 
@@ -467,7 +525,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             DeleteObject(b);
         }
         match cmd {
-            ID_OPEN => open_report(&dir),
+            ID_OPEN => window::show(),
             ID_QUIT => {
                 DestroyWindow(hwnd);
             }
@@ -513,7 +571,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // A new display from the reader, or a request to look again (see `refresh`).
         WM_DISPLAY | WM_REFRESH => {
             refresh(hwnd, wparam != 0);
+            update_report();
             0
+        }
+        WM_REPORT => {
+            window::show();
+            SHOWN
         }
         WM_TIMER if wparam == UPDATE_TIMER => {
             if with_app(|app| hand_over_if_updated(app)).unwrap_or(false) {
@@ -568,7 +631,7 @@ pub fn create(exe: &Path, dir: &Path) -> Option<isize> {
     // SAFETY: standard window setup.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let class = wide("ClaudeApiCostTray");
+        let class = wide(CLASS);
         let hinst = GetModuleHandleW(null());
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst, lpszClassName: class.as_ptr(), ..zeroed() };
         if RegisterClassW(&wc) == 0 {
@@ -584,7 +647,7 @@ pub fn create(exe: &Path, dir: &Path) -> Option<isize> {
         APP.with(|a| {
             *a.borrow_mut() = Some(App { hwnd, dir: dir.to_path_buf(), exe: exe.to_path_buf(), exe_id: file_id(exe),
                                          display: Display::waiting("Starting…"), icon: None, tip: String::new(),
-                                         added: false });
+                                         added: false, versioned: false });
         });
         refresh(hwnd, false);
         SetTimer(hwnd, UPDATE_TIMER, UPDATE_EVERY_MS, None);

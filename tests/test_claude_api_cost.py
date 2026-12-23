@@ -152,6 +152,13 @@ def test_seed_matches_official_page_values():
     assert b.other("enterprise_seat_usd_per_month", "2026-11-27T00:00:00Z") == 20
 
 
+def test_seed_prices_the_models_released_since():
+    b = book()
+    for model in ("claude-opus-5-6", "claude-sonnet-5-6"):
+        assert b.rates(model, "2026-12-23T12:00:00Z", 1000).input > 0, model
+    assert not {"last_checked", "last_successful_check"} & set(SEED)  # those say what this computer has checked
+
+
 def test_mid_cycle_price_change_uses_price_in_effect():
     hist = json.loads(json.dumps(SEED))
     snap = {"models": [dict(next(e for e in hist["model_prices"] if e["model"] == "claude-opus-5-5"), input=6.0)]}
@@ -598,7 +605,7 @@ def test_start_and_stop(tmp_path, monkeypatch):
     legacy = background.plist_path(background.LEGACY_BREW_LABEL)
     legacy.parent.mkdir(parents=True)
     legacy.write_text("old")
-    ddir = tmp_path / "data"
+    ddir = tmp_path / "Library" / "Application Support" / "claude-api-cost"
     notes = background.start(prefix, ddir)  # someone else's status line: left alone unless asked...
     assert "--replace-statusline" in " ".join(notes) and "other.sh" in settings.read_text()
     assert background.plist_path(background.REFRESH_LABEL).exists()  # ...but the jobs are installed anyway
@@ -615,6 +622,37 @@ def test_start_and_stop(tmp_path, monkeypatch):
     assert not background.plist_path(background.MENUBAR_LABEL).exists()
     assert json.loads(settings.read_text()) == {"statusLine": {"type": "command", "command": "other.sh"},
                                                 "theme": "dark"}  # their own status line is back
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd")
+def test_a_custom_or_relative_data_folder_gets_the_job_but_no_menu_bar_app(tmp_path, monkeypatch):
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    notes = background.start(prefix, Path("elsewhere"))
+    assert any("menu bar app was not set up" in n for n in notes)
+    assert not background.plist_path(background.MENUBAR_LABEL).exists()
+    assert str(tmp_path / "elsewhere") in background.plist_path(background.REFRESH_LABEL).read_text()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS launchd and Linux")
+def test_jobs_are_told_where_claude_codes_folder_is(tmp_path, monkeypatch):
+    from claude_api_cost import linux, windows
+    background, _calls, prefix = _home(tmp_path, monkeypatch)
+    folder = str(tmp_path / "claude")  # CLAUDE_CONFIG_DIR, set by _home
+    jobs = background.jobs(prefix, tmp_path / "data")
+    assert all(j["EnvironmentVariables"] == {"CLAUDE_CONFIG_DIR": folder} for j in jobs.values())
+    linux_job = linux.launcher_source({"program": tmp_path, "command": tmp_path / "c"}, tmp_path / "d")
+    for source in (linux_job, windows.launcher_source(tmp_path / "run.py", tmp_path / "d")):
+        ns = {"__name__": "launcher"}
+        exec(source, ns)
+        assert ns["ENV"] == {"CLAUDE_CONFIG_DIR": folder}
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    assert "EnvironmentVariables" not in background.jobs(prefix, tmp_path / "data")[background.REFRESH_LABEL]
+
+
+def test_upkeep_leaves_the_jobs_of_a_copy_not_from_homebrew_alone(tmp_path, monkeypatch):
+    from claude_api_cost import background
+    assert background.sync_jobs(None, tmp_path) == []  # launchd's PATH can't find it: no failure every minute
 
 
 def _assert_no_real_tools_called():
@@ -808,7 +846,7 @@ def _scoop(tmp_path, bucket="claude-api-cost"):
     (version / "scoop-install.json").write_text(json.dumps({"bucket": bucket, "architecture": "64bit"}))
     install = windows.scoop_install(version / "claude_api_cost" / "windows.py")
     paths = windows.program_paths(install)
-    for f in (paths["python"], paths["pythonw"], paths["run"], paths["tray"]):
+    for f in (paths["python"], paths["pythonw"], paths["run"], paths["tray"], paths["job"]):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"x")
     return windows, install, paths
@@ -866,6 +904,7 @@ def _launcher(tmp_path, monkeypatch, grace):
     """The generated launcher, with Windows' programs and registry replaced by recorders."""
     import os
     import types
+    monkeypatch.setenv("USERNAME", "a user")
     monkeypatch.chdir(tmp_path)  # the launcher changes folder; put it back afterwards
     monkeypatch.setattr(sys, "argv", list(sys.argv))  # main() sets it; put it back afterwards
     monkeypatch.setattr(os.path, "expanduser", lambda p: str(tmp_path) if p == "~" else p)
@@ -914,7 +953,8 @@ def test_windows_launcher_cleans_up_after_program_removed(tmp_path, monkeypatch)
     assert not ddir.exists()
     assert json.loads(settings.read_text()) == {"theme": "dark"}
     assert FakeRegistry.store[windows.RUN_KEY] == {"Other": "y"}
-    assert calls[0][:2] == ("taskkill.exe", "/F") and calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
+    assert calls[0] == ("taskkill.exe", "/F", "/T", "/FI", "USERNAME eq a user", "/IM", windows.TRAY)  # nobody else's
+    assert calls[-1][:3] == ("schtasks.exe", "/Delete", "/TN")
     assert ("remove_profile",) in calls
     assert Path.cwd() != ddir  # it moved out of the data folder before deleting it
 
@@ -956,12 +996,12 @@ def test_windows_start_sets_everything_up(tmp_path, monkeypatch):
 
     monkeypatch.setattr(windows, "_run", fake_run)
     monkeypatch.setattr(windows, "_start_tray", lambda exe, ddir: started.append(exe))
+    monkeypatch.setattr(windows, "_starts", lambda exe: True)
     FakeRegistry.store = {}
     ddir = tmp_path / "claude-api-cost"  # the tray only runs from a folder with this name
     notes = windows.start(install, ddir)
     assert (ddir / windows.LAUNCHER).read_text().startswith("# claude-api-cost background job (Windows)")
-    assert str(ddir / windows.WRAPPER) in xml[0]  # the task runs the wrapper, which runs Scoop's Python
-    assert str(paths["pythonw"]) in (ddir / windows.WRAPPER).read_text(encoding="utf-16")
+    assert str(ddir / windows.JOB) in xml[0] and str(paths["pythonw"]) in xml[0]  # the job program runs Scoop's Python
     assert f"<WorkingDirectory>{ddir}</WorkingDirectory>" not in xml[0]  # never inside the data folder
     assert ("schtasks.exe", "/Run", "/TN", windows.TASK) in ran
     assert started == [ddir / windows.TRAY] and (ddir / windows.TRAY).exists()
@@ -1321,7 +1361,7 @@ def test_linux_start_without_systemd_sets_the_status_line_only(tmp_path, monkeyp
     monkeypatch.setattr(linux, "_systemctl", lambda *a: subprocess.CompletedProcess(a, 1, "", "no bus"))
     notes = linux.start(install, tmp_path / "data")
     assert background.statusline_is_ours() and not any(p.exists() for p in linux.unit_paths())
-    assert "crontab -e" in notes[-1] and "claude-api-cost refresh" in notes[-1]
+    assert "crontab -e" in notes[-1] and f"--data-dir {tmp_path / 'data'} refresh" in notes[-1]
 
 
 @linux_only_paths

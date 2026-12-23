@@ -240,7 +240,7 @@ def _exec_arg(value: str) -> str:
 # exists, else any python3 of 3.10 or later. Without it a Python upgrade (uv, pyenv, Linuxbrew paths
 # change) makes the job fail every minute with 203/EXEC, and it could never clean up after itself.
 _PICK_PYTHON = ('[ -x "$1" ] && exec "$1" -I "$2"; '
-                'for c in python3 python3.13 python3.12 python3.11 python3.10; do '
+                'for c in python3 python3.15 python3.14 python3.13 python3.12 python3.11 python3.10; do '
                 '"$c" -c "import sys; sys.exit(sys.version_info < (3, 10))" 2>/dev/null && exec "$c" -I "$2"; done; '
                 'echo "claude-api-cost: no Python 3.10 or newer found; run its installer again" >&2; exit 127')
 
@@ -257,6 +257,8 @@ WorkingDirectory=%h
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=yes
+LogLevelMax=notice
+SyslogLevel=warning
 TimeoutStartSec={SERVICE_TIMEOUT}
 """
 
@@ -268,7 +270,7 @@ Description=claude-api-cost: refresh the live report every minute
 
 [Timer]
 OnCalendar=*-*-* *:*:00
-AccuracySec=5s
+AccuracySec=30s
 
 [Install]
 WantedBy=timers.target
@@ -284,6 +286,8 @@ _LAUNCHER = r'''# claude-api-cost background job (Linux). Written by `claude-api
 # installer's), and then this job. An install or update in progress (it holds a lock) never counts
 # as "missing", and an update killed half way is undone (the old program is put back).
 import errno, json, os, re, shutil, subprocess, sys, time
+
+ENV = {env!r}
 
 RUN = {run!r}
 DATA = {data!r}
@@ -415,6 +419,7 @@ def release(fd):
 
 
 def main():
+    os.environ.update(ENV)
     try:
         os.chdir(os.path.expanduser('~'))
     except OSError:
@@ -472,12 +477,12 @@ def launcher_source(install: dict, ddir: Path, grace: int = GRACE_SECONDS) -> st
                             command_tag=COMMAND_TAG, units=[str(p) for p in unit_paths()], timer=TIMER,
                             grace=int(grace), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
                             wants=str(wants_link()), lock=str(lock_path(Path(install["program"]))), leftover=LEFTOVER,
-                            settings_code=background.settings_code())
+                            settings_code=background.settings_code(), env=background.job_env())
 
 
 def _write(path: Path, text: str) -> bool:
     """Write the file if its content differs. Returns whether it changed."""
-    from .dashboard import write_atomic
+    from .files import write_atomic
     try:
         if path.read_text(encoding="utf-8") == text:
             return False
@@ -490,11 +495,17 @@ def _write(path: Path, text: str) -> bool:
 
 # ------------------------------------------------------------------ start, stop, upkeep
 
-def cron_line(command: Path) -> str:
+def cron_line(command: Path, ddir: Path | None = None) -> str:
     """The crontab line for systems without systemd. Guarded, so that once claude-api-cost is
-    removed it does nothing (an unguarded line would make cron mail "not found" every minute)."""
-    q = shlex.quote(str(command)).replace("%", r"\%")   # % is a new line in a crontab
-    return f"* * * * * [ -x {q} ] && {q} refresh"
+    removed it does nothing (an unguarded line would make cron mail "not found" every minute).
+    Cron doesn't read shell profiles: it is told the data folder if that isn't where cron would look,
+    and Claude Code's folder if that was moved."""
+    def quote(value) -> str:
+        return shlex.quote(str(value)).replace("%", r"\%")   # % is a new line in a crontab
+    usual = Path.home() / ".local" / "share" / config.APP
+    data = f" --data-dir {quote(ddir)}" if ddir and ddir != usual else ""
+    env = "".join(f"{k}={quote(v)} " for k, v in background.job_env().items())
+    return f"* * * * * [ -x {quote(command)} ] && {env}{quote(command)}{data} refresh"
 
 
 def _crontab_list() -> str:
@@ -537,6 +548,7 @@ def start(install: dict | None, ddir: Path, replace_statusline: bool = False) ->
     if problem and not shutil.which("python3"):
         raise ValueError(f"The Python it was installed with ({install['python']}) is gone and there is no python3 "
                          "on PATH: run the installer again with the Python you have now (see README).")
+    ddir = Path(os.path.abspath(ddir))  # the job runs from another folder: no relative paths
     ddir.mkdir(parents=True, exist_ok=True)
     notes = [background.connect_statusline(command, replace_statusline, ddir)]
     if problem:
@@ -545,7 +557,7 @@ def start(install: dict | None, ddir: Path, replace_statusline: bool = False) ->
         notes.append("No background job: systemd user services aren't available here (for example WSL without "
                      "systemd, or a container). To keep the report up to date, add this line with `crontab -e` "
                      "(it does nothing once claude-api-cost is removed; remove it then):\n"
-                     f"  {cron_line(command)}")
+                     f"  {cron_line(command, ddir)}")
         return notes
     _write(ddir / LAUNCHER, launcher_source(install, ddir))
     _write(units_dir() / SERVICE, service_text(install["python"], ddir / LAUNCHER))
@@ -591,11 +603,15 @@ def sync(install: dict | None, ddir: Path) -> list[str]:
     if install is None or not (ddir / LAUNCHER).exists():
         return []
     updated = []
-    if _write(ddir / LAUNCHER, launcher_source(install, ddir)):
+    with background.with_job_env(background.launcher_env(ddir / LAUNCHER)):
+        source = launcher_source(install, ddir)
+    if _write(ddir / LAUNCHER, source):
         updated.append(LAUNCHER)
-    if (units_dir() / SERVICE).exists() and _write(units_dir() / SERVICE, service_text(install["python"], ddir / LAUNCHER)):
-        updated.append(SERVICE)
+    units = [name for name, text in ((SERVICE, service_text(install["python"], ddir / LAUNCHER)), (TIMER, timer_text()))
+             if (units_dir() / name).exists() and _write(units_dir() / name, text)]
+    if units:
         _try("daemon-reload")
+        updated += units
     return updated
 
 

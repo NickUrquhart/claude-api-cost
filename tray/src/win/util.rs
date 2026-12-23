@@ -10,9 +10,8 @@ use crate::json::{self, Value};
 use crate::model::{self, Local};
 
 pub const DATA_DIR_NAME: &str = "claude-api-cost";
-/// The subfolder of the data folder that holds only limits.json and summary.json: all the sandbox may read.
+/// The subfolder of the data folder that holds only limits.json, summary.json and report.json: all the sandbox may read.
 pub const STATUS_DIR_NAME: &str = "status";
-pub const REPORT: &str = "report.html";
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -60,13 +59,17 @@ pub fn local(epoch: i64) -> Local {
 pub const MAX_JSON: u64 = 64 * 1024;
 
 /// A small JSON file from the status folder; None if missing, too big or malformed. Read through
-/// one open handle and never more than MAX_JSON + 1 bytes, so a file that grows between a size
+/// one open handle and never more than a byte over the limit, so a file that grows between a size
 /// check and the read can't make the reader take in more than the limit.
 pub fn read_json(path: &Path) -> Option<Value> {
+    read_json_up_to(path, MAX_JSON)
+}
+
+pub fn read_json_up_to(path: &Path, max: u64) -> Option<Value> {
     use std::io::Read;
     let mut text = String::new();
-    std::fs::File::open(path).ok()?.take(MAX_JSON + 1).read_to_string(&mut text).ok()?;
-    if text.len() as u64 > MAX_JSON {
+    std::fs::File::open(path).ok()?.take(max + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > max {
         return None;
     }
     json::parse(&text)

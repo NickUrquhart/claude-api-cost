@@ -30,6 +30,8 @@ jobs:
 
       - name: Unit tests, and icon previews
         working-directory: tray
+        env:
+          REPORT_PREVIEW: target   # the report page as Windows draws it, for the pictures step
         run: |
           cargo test --locked
           cargo test --locked -- --ignored preview
@@ -44,6 +46,19 @@ jobs:
           rustup target add aarch64-pc-windows-msvc
           cargo build --locked --release --target x86_64-pc-windows-msvc
           cargo build --locked --release --target aarch64-pc-windows-msvc
+
+      - name: The programs carry their name, version and icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $want = (Select-String tray/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          foreach ($t in 'x86_64', 'aarch64') { foreach ($n in 'tray', 'job') {
+            $f = (Resolve-Path "tray/target/$t-pc-windows-msvc/release/claude-api-cost-$n.exe").Path
+            $v = (Get-Item $f).VersionInfo
+            Write-Host "$t $n`: $($v.FileDescription) | $($v.ProductName) | $($v.FileVersion) | $($v.FileVersionRaw)"
+            if ($v.ProductName -ne 'Claude API Cost' -or $v.FileVersion -ne $want -or "$($v.FileVersionRaw)" -ne "$want.0") { throw "version details of $f" }
+          } }
+          [System.Drawing.Icon]::ExtractAssociatedIcon($f.Replace('-job', '-tray')).ToBitmap().Save((Join-Path $env:GITHUB_WORKSPACE 'screen-program-icon.png'))
 
       - name: Sandbox self-test on a real Windows desktop
         shell: pwsh
@@ -67,17 +82,23 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $dir 'status') | Out-Null
           Set-Content (Join-Path $dir 'status\limits.json') ('{"five_hour": {"used_percentage": 63.2, "resets_at": ' + ($now + 9000) + '}, "seven_day": {"used_percentage": 91.0, "resets_at": ' + ($now + 345600) + '}, "updated_at": ' + ($now - 120) + '}')
           Set-Content (Join-Path $dir 'status\summary.json') '{"cost": 1234.56, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max", "cycle": "1 – 30 Nov 2026"}'
-          Set-Content (Join-Path $dir 'report.html') '<!doctype html><title>report</title>'
-          $helper = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -PassThru
+          Copy-Item tests/data/report.json (Join-Path $dir 'status')
+          # As `claude-api-cost open` starts it when no tray is running: the tray, with the report open.
+          $helper = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--report' -PassThru
           . packaging/windows/ci-checks.ps1
           # The tray and its sandboxed reader: exactly two processes.
           Wait-For { @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Count -eq 2 } 'the tray and its sandboxed reader' 60
+          if (-not (Test-NotifyIcon)) { throw 'the icon control (used by the Arm64 job) does not work here' }
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           Add-Type @"
           using System; using System.Runtime.InteropServices;
           public static class W {
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string n);
             [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+            public struct R { public int L, T, Right, B; }
           }
           "@
           function Shot($name) {
@@ -89,6 +110,30 @@ jobs:
             $g.CopyFromScreen($b.Width - $w, $b.Height - $h, 0, 0, $bmp.Size)
             $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
           }
+          function Get-Report { $r = [W]::FindWindowW('ClaudeApiCostReport', 'Claude API Cost'); if ($r -ne [IntPtr]::Zero -and [W]::IsWindowVisible($r)) { $r } }
+          # The window itself (not the desktop), and how much of it is in the bars' blue (light or dark).
+          function Get-Blue($name) {
+            $r = New-Object W+R; $win = Get-Report
+            if (-not $win) { return 0 }
+            [W]::GetWindowRect($win, [ref]$r) | Out-Null
+            $bmp = New-Object System.Drawing.Bitmap ($r.Right - $r.L), ($r.B - $r.T)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $dc = $g.GetHdc(); [W]::PrintWindow($win, $dc, 2) | Out-Null; $g.ReleaseHdc($dc)
+            $n = 0
+            for ($y = 0; $y -lt $bmp.Height; $y += 5) { for ($x = 0; $x -lt $bmp.Width; $x += 5) {
+              if (($bmp.GetPixel($x, $y).ToArgb() -band 0xffffff) -in 0x2563c9, 0x5b94ec) { $n++ } } }
+            $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
+            $n
+          }
+          Wait-For { (Get-Blue 'screen-report.png') -gt 15 } 'the report window to draw the report the sandboxed reader sent' 60
+          # Closed, and asked for again as `claude-api-cost open` does with a tray running: that tray shows it.
+          [W]::PostMessageW((Get-Report), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          Wait-For { -not (Get-Report) } 'the report window to close' 20
+          $again = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--report' -PassThru -Wait
+          if ($again.ExitCode -ne 0) { throw "--report exited with $($again.ExitCode)" }
+          Wait-For { (Get-Blue 'screen-report.png') -gt 15 } 'the running tray to show the report again' 20
+          if ($helper.HasExited) { throw 'closing the report ended the tray' }
+          [W]::PostMessageW((Get-Report), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
           Shot 'screen-tray.png'
           $h = [W]::FindWindowW('ClaudeApiCostTray', 'Claude API Cost')
           if ($h -eq [IntPtr]::Zero) { Write-Host 'tray window not found'; exit 1 }
@@ -108,7 +153,7 @@ jobs:
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-          $files = @('tray/target/icon-preview.bmp') + (Get-ChildItem screen-*.png -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $files = @('tray/target/icon-preview.bmp') + (Get-ChildItem tray/target/report-*.bmp -ErrorAction SilentlyContinue | ForEach-Object FullName) + (Get-ChildItem screen-*.png -ErrorAction SilentlyContinue | ForEach-Object FullName)
           foreach ($f in $files) {
             if (-not (Test-Path $f)) { continue }
             $img = [System.Drawing.Image]::FromFile((Resolve-Path $f))
@@ -118,6 +163,37 @@ jobs:
             [Convert]::ToBase64String($ms.ToArray()) -split '(.{4000})' | Where-Object { $_ } | ForEach-Object { Write-Output "IMG $_" }
             Write-Output "END-IMG"
           }
+
+  tray-arm64:
+    # The Arm64 programs, run on an Arm64 computer (the other jobs only build them).
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests, and the release build
+        working-directory: tray
+        run: |
+          cargo test --locked
+          cargo build --locked --release --target aarch64-pc-windows-msvc
+      - name: Sandbox self-test
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'claude-api-cost'
+          New-Item -ItemType Directory -Force $dir, (Join-Path $env:USERPROFILE '.claude') | Out-Null
+          Copy-Item tray/target/aarch64-pc-windows-msvc/release/claude-api-cost-tray.exe $dir
+          $p = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--selftest' -Wait -PassThru `
+                 -RedirectStandardOutput selftest.txt
+          Get-Content selftest.txt
+          . packaging/windows/ci-checks.ps1
+          Get-Process explorer, pwsh -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, SessionId, StartTime
+          $control = Test-NotifyIcon
+          Write-Host "exit code $($p.ExitCode); another program can show an icon on this runner: $control"
+          # Where no program can show an icon, that one line may fail. Everything else must pass, everywhere.
+          $lines = Get-Content selftest.txt
+          $failed = @($lines | Where-Object { $_ -like 'FAIL *' -and ($control -or $_ -notlike 'FAIL the helper can show the icon*') })
+          if ($failed.Count -or @($lines | Where-Object { $_ -like 'PASS *' }).Count -lt 12) { throw "self-test: $($failed -join '; ')" }
 
   python:
     runs-on: windows-latest
@@ -195,7 +271,8 @@ jobs:
           Assert-Installed
           claude-api-cost check-sandbox
           if ($LASTEXITCODE -ne 0) { throw "sandbox check failed" }
-          Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
+          Wait-For { Test-Path (Join-Path $Data 'status\report.json') } 'the scheduled refresh to write the report for the tray' 150
+          if (Test-Path (Join-Path $Data 'report.html')) { throw 'the report was written twice' }
           if (Test-Path (Join-Path $Data 'last_error.txt')) { Get-Content (Join-Path $Data 'last_error.txt'); throw "refresh failed" }
 
       - name: Status line through Git Bash and PowerShell
@@ -213,6 +290,24 @@ jobs:
           Write-Host "PowerShell: $ps"
           if ($ps -notmatch '5h .*42%') { throw "PowerShell status line" }
 
+      - name: A job from 0.9.0 (VBScript) is moved over by its own next run
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          Suspend-Job
+          # The task and files as 0.9.0 left them, reduced to what matters: wscript runs launcher.vbs,
+          # which runs launcher.py with Scoop's Python.
+          $py = Join-Path $env:USERPROFILE 'scoop/apps/python/current/pythonw.exe'
+          $vbs = Join-Path $Data 'launcher.vbs'
+          $line = 'WScript.Quit CreateObject("WScript.Shell").Run("""{0}"" -I ""{1}""", 0, True)' -f $py, (Join-Path $Data 'launcher.py')
+          Set-Content $vbs $line -Encoding Unicode
+          Remove-Item (Join-Path $Data 'claude-api-cost-job.exe')
+          Set-ScheduledTask 'claude-api-cost refresh' -Action (New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$vbs`"") | Out-Null
+          Resume-Job
+          schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Wait-For { (Test-Path (Join-Path $Data 'claude-api-cost-job.exe')) -and -not (Test-Path $vbs) } 'the old job to replace itself'
+          Assert-Installed
+
       - name: scoop update leaves everything in place
         shell: pwsh
         run: |
@@ -226,7 +321,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "scoop update failed" }
           if (-not (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost/99.0.0'))) { throw "not updated" }
           Assert-Installed
-          if (-not (Test-Path (Join-Path $Data 'report.html'))) { throw "the data folder was cleaned up by an update" }
+          if (-not (Test-Path (Join-Path $Data 'status\report.json'))) { throw "the data folder was cleaned up by an update" }
           Write-Host 'update: everything still in place'
 
       - name: The tray hands over to an updated build
@@ -268,7 +363,7 @@ jobs:
           if (-not (Test-Path "$apps/99.1.0")) { throw "not updated" }
           if (Test-Path "$apps/99.0.0") { throw "the old version was not cleaned up" }
           Assert-Installed
-          if (-not (Test-Path (Join-Path $Data 'report.html'))) { throw "the data folder was lost" }
+          if (-not (Test-Path (Join-Path $Data 'status\report.json'))) { throw "the data folder was lost" }
           Write-Host 'update: newer release installed, old version cleaned up, everything in place'
 
       - name: scoop uninstall removes everything
@@ -300,12 +395,13 @@ jobs:
           claude-api-cost init      # writes config.json
           claude-api-cost start
           Assert-Installed
-          Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
+          Wait-For { Test-Path (Join-Path $Data 'status\report.json') } 'the scheduled refresh to write the report for the tray' 150
+          if (Test-Path (Join-Path $Data 'report.html')) { throw 'the report was written twice' }
           # Its `scoop uninstall` step runs the manifest's hook, which must leave the data alone.
           claude-api-cost uninstall --yes --keep-data
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
           Write-Host "data folder after: $(if (Test-Path $Data) { (Get-ChildItem -Force $Data).Name -join ', ' } else { 'gone' })"
-          foreach ($f in 'config.json', 'report.html', 'status\summary.json') {
+          foreach ($f in 'config.json', 'status\report.json', 'status\summary.json') {
             if (-not (Test-Path (Join-Path $Data $f))) { throw "--keep-data lost $f" }
           }
           $left = @()
@@ -364,15 +460,15 @@ jobs:
           Suspend-Job   # Scoop refuses to remove Python while the job's pythonw is running
           scoop uninstall python
           if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/python/current')) { throw 'Python is still installed' }
-          # As if Python had been gone for longer than the grace period:
-          $w = Join-Path $Data 'launcher.vbs'
-          (Get-Content $w -Raw -Encoding Unicode) -replace '(?m)^Const GRACE = [^\r\n]*', 'Const GRACE = 0' |
-            Set-Content $w -NoNewline -Encoding Unicode
-          if ((Get-Content $w -Raw -Encoding Unicode) -notmatch '(?m)^Const GRACE = 0') { throw 'the edit to launcher.vbs did not take' }
+          # The first run notes that Python is missing.
+          $marker = Join-Path $Data 'python-missing-since'
           Resume-Job
-          # The first run notes that Python is missing, the second cleans up.
           schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Wait-For { Test-Path $marker } 'the job to note that Python is missing'
           Start-Sleep 5
+          if (-not (Test-Path (Join-Path $Data 'launcher.py'))) { throw 'cleaned up too soon' }
+          # As if it had been gone for longer than the grace period:
+          (Get-Item $marker).LastWriteTime = (Get-Date).AddHours(-1)
           schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
           Wait-For { -not (Test-Path $Data) } 'the job to clean up without Python' 150
           Assert-Removed -WithoutPython

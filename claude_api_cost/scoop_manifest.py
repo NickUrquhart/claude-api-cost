@@ -21,7 +21,7 @@ SHA256 = re.compile(r"[0-9a-fA-F]{64}", re.ASCII)
 # one of Scoop's own uninstall scripts, under Scoop's own folder, is running. After an update
 # nothing is touched. If this check ever misses, the background job's own self-cleaning still
 # removes everything within about 10 minutes. If Scoop's Python was removed first, the hook does
-# the same clean-up in plain PowerShell (and so does the task's wrapper, see windows.py). When
+# the same clean-up in plain PowerShell (and so does the job program, see tray/src/job). When
 # `claude-api-cost uninstall` itself runs `scoop uninstall`, it has already done the clean-up it
 # was asked for (perhaps keeping the data folder), so the hook stands back:
 # uninstall.OWN_UNINSTALL_ENV is set.

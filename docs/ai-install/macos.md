@@ -76,7 +76,7 @@ person that the menu bar item needs this tool's, and use
 - `brew test claude-api-cost` passes.
 - `launchctl print gui/$UID/local.claude-api-cost.refresh` shows the job loaded.
 - A refresh runs, and nothing failed. Run `claude-api-cost refresh --force --verbose`: it
-  prints `Report updated: ...`. Then `report.html` and `status/summary.json` exist in
+  prints `Report updated: ...`. Then `status/report.json` and `status/summary.json` exist in
   the data folder (`generated_at` in the latter is the time of that refresh, in Unix
   seconds), and there is no `last_error.txt`. The background job runs every minute, but
   only rewrites the report when something has changed or after 10 minutes, so don't
@@ -87,6 +87,7 @@ person that the menu bar item needs this tool's, and use
   another status line, tell the person: the menu bar item has no limit figures until
   `--replace-statusline` is used.
 - `claude-api-cost update --check` answers.
-- The person sees the menu bar item. `claude-api-cost open` shows the report.
+- The person sees the menu bar item. `claude-api-cost open` shows the report in the
+  app's own window.
 
 Then tell the person what INSTALL-WITH-AI.md asks you to.

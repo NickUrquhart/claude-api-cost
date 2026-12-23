@@ -128,6 +128,27 @@ pub fn icon_pixels(spec: &Icon, l: &Layout, text: &[u8]) -> Vec<u32> {
     out
 }
 
+/// Fill a box (x, y, width, height) with smooth rounded corners on an opaque 0xRRGGBB picture, clipped to
+/// it. `flat_base` keeps the bottom corners square.
+pub fn fill_box(out: &mut [u32], (w, h): (i32, i32), (x, y, bw, bh): (i32, i32, i32, i32), radius: i32, flat_base: bool, colour: u32) {
+    let r = radius.clamp(0, (bw / 2).min(if flat_base { bh } else { bh / 2 }).max(0));
+    // A flat base is a taller rounded box whose lower corners fall outside.
+    let round_h = if flat_base { bh + r } else { bh };
+    let ink = rgb(colour);
+    for py in y.max(0)..(y + bh).min(h) {
+        let corner_row = py < y + r || py >= y + round_h - r;
+        for px in x.max(0)..(x + bw).min(w) {
+            let Some(p) = out.get_mut((py * w + px) as usize) else { continue };
+            if corner_row && (px < x + r || px >= x + bw - r) {
+                let a = coverage(px - x, py - y, 0.0, 0.0, bw as f32, round_h as f32, r as f32, f32::MAX);
+                *p = bgra(lerp(rgb(*p), ink, a), 1.0, false) & 0xff_ffff;
+            } else {
+                *p = colour;
+            }
+        }
+    }
+}
+
 /// A filled circle for a menu line, premultiplied (what Windows menus expect).
 pub fn dot_pixels(colour: u32, size: i32) -> Vec<u32> {
     let s = size.clamp(8, 128);
@@ -758,6 +779,23 @@ mod tests {
                 assert_eq!(cov.len(), (size * size) as usize);
                 assert!(cov[(l.square * size) as usize..].iter().all(|&c| c == 0));
             }
+        }
+    }
+
+    #[test]
+    fn boxes_are_filled_rounded_and_clipped() {
+        let (w, h) = (20, 20);
+        let mut px = vec![0u32; 400];
+        let at = |px: &[u32], x: i32, y: i32| px[(y * w + x) as usize];
+        fill_box(&mut px, (w, h), (2, 2, 12, 12), 4, false, 0xff8040);
+        assert_eq!((at(&px, 8, 8), at(&px, 8, 2), at(&px, 2, 8)), (0xff8040, 0xff8040, 0xff8040));
+        assert!(at(&px, 2, 2) != 0xff8040 && at(&px, 13, 13) != 0xff8040 && at(&px, 1, 8) == 0 && at(&px, 14, 8) == 0);
+        let mut px = vec![0u32; 400];
+        fill_box(&mut px, (w, h), (2, 2, 12, 12), 4, true, 0xff8040);
+        assert!(at(&px, 2, 2) != 0xff8040 && at(&px, 2, 13) == 0xff8040 && at(&px, 13, 13) == 0xff8040);
+        // Partly or wholly outside the picture, empty, or with a silly radius: no panic.
+        for b in [(-5, -5, 12, 12), (15, 15, 50, 50), (100, 100, 5, 5), (3, 3, 0, 0), (3, 3, -2, -2), (3, 3, 1, 1)] {
+            fill_box(&mut px, (w, h), b, 99, false, 1);
         }
     }
 }

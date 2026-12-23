@@ -7,8 +7,9 @@ API rates).
 
 What you get:
 
-- **A live report** in your browser: this cycle's cost and projection, the comparison
-  with your plan, a daily chart, and tables per model and per project.
+- **A live report**, in the app's own window on macOS and Windows, and in your browser on
+  Linux: this cycle's cost and projection, the comparison with your plan, a daily chart, and
+  tables per model and per project.
 - **Your usage limits at a glance:** the 5-hour and weekly limits in the macOS menu bar
   or the Windows tray, coloured green, yellow, orange or red as you use them up. On Linux
   the status line shows them.
@@ -113,6 +114,7 @@ repo=https://github.com/NickUrquhart/claude-api-cost.git
 tag=$(git ls-remote --tags --refs --sort=-v:refname "$repo" 'v*' | head -1 | sed 's|.*refs/tags/||')
 d=$(mktemp -d) && git clone --quiet --depth 1 --branch "$tag" "$repo" "$d" && python3 -I "$d/packaging/linux/install.py"
 rm -rf "$d"
+export PATH="$HOME/.local/bin:$PATH"   # for this terminal, if the installer says it isn't on your PATH
 claude-api-cost init
 claude-api-cost start    # live report, Claude Code status line, background job (systemd user timer)
 claude-api-cost open     # or `claude-api-cost report` in the terminal
@@ -124,6 +126,10 @@ you're logged in; `loginctl enable-linger` keeps it running when you aren't. Wit
 systemd user services (for example WSL without systemd, or a container), `start` sets
 the status line and tells you the cron line to add. `stop` and `uninstall` tell you how to
 remove that line; they never edit your crontab.
+
+If `open` shows an error page or a permission error, your browser is probably a snap (the
+default Firefox on Ubuntu), which can't read hidden folders such as `~/.local`. Use
+`claude-api-cost report`, or a browser that isn't a snap.
 
 ### Anything else, or from a checkout
 
@@ -143,6 +149,7 @@ That gives you the report and the commands, but no background job. Run
 | `claude-api-cost start` | Starts the background job (refreshes the report every minute), the menu bar item or tray icon (also at login; not on Linux), and Claude Code's status line |
 | `claude-api-cost stop` | Turns all of that off again |
 | `claude-api-cost open` | Opens the live report |
+| `claude-api-cost doctor` | Checks that everything is set up and working; changes nothing |
 | `claude-api-cost update` | Installs a newer version (see [Updates](#updates)) |
 | `claude-api-cost uninstall` | Removes everything (see [Removing it](#removing-it)) |
 | `claude-api-cost check-sandbox` | Windows: proves the tray's sandbox works on this PC |
@@ -158,7 +165,7 @@ The menu on either system shows:
 - when the figures were last updated;
 - this cycle's cost at API prices, and how it compares with your plan (for example
   "2.1× your Claude Pro so far": the cost so far divided by the plan's price);
-- a link to the report;
+- *Open Report*;
 - warnings when the report has stopped updating or a new version is out.
 
 **Where the limit figures come from.** Claude Code passes them to its status line
@@ -174,11 +181,16 @@ request is involved. That also means:
   Code reply;
 - a limit that has reset drops off until Claude Code reports it again.
 
-**The report** is one file, `report.html` in the data folder. It covers the last
-`keep_cycles` billing cycles (default 2). An open tab reloads itself every minute. The
-background job rewrites the file when a Claude Code transcript changes, and at least
-every 10 minutes. Nothing accumulates: the only other file it leaves is
-`last_error.txt`, which holds the most recent failure and is deleted after the next
+**The report** covers the last `keep_cycles` billing cycles (default 2). On macOS and Windows
+the menu bar app or tray shows it in a window of its own (up to 12 cycles), drawn from
+`status/report.json`. Point at a day in the chart to see its figures; *Daily figures* lists
+them all (on Windows, the space bar opens it too). A screen reader can't read the Windows
+window; `claude-api-cost report` prints the same figures in a terminal. Without the app
+(Linux, `start --no-menubar`, or a data folder of your own choosing) it is a page,
+`report.html`, which opens in your browser and reloads itself every minute. There is only ever
+one of the two files. The background job rewrites it when a Claude Code transcript or a
+setting changes, and at least every 10 minutes. Nothing accumulates: the only other file it
+leaves is `last_error.txt`, which holds the most recent failure and is deleted after the next
 successful run.
 
 **The status line** looks like this (the model and context come from Claude Code; each
@@ -192,8 +204,11 @@ The last part is this cycle's cost so far at API prices, and that cost divided b
 price. It needs `subscription.usd_per_month` to be set; without it, only the cost shows.
 Colours follow the same bands as the menu bar item.
 
-**Is it working?** Start with `claude-api-cost report`: it should show this cycle's usage.
-Then check:
+**Is it working?** Run `claude-api-cost doctor`. It checks the settings, transcripts,
+background job, last refresh, report, prices, status line and limits, and says what to do
+about anything that is wrong. It only looks, and ends with exit code 1 if something needs
+attention. To check by hand, start with `claude-api-cost report`: it should show this cycle's
+usage. Then check:
 - **The job** is loaded:
   - macOS: `launchctl print gui/$UID/local.claude-api-cost.refresh`;
   - Windows: `schtasks /Query /TN "claude-api-cost refresh"`;
@@ -407,7 +422,7 @@ was expected, and unknown keys are kept.
   - `seats`: the number of seats to estimate with (the 20-seat minimum applies);
   - `usage_multiplier`: scales your usage, so `25` means "25 people using Claude like
     me".
-- `refresh_seconds`: how often an open report reloads itself, in seconds (1 or more). The
+- `refresh_seconds`: how often a report open in a browser reloads itself, in seconds (1 or more). The
   background job itself runs every minute whatever this says.
 
 ## Where things live
@@ -415,19 +430,25 @@ was expected, and unknown keys are kept.
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Program | `$(brew --prefix)/opt/claude-api-cost` | `~\scoop\apps\claude-api-cost` | `~/.local/lib/claude-api-cost`, command in `~/.local/bin` |
-| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray program) | `~/.local/share/claude-api-cost` |
+| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray and background job programs) | `~/.local/share/claude-api-cost` |
 | Background job | `~/Library/LaunchAgents/local.claude-api-cost.refresh.plist` | Task Scheduler: `claude-api-cost refresh` (every minute, no window) | `~/.config/systemd/user/claude-api-cost-refresh.{service,timer}` |
 | Menu bar item / tray icon at login | `~/Library/LaunchAgents/local.claude-api-cost.menubar.plist` | Settings › Apps › Startup: `claude-api-cost` | none |
 | Sandbox | `~/Library/Containers/local.claude-api-cost.menubar` | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` | none (no tray program) |
 | Status line | `statusLine` in Claude Code's `settings.json` | the same | the same |
 
-Inside the data folder, `status/` holds `limits.json` and `summary.json`, the only files
-the menu bar app and tray can read. While the database is open you may also see
+Inside the data folder, `status/` holds `limits.json`, `summary.json` and, where the
+app shows the report, `report.json`: the only files the menu bar app and tray can read. While the database is open you may also see
 `usage.sqlite-wal` and `usage.sqlite-shm` beside it.
 
 To use another data folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir` before the
-command. A folder that other users can write to is refused. On Windows, a folder not
-named `claude-api-cost` gets the report job but no tray icon, and `start` says so.
+command. A folder that other users can write to is refused. The background job uses the folder
+that `start` was run with. On macOS, any folder but the default gets the job but no menu bar
+app, because its sandbox can read only the default one. On Windows, a folder not named
+`claude-api-cost` gets the job but no tray icon. `start` says so in both cases.
+
+If you keep Claude Code's own folder somewhere else with `CLAUDE_CONFIG_DIR`, set it before
+running `claude-api-cost start`, which passes it on to the background job. Run `start` again if
+you change it.
 
 ## Privacy and security
 
@@ -453,21 +474,24 @@ named `claude-api-cost` gets the report job but no tray icon, and `start` says s
     receives the text.
 
   Nothing else is sent.
-- **The report is inert.** It runs no JavaScript and loads nothing from the network: a
-  Content-Security-Policy blocks both. Every name taken from your data is escaped.
+- **The report is inert.** The app's window is drawn natively on macOS and Windows, with no web view.
+  The HTML page runs no JavaScript and loads nothing from the network: a
+  Content-Security-Policy blocks both. Every name taken from your data is shown as plain text.
 - **The menu bar item can't go online.** It runs in Apple's App Sandbox without the
   network entitlement, with read-only access to the `status` folder inside the data folder
-  and nothing else. Your usage history, settings and report are out of its reach. It only
-  displays `limits.json` and `summary.json`. Check with
+  and nothing else. It displays the three files there: your limits, this cycle's summary, and the
+  report, which holds daily costs, models and project folder names, never conversations. Your
+  usage history and settings are out of its reach. Check with
   `codesign -d --entitlements - "$(brew --prefix)/opt/claude-api-cost/libexec/Claude API Cost.app"`.
 - **The Windows tray reads your data in a sandbox.** Windows won't let a sandboxed
   program show a tray icon, so the tray is two processes:
-  - The part that reads `limits.json` and `summary.json` runs in an AppContainer with no
+  - The part that reads the three files in `status` (your limits, this cycle's summary and the
+    report) runs in an AppContainer with no
     capabilities, inside a job that stops it starting programs. It can read only the
     `status` folder inside the data folder. It can't go online, read anything else, or
     change that folder.
   - It sends only the text to display to a small helper outside the sandbox. The helper
-    checks every line, then shows the icon and menu. It reads no files and has no network
+    checks every line, then shows the icon, menu and report window. It reads no data files and has no network
     code.
 
   `claude-api-cost check-sandbox` tries each of those forbidden actions from inside the

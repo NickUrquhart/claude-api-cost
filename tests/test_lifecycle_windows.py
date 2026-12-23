@@ -36,6 +36,7 @@ def recorder(monkeypatch, task_exists=True):
 
     monkeypatch.setattr(windows, "_run", fake)
     monkeypatch.setattr(windows, "task_exists", lambda: task_exists)
+    monkeypatch.setattr(windows, "_starts", lambda exe: True)
     return ran, xml
 
 
@@ -107,53 +108,82 @@ def test_scoops_messages_in_another_code_page_do_not_crash_uninstall(tmp_path, m
 
 # ------------------------------------------------------------------ 3. Scoop's Python goes first
 
-def test_the_task_runs_a_wrapper_that_needs_no_python(tmp_path, monkeypatch):
+def test_the_task_runs_a_program_that_needs_no_python(tmp_path, monkeypatch):
     _w, install, paths = _scoop(tmp_path)
-    ran, xml = recorder(monkeypatch)
+    _ran, xml = recorder(monkeypatch)
     ddir = tmp_path / "claude-api-cost"
     windows.start(install, ddir, menubar=False)
     root = ET.fromstring(xml[0].encode("utf-16"))
-    assert root.find(".//t:Exec/t:Command", NS).text.lower().endswith("wscript.exe")
-    assert root.find(".//t:Exec/t:Arguments", NS).text == f'//B //Nologo "{ddir / windows.WRAPPER}"'
-    vbs = (ddir / windows.WRAPPER).read_bytes()
-    assert vbs.startswith(b"\xff\xfe")  # UTF-16 with a BOM: Windows Script Host reads it whatever the path holds
-    text = vbs.decode("utf-16")
-    assert str(paths["pythonw"]) in text and str(ddir / windows.PY_MARKER) in text and str(ddir / windows.CLEANUP) in text
-    assert "\r\n" in text and all(line.count('"') % 2 == 0 for line in text.splitlines())
+    assert root.find(".//t:Exec/t:Command", NS).text == str(ddir / windows.JOB)
+    assert root.find(".//t:Exec/t:Arguments", NS).text == \
+        f'"{paths["pythonw"]}" {windows.GRACE_SECONDS} {windows.PENDING_SECONDS}'
     assert (ddir / windows.CLEANUP).read_bytes().startswith(b"\xef\xbb\xbf")  # PowerShell 5 needs the BOM for UTF-8
+    assert windows.JOB != windows.TRAY  # the clean-up stops the tray by name, and must not stop itself
 
 
-def test_without_the_script_host_the_task_runs_python_directly(tmp_path, monkeypatch):
+@pytest.mark.parametrize("why", ["refused", "missing"])
+def test_without_the_job_program_the_task_runs_python_directly(tmp_path, monkeypatch, why):
     _w, install, paths = _scoop(tmp_path)
-    ran, xml = recorder(monkeypatch)
-    monkeypatch.setattr(windows, "wsh_enabled", lambda: False)
+    _ran, xml = recorder(monkeypatch)
+    if why == "missing":
+        paths["job"].unlink()
+    else:
+        monkeypatch.setattr(windows, "_starts", lambda exe: False)
     ddir = tmp_path / "claude-api-cost"
     windows.start(install, ddir, menubar=False)
     root = ET.fromstring(xml[0].encode("utf-16"))
     assert root.find(".//t:Exec/t:Command", NS).text == str(paths["pythonw"])
-    assert not (ddir / windows.WRAPPER).exists() and not (ddir / windows.CLEANUP).exists()
+    assert not (ddir / windows.JOB).exists() and not (ddir / windows.CLEANUP).exists()
+    assert windows.sync(install, ddir) == [] and len(xml) == 1  # and upkeep leaves it so
 
 
-def test_the_script_host_switch_is_read_from_both_hives(monkeypatch):
-    FakeRegistry.store = {}
-    assert windows.wsh_enabled()
-    FakeRegistry.store = {r"Software\Microsoft\Windows Script Host\Settings": {"Enabled": 0}}
-    assert not windows.wsh_enabled()
-
-
-def test_a_job_from_before_the_wrapper_is_moved_over_after_an_update(tmp_path, monkeypatch):
-    _w, install, paths = _scoop(tmp_path)
-    ran, xml = recorder(monkeypatch)
+@pytest.mark.parametrize("vbs", [True, False])
+def test_an_older_job_is_moved_over_after_an_update(tmp_path, monkeypatch, vbs):
+    _w, install, _paths = _scoop(tmp_path)
+    _ran, xml = recorder(monkeypatch)
     ddir = tmp_path / "claude-api-cost"
     ddir.mkdir()
     (ddir / windows.LAUNCHER).write_text("old launcher")
-    updated = windows.sync(install, ddir)
-    assert windows.WRAPPER in updated and windows.CLEANUP in updated
-    assert "wscript.exe" in xml[0]  # the task was registered again, running the wrapper
-    ran.clear()
+    if vbs:
+        (ddir / windows.OLD_WRAPPER).write_text("old wrapper")
+    # A refusal from Task Scheduler leaves the old job as it was, to be tried again.
+    register = windows._register_task
+    monkeypatch.setattr(windows, "_register_task", lambda xml, ddir: (_ for _ in ()).throw(ValueError("refused")))
+    with pytest.raises(ValueError, match="refused"):
+        windows.sync(install, ddir)
+    assert (ddir / windows.OLD_WRAPPER).exists() == vbs and not (ddir / windows.JOB).exists()
+    monkeypatch.setattr(windows, "_register_task", register)
+    assert windows.JOB in windows.sync(install, ddir) and (ddir / windows.CLEANUP).exists()
+    assert windows.JOB in xml[0] and not (ddir / windows.OLD_WRAPPER).exists()
     xml.clear()
-    assert windows.sync(install, ddir) == []  # nothing more to do
-    assert not xml
+    assert windows.sync(install, ddir) == [] and not xml  # nothing more to do
+
+
+def test_a_new_job_program_that_does_not_start_is_not_put_in_place(tmp_path, monkeypatch):
+    _w, install, paths = _scoop(tmp_path)
+    recorder(monkeypatch)
+    ddir = tmp_path / "claude-api-cost"
+    windows.start(install, ddir, menubar=False)
+    paths["job"].write_bytes(b"new build")
+    monkeypatch.setattr(windows, "_starts", lambda exe: False)
+    assert windows.sync(install, ddir) == [] and (ddir / windows.JOB).read_bytes() == b"x"
+    monkeypatch.setattr(windows, "_starts", lambda exe: True)
+    assert windows.sync(install, ddir) == [windows.JOB] and (ddir / windows.JOB).read_bytes() == b"new build"
+
+
+def test_a_launcher_started_by_the_job_program_leaves_the_clean_up_to_a_second_run(tmp_path, monkeypatch):
+    ns, calls, ddir, _settings = _launcher(tmp_path, monkeypatch, grace=0)
+    ddir.mkdir()
+    (ddir / windows.JOB).write_text("x")
+    monkeypatch.setattr(sys, "argv", ["launcher.py", "--from-job"])
+    with pytest.raises(SystemExit) as exc:
+        ns["main"]()
+    rust = (Path(__file__).resolve().parents[1] / "tray" / "src" / "job" / "main.rs").read_text()
+    assert f"CLEAN_UP_DUE: i32 = {exc.value.code};" in rust and '"--from-job"' in rust and '"--clean-up"' in rust
+    assert ddir.exists() and calls == []
+    monkeypatch.setattr(sys, "argv", ["launcher.py", "--clean-up"])
+    ns["main"]()
+    assert not ddir.exists() and calls
 
 
 def _hook():
@@ -227,29 +257,6 @@ def test_ps_gives_back_any_path_unchanged(text):
         assert q not in windows._ps(text)[1:-1].replace(q + q, "")
 
 
-def vbs_value(expr: str) -> str:
-    """Evaluate what windows._vbs makes: string literals and ChrW(n), joined by &."""
-    out = []
-    for part in re.findall(r'"[^"]*"|ChrW\(\d+\)', expr):
-        out.append(part[1:-1] if part[0] == '"' else chr(int(part[5:-1])))
-    assert expr == " & ".join(re.findall(r'"[^"]*"|ChrW\(\d+\)', expr))  # nothing else in it
-    return "".join(out).encode("utf-16", "surrogatepass").decode("utf-16")
-
-
-@pytest.mark.parametrize("text", AWKWARD + ['a"b', "", "plain"])
-def test_vbs_builds_any_path_without_putting_a_quote_character_in_a_literal(text):
-    expr = windows._vbs(text)
-    assert vbs_value(expr) == text
-    for literal in re.findall(r'"([^"]*)"', expr):
-        assert all(0x20 <= ord(c) < 0x7F for c in literal)  # nothing in a literal VBScript could read as a quote
-
-
-def test_the_wrapper_has_its_paths_built_by_vbs_and_no_const_with_a_function():
-    src = windows.wrapper_source(Path("C:/Users/\u201cx\u201d/pythonw.exe"), Path("C:/d/launcher.py"), Path("C:/d"))
-    assert "ChrW(8220)" in src and "ChrW(8221)" in src
-    assert not re.search(r"^Const \w+ = .*ChrW", src, re.M)  # a Const can't call a function in VBScript
-
-
 def _parse_script(ps_exe, text, tmp_path):
     """The string constants PowerShell's own parser finds in `text`, and its parse errors. The text is
     only parsed (never run): Parser.ParseInput builds a syntax tree and executes nothing."""
@@ -290,8 +297,8 @@ def test_powershell_parses_the_generated_scripts_and_reads_the_values_back(tmp_p
     assert _parse_script(ps_exe, _hook(), tmp_path)["errors"] == []
 
 
-def test_the_wrapper_and_launcher_markers_are_data_files():
-    for name in (windows.WRAPPER, windows.CLEANUP, windows.PY_MARKER, windows.TRAY_LOCK, windows.MARKER, windows.LAUNCHER):
+def test_the_job_files_are_data_files():
+    for name in (windows.JOB, windows.OLD_WRAPPER, windows.CLEANUP, windows.PY_MARKER, windows.TRAY_LOCK, windows.MARKER, windows.LAUNCHER):
         assert uninstall._own(name) and name in config.DATA_FILES
 
 
@@ -319,7 +326,7 @@ def test_a_relative_data_folder_is_made_absolute_for_the_task(tmp_path, monkeypa
     ran, xml = recorder(monkeypatch)
     monkeypatch.chdir(tmp_path)
     windows.start(install, Path("rel") / "claude-api-cost", menubar=False)
-    assert str(tmp_path / "rel" / "claude-api-cost" / windows.WRAPPER) in xml[0]
+    assert str(tmp_path / "rel" / "claude-api-cost" / windows.JOB) in xml[0]
 
 
 # ------------------------------------------------------------------ 5. two copies of the tray at once

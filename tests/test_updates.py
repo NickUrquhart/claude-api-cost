@@ -10,6 +10,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import re
 import os
 import subprocess
 import sys
@@ -74,7 +75,8 @@ class Fake:
         self.calls, self.handlers = [], list(handlers)
         monkeypatch.setattr(updates, "_run", self)
 
-    def __call__(self, cmd, env=None, timeout=60, quiet=True, encoding="utf-8"):
+    def __call__(self, cmd, env=None, timeout=60, quiet=True, encoding="utf-8", umask=-1):
+        self.umasks = getattr(self, "umasks", []) + [umask]
         self.calls.append((list(cmd), env or {}))
         self.encodings = getattr(self, "encodings", []) + [encoding]
         for h in self.handlers:
@@ -277,7 +279,16 @@ def test_the_build_and_the_updater_share_one_template_and_the_bucket_matches_it(
     assert scoop_manifest.OWN_UNINSTALL_ENV == uninstall.OWN_UNINSTALL_ENV
     bucket = json.loads((REPO_ROOT / "bucket" / "claude-api-cost.json").read_text())
     rebuilt = scoop_manifest.manifest(bucket["version"], bucket["url"], bucket["hash"])
-    assert bucket == rebuilt   # a release's bucket file is exactly what the template makes
+    # A release's bucket file is what the template made (packaging/check-release.py compares it exactly at the
+    # release). Since then, only the list of this tool's own files may have grown.
+    def split(m):
+        script = m["uninstaller"]["script"]
+        own = [x for x in script if "$own = @(" in x]
+        assert len(own) == 1
+        names = set(re.findall(r"'([^']+)'", own[0]))
+        return {**m, "uninstaller": [x for x in script if x not in own]}, names
+    (was, had), (now, has) = split(bucket), split(rebuilt)
+    assert was == now and had <= has
 
 
 # ------------------------------------------------------------------ Windows: check, download, install
@@ -694,6 +705,8 @@ def test_brew_runs_without_any_prompt(tmp_path, monkeypatch):
     assert "SSH_ASKPASS" not in env and "GIT_ASKPASS" not in env
     assert env["HOMEBREW_NO_AUTO_UPDATE"] == "1" and env["HOMEBREW_NO_INSTALL_CLEANUP"] == "1"
     assert updates.INSTALL_TIMEOUT == 900
+    # Homebrew's files get the usual permissions, not this program's private ones.
+    assert [u for (c, _e), u in zip(fake.calls, fake.umasks) if "pull" in c or "upgrade" in c] == [0o022, 0o022]
 
 
 # ------------------------------------------------------------------ Linux: clone, check main, install
@@ -708,7 +721,7 @@ def _linux(tmp_path, source=SSH, commit=SHA):
     return {"program": program, "source": source, "python": python}
 
 
-def linux_world(monkeypatch, install, *, on_main=0, tag_sha=SHA, recorded=SHA, version="9.9.9", clone_rc=0,
+def linux_world(monkeypatch, install, *, on_main=0, tag_sha=SHA, head_sha=None, recorded=SHA, version="9.9.9", clone_rc=0,
                 installer_rc=0, hang=None):
     def handle(cmd, env):
         if "clone" in cmd:
@@ -720,7 +733,7 @@ def linux_world(monkeypatch, install, *, on_main=0, tag_sha=SHA, recorded=SHA, v
             (src / "packaging" / "linux").mkdir(parents=True)
             (src / "packaging" / "linux" / "install.py").write_text("")
         elif "rev-parse" in cmd:
-            return done(cmd, tag_sha + "\n")
+            return done(cmd, (head_sha if head_sha and cmd[-1].startswith("HEAD") else tag_sha) + "\n")
         elif "merge-base" in cmd:
             return done(cmd, rc=on_main)
         elif cmd[1:2] == ["-I"]:
@@ -756,6 +769,22 @@ def test_linux_update_refuses_a_tag_that_is_not_on_main(tmp_path, monkeypatch, l
     with pytest.raises(updates.UpdateFailed, match="couldn't check"):
         updates.update_linux(install, "9.9.9", quiet=True)
     assert leftovers() == []
+
+
+def test_linux_update_refuses_a_branch_named_like_the_tag(tmp_path, monkeypatch, leftovers):
+    """`git clone --branch v9.9.9` takes a branch of that name before the tag: its installer must not run."""
+    install = _linux(tmp_path)
+    fake = linux_world(monkeypatch, install, head_sha="b" * 40)
+    with pytest.raises(updates.UpdateFailed, match="isn't the tag"):
+        updates.update_linux(install, "9.9.9", quiet=True)
+    assert not [c for c, _e in fake.calls if c[1:2] == ["-I"]] and leftovers() == []
+
+
+def test_linux_update_works_when_the_recorded_python_is_gone(tmp_path, monkeypatch, leftovers):
+    install = {**_linux(tmp_path), "python": str(tmp_path / "old" / "python3")}
+    fake = linux_world(monkeypatch, install)
+    updates.update_linux(install, "9.9.9", quiet=True)
+    assert [c[0] for c, _e in fake.calls if c[1:2] == ["-I"]] == [sys.executable]
 
 
 def test_linux_update_from_a_folder_on_this_computer_has_no_main_to_check(tmp_path, monkeypatch, leftovers):

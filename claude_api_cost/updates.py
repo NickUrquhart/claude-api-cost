@@ -80,12 +80,13 @@ CONSOLE = "oem" if sys.platform == "win32" else "utf-8"
 
 
 def _run(cmd: list[str], env: dict | None = None, timeout: int = TIMEOUT, quiet: bool = True,
-         encoding: str = "utf-8"):
+         encoding: str = "utf-8", umask: int = -1):
     """Output is decoded leniently: on a localised Windows a byte the code page doesn't expect
-    must never turn an update into a crash (text=True would use the ANSI code page, strictly)."""
+    must never turn an update into a crash (text=True would use the ANSI code page, strictly).
+    This program's files are private (umask 077); `umask` gives a package manager the usual one instead."""
     kw = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # no console window
     return subprocess.run(cmd, env=env, timeout=timeout, encoding=encoding, errors="replace",
-                          stdin=subprocess.DEVNULL, capture_output=quiet, **kw)
+                          stdin=subprocess.DEVNULL, capture_output=quiet, umask=umask, **kw)
 
 
 def _last_line(r) -> str:
@@ -242,13 +243,14 @@ def update_homebrew(hb: dict, quiet: bool, version: str) -> None:
     if tap is None:
         raise UpdateFailed("the Homebrew tap wasn't found")
     prefix = Path(hb["prefix"])
-    r = _run([_git(), "-C", str(tap), "pull", "--ff-only", "-q"], env=git_env(prefix), quiet=quiet)
+    r = _run([_git(), "-C", str(tap), "pull", "--ff-only", "-q"], env=git_env(prefix), quiet=quiet,
+             umask=0o022)
     if r.returncode != 0:
         raise UpdateFailed(f"git pull of the tap: {_last_line(r)}")
     verify_formula(tap, version, git_env(prefix))
     env = brew_env(prefix)
     brew = str(prefix / "bin" / "brew")
-    r = _run([brew, "upgrade", "--formula", FORMULA], env=env, timeout=INSTALL_TIMEOUT, quiet=quiet)
+    r = _run([brew, "upgrade", "--formula", FORMULA], env=env, timeout=INSTALL_TIMEOUT, quiet=quiet, umask=0o022)
     if r.returncode != 0:
         raise UpdateFailed(f"brew upgrade: {_last_line(r)}")
     _run([brew, "cleanup", FORMULA], env=env, timeout=INSTALL_TIMEOUT, quiet=True)  # its old version only
@@ -662,6 +664,10 @@ def clone_release(src: Path, source: str, version: str) -> str:
         raise UpdateFailed(f"release {version} has no tag commit: {_last_line(r)}")
     if not source.startswith("/"):
         verify_release(git, commit, f"release v{version}")
+    # `clone --branch` prefers a branch to a tag of the same name: what was checked must be what runs.
+    r = git("rev-parse", "--verify", "HEAD^{commit}")
+    if r.returncode != 0 or (r.stdout or "").strip() != commit:
+        raise UpdateFailed(f"the copy fetched isn't the tag v{version}; not installing it")
     return commit
 
 
@@ -690,7 +696,9 @@ def update_linux(install: dict, version: str, quiet: bool) -> None:
         installer = src / "packaging" / "linux" / "install.py"
         if not installer.is_file():
             raise UpdateFailed(f"release {version} has no Linux installer")
-        r = _run([install["python"], "-I", str(installer), "--source", install["source"]],
+        # The recorded Python can be gone after a Python upgrade; the one running this works.
+        python = install["python"] if os.access(install["python"], os.X_OK) else sys.executable
+        r = _run([python, "-I", str(installer), "--source", install["source"]],
                  timeout=INSTALL_TIMEOUT, quiet=quiet)
         if r.returncode != 0:
             raise UpdateFailed(f"installer: {_last_line(r)}")

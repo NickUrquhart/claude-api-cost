@@ -352,6 +352,9 @@ fn line(text: String, band: Option<Band>, primary: bool, separator_before: bool)
     Line { text, band, primary, separator_before }
 }
 
+/// How the line that says the figures are old begins.
+pub const STALE: &str = "Not updated";
+
 /// The menu's information lines (the menu adds "Open Report" and "Quit" after them).
 pub fn menu(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> Vec<Line> {
     let mut out = Vec::new();
@@ -380,7 +383,7 @@ pub fn menu(s: &State, now: Local, local: &dyn Fn(i64) -> Local) -> Vec<Line> {
         }
     }
     if let Some(g) = s.stale_since {
-        out.push(line(format!("Not updated since {}. Run: claude-api-cost start", updated_text(local(g), now)),
+        out.push(line(format!("{STALE} since {}. Run: claude-api-cost start", updated_text(local(g), now)),
                       None, true, true));
     }
     if let Some(u) = &s.update {

@@ -307,6 +307,48 @@
       "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
       "effective_from": "1970-01-01T00:00:00.000Z",
       "note": "seeded 2026-11-27 from official pricing page"
+    },
+    {
+      "input": 4.0,
+      "cache_write_5m": 5.0,
+      "cache_write_1h": 8.0,
+      "cache_read": 0.2,
+      "output": 20.0,
+      "model": "claude-opus-5-6",
+      "tier_min_prompt_tokens": 0,
+      "fast_input": 8.0,
+      "fast_output": 40.0,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+      "effective_from": "1970-01-01T00:00:00.000Z",
+      "note": "first seen 2026-12-23T13:43:12.002Z"
+    },
+    {
+      "input": 5.0,
+      "cache_write_5m": 6.25,
+      "cache_write_1h": 10.0,
+      "cache_read": 0.5,
+      "output": 25.0,
+      "model": "claude-opus-4-8",
+      "tier_min_prompt_tokens": 0,
+      "fast_input": null,
+      "fast_output": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+      "effective_from": "2026-12-23T13:43:12.002Z",
+      "note": "change detected at this time; edit effective_from if Anthropic announced another date"
+    },
+    {
+      "input": 2.0,
+      "cache_write_5m": 2.5,
+      "cache_write_1h": 4.0,
+      "cache_read": 0.1,
+      "output": 10.0,
+      "model": "claude-sonnet-5-6",
+      "tier_min_prompt_tokens": 0,
+      "fast_input": null,
+      "fast_output": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing.md",
+      "effective_from": "1970-01-01T00:00:00.000Z",
+      "note": "first seen 2026-12-23T13:43:12.002Z"
     }
   ],
   "other_prices": [
@@ -335,5 +377,5 @@
       "effective_from": "1970-01-01T00:00:00.000Z"
     }
   ],
-  "seeded_from": "Official pages fetched 2026-11-27: https://platform.claude.com/docs/en/about-claude/pricing.md and https://claude.com/pricing"
+  "seeded_from": "Official pages fetched 2026-11-27 and 2026-12-23: https://platform.claude.com/docs/en/about-claude/pricing.md and https://claude.com/pricing"
 }

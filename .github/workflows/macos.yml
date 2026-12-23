@@ -16,9 +16,9 @@ concurrency:
 
 jobs:
   mac:
-    # One lean job (macOS minutes cost 10x). Nothing here installs or loads a job: the Python
-    # tests that touch launchd and osascript run against a temporary HOME (the test fixture
-    # isolates them), and the app is built into a temporary folder.
+    # One lean job (macOS minutes cost 10x). The Python tests that touch launchd and osascript run
+    # against a temporary HOME (the test fixture isolates them), and the app is built into a temporary
+    # folder. Only the `open` step loads a real launchd job, on the runner, and `stop` removes it.
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -35,6 +35,12 @@ jobs:
           python -m pip install --quiet pytest
           python -m pytest -q tests
 
+      - name: The report window reads and draws what Python writes
+        run: |
+          swiftc -warnings-as-errors -target "$(uname -m)-apple-macos13.0" -o "$RUNNER_TEMP/report-test" \
+            menubar/Report.swift tests/swift/main.swift
+          "$RUNNER_TEMP/report-test" tests/data/report.json
+
       - name: Menu bar app builds, and its plists and signature are valid
         run: |
           # The same commands as Formula/claude-api-cost.rb, into a temporary folder.
@@ -42,10 +48,10 @@ jobs:
           app="$RUNNER_TEMP/Claude API Cost.app"
           mkdir -p "$app/Contents/MacOS"
           swiftc -O -target "$(uname -m)-apple-macos13.0" \
-            -o "$app/Contents/MacOS/claude-api-cost-menubar" menubar/main.swift
+            -o "$app/Contents/MacOS/claude-api-cost-menubar" menubar/*.swift
           sed 's/VERSION/0.0.0/' menubar/Info.plist > "$app/Contents/Info.plist"
           codesign --force --sign - --options runtime --entitlements menubar/entitlements.plist "$app"
-          codesign --verify --strict "$app"
+          codesign --verify --strict --deep "$app"
           # Check the signed entitlements exactly, values included: App Sandbox on and nothing granted
           # but read-only access to the status subfolder of the data folder (no network, no wider path, nothing added later).
           codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/signed-entitlements.plist"
@@ -61,6 +67,63 @@ jobs:
                   got = plistlib.load(f)
               if got != expected:
                   sys.exit(f"unexpected entitlements in the {what}: {got}")
+          PY
+
+      - name: "`open` shows the report in the one app launchd runs, and `stop` stops it"
+        run: |
+          cat > "$RUNNER_TEMP/windows.swift" <<'SWIFT'
+          // How many ordinary windows a process has on screen; with "quit", asks it to quit, as its menu does.
+          import AppKit
+          let pid = Int32(CommandLine.arguments[1])!
+          if CommandLine.arguments.count > 2 {
+              exit(NSRunningApplication(processIdentifier: pid)?.terminate() == true ? 0 : 1)
+          }
+          let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+          print(all.filter { $0[kCGWindowOwnerPID as String] as? Int == Int(pid) && $0[kCGWindowLayer as String] as? Int == 0 }.count)
+          SWIFT
+          swiftc -o "$RUNNER_TEMP/windows" "$RUNNER_TEMP/windows.swift"
+          status="$HOME/Library/Application Support/claude-api-cost/status"
+          mkdir -p "$status" && cp tests/data/report.json "$status/"
+          python - "$RUNNER_TEMP" <<'PY'
+          import subprocess, sys, time
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from claude_api_cost import background as b, live
+          tmp = Path(sys.argv[1])
+          exe = tmp / b.APP_NAME / "Contents/MacOS" / b.EXECUTABLE
+          b.program_paths = lambda prefix: (Path("/usr/bin/true"), exe)
+          data = Path.home() / "Library/Application Support/claude-api-cost"
+          job = b.jobs(None, data)[b.MENUBAR_LABEL]
+          b._install(b.MENUBAR_LABEL, job)
+
+          def pids():
+              return subprocess.run(["pgrep", "-f", f"^{exe}"], capture_output=True, text=True).stdout.split()
+
+          def shown(want, what):
+              for _ in range(30):
+                  got = pids()
+                  windows = [int(subprocess.run([tmp / "windows", p], capture_output=True, text=True).stdout or 0) for p in got]
+                  if windows == want:
+                      print("ok:", what); return got
+                  time.sleep(1)
+              sys.exit(f"{what}: processes {got}, windows {windows}, wanted {want}")
+
+          app = shown([0], "launchd starts the app, with no window")
+          for _ in range(20):  # until macOS lists it as an app that can be asked
+              if subprocess.run([tmp / "windows", *app, "quit"]).returncode == 0:
+                  break
+              time.sleep(1)
+          shown([], "gone after Quit")
+          time.sleep(12)  # launchd waits 10 seconds before it starts a job again
+          shown([], "and launchd leaves it closed")
+          assert live.open_in_app(data)
+          first = shown([1], "one app, with the report window")
+          assert "state = running" in b._launchctl("print", f"{b._domain()}/{b.MENUBAR_LABEL}").stdout
+          assert live.open_in_app(data)
+          time.sleep(3)
+          assert shown([1], "still one app and one window") == first
+          print(b.stop(data))
+          shown([], "gone after stop")
           PY
 
       - name: Formula syntax

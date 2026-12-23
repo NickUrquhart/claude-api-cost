@@ -37,7 +37,7 @@ class ClaudeApiCost < Formula
     app = libexec/"Claude API Cost.app"
     (app/"Contents/MacOS").mkpath
     system "swiftc", "-O", "-target", "#{Hardware::CPU.arch}-apple-macos13.0",
-           "-o", app/"Contents/MacOS/claude-api-cost-menubar", "menubar/main.swift"
+           "-o", app/"Contents/MacOS/claude-api-cost-menubar", *Dir["menubar/*.swift"].sort
     (app/"Contents/Info.plist").write File.read("menubar/Info.plist").gsub("VERSION", version.to_s)
     system "codesign", "--force", "--sign", "-", "--options", "runtime",
            "--entitlements", "menubar/entitlements.plist", app

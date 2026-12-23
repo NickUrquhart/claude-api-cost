@@ -2,9 +2,10 @@
 
 `claude-api-cost start` sets up, for you only and without administrator rights:
 
-  Task Scheduler task "claude-api-cost refresh"  runs launcher.vbs (in the data folder) every
-                                                  minute with no window; that runs launcher.py
-                                                  with Scoop's Python, which runs `refresh`
+  Task Scheduler task "claude-api-cost refresh"  runs claude-api-cost-job.exe (in the data
+                                                  folder; tray/src/job) every minute with no
+                                                  window; that runs launcher.py with Scoop's
+                                                  Python, which runs `refresh`
   sign-in entry "claude-api-cost" (HKCU Run)      starts the tray icon when you sign in
   Claude Code settings.json                       statusLine = claude-api-cost statusline
   the tray's sandbox profile                      made by the tray itself on its first start
@@ -21,9 +22,11 @@ but this tool's files), then the task. `scoop update` is far quicker than the wa
 Scoop's folder for the program still holds a version (an update running, or one that was
 interrupted and left no `current` link) the program counts as present for a week.
 
-Scoop's Python can go first (`scoop uninstall python`, or Scoop's folder deleted). launcher.vbs, the
+Scoop's Python can go first (`scoop uninstall python`, or Scoop's folder deleted). The job program, the
 task's action, then notices that Python is gone and, after the same wait, runs cleanup.ps1
 (PowerShell only) to remove the same things. The Scoop uninstall hook runs the same PowerShell.
+Up to 0.9.0 a VBScript, launcher.vbs, did this; Microsoft is removing VBScript from Windows. If this
+PC doesn't allow the job program to run, the task runs Scoop's Python directly instead.
 """
 
 from __future__ import annotations
@@ -49,7 +52,8 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 TRAY = "claude-api-cost-tray.exe"
 LAUNCHER = "launcher.py"
-WRAPPER = "launcher.vbs"  # what the task runs: starts Python if it is there, else cleans up
+JOB = "claude-api-cost-job.exe"  # what the task runs: starts Python if it is there, else cleans up
+OLD_WRAPPER = "launcher.vbs"  # did that in versions up to 0.9.0
 CLEANUP = "cleanup.ps1"  # the clean-up without Python (also the Scoop uninstall hook's text)
 MARKER = "program-missing-since"
 PY_MARKER = "python-missing-since"  # empty; its age is how long Python has been missing
@@ -133,7 +137,7 @@ def program_paths(install: dict) -> dict[str, Path]:
     root = Path(install["root"])
     app, py = root / "apps" / config.APP / "current", root / "apps" / "python" / "current"
     return {"python": py / "python.exe", "pythonw": py / "pythonw.exe", "run": app / "run.py",
-            "tray": app / "tray" / arch() / TRAY, "scoop": root / "shims" / "scoop.cmd"}
+            "tray": app / "tray" / arch() / TRAY, "job": app / "tray" / arch() / JOB, "scoop": root / "shims" / "scoop.cmd"}
 
 
 def sandbox_profile_dir() -> Path:
@@ -169,6 +173,7 @@ _LAUNCHER = r'''# claude-api-cost background job (Windows). Written by `claude-a
 # `current` link again) the program is not "removed": the wait is {pending} seconds instead.
 import json, os, re, shutil, subprocess, sys, time
 
+ENV = {env!r}
 RUN = {run!r}
 DATA = {data!r}
 SETTINGS = {settings!r}
@@ -183,6 +188,8 @@ OWN = {own!r}
 SAVED = {saved!r}
 SYSTEM32 = os.path.join(os.environ.get('SystemRoot') or 'C:\\Windows', 'System32')
 NO_WINDOW = 0x08000000
+USER = os.environ.get('USERNAME')
+MINE = ['/FI', 'USERNAME eq ' + USER] if USER else []  # never another user's tray
 
 {settings_code}
 
@@ -232,7 +239,7 @@ def clean_up():
                 winreg.DeleteValue(k, RUN_VALUE)
         except OSError:
             pass
-    system('taskkill.exe', '/F', '/T', '/IM', TRAY)
+    system('taskkill.exe', '/F', '/T', *MINE, '/IM', TRAY)
     time.sleep(2)
     remove_profile()
     try:
@@ -244,7 +251,7 @@ def clean_up():
             shutil.rmtree(DATA, ignore_errors=True)
             if not os.path.exists(DATA):
                 break
-            system('taskkill.exe', '/F', '/T', '/IM', TRAY)
+            system('taskkill.exe', '/F', '/T', *MINE, '/IM', TRAY)
             time.sleep(1)
     else:
         try:
@@ -255,6 +262,10 @@ def clean_up():
 
 
 def main():
+    """With --from-job (the job program started this and waits for it) a clean-up is left to a second
+    run, with --clean-up, that it starts and doesn't wait for: Windows can't delete a running program."""
+    args = sys.argv[1:]
+    os.environ.update(ENV)
     # Never work from inside the data folder: Windows can't delete a folder a program is in.
     try:
         os.chdir(os.path.expanduser('~'))
@@ -282,6 +293,8 @@ def main():
         except OSError:
             pass
     if now - since >= (max(GRACE, PENDING) if update_pending() else GRACE):
+        if '--from-job' in args:
+            sys.exit(75)  # CLEAN_UP_DUE in tray/src/job/main.rs
         clean_up()
 
 
@@ -294,15 +307,15 @@ def launcher_source(run: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
     return _LAUNCHER.format(run=str(run), data=str(ddir), settings=str(background.settings_path()), task=TASK,
                             run_value=RUN_VALUE, run_keys=(RUN_KEY, APPROVED_KEY), tray=TRAY, sandbox=SANDBOX,
                             grace=int(grace), pending=max(int(grace), PENDING_SECONDS), own=sorted(config.DATA_FILES), saved=config.SAVED_STATUSLINE,
-                            settings_code=background.settings_code())
+                            settings_code=background.settings_code(), env=background.job_env())
 
 
-def task_xml(pythonw: Path, launcher: Path, workdir: Path, wrapper: Path | None = None) -> str:
+def task_xml(pythonw: Path, launcher: Path, workdir: Path, job: Path | None = None) -> str:
     """The task's definition. `workdir` must not be the data folder (it couldn't be deleted).
-    With `wrapper` (launcher.vbs) the task runs that with the Windows Script Host, with no window;
-    without it, Scoop's pythonw runs `launcher` directly."""
+    With `job` the task runs that program (tray/src/job), which starts Python with no window and cleans
+    up if Python is gone; without it, Scoop's pythonw runs `launcher` directly."""
     q = lambda p: escape(str(p))  # noqa: E731
-    command, arguments = (system32() / "wscript.exe", f'//B //Nologo "{q(wrapper)}"') if wrapper \
+    command, arguments = (job, f'"{q(pythonw)}" {GRACE_SECONDS} {PENDING_SECONDS}') if job \
         else (pythonw, f'-I "{q(launcher)}"')
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -353,68 +366,6 @@ def task_xml(pythonw: Path, launcher: Path, workdir: Path, wrapper: Path | None 
   </Actions>
 </Task>
 """
-
-
-# What the task runs. Task Scheduler would otherwise start Scoop's pythonw directly, and with
-# Scoop's Python gone (`scoop uninstall python`, Scoop's folder deleted) that fails every minute
-# forever. A .vbs run by wscript.exe (//B: no prompts, and no window, unlike cmd or PowerShell,
-# which flash one) can look first. While Python is there it just runs launcher.py and passes on
-# its exit code.
-_WRAPPER = r"""' claude-api-cost background job (Windows). Written by `claude-api-cost start`; Task Scheduler runs
-' it every minute. While Scoop's Python is there it runs launcher.py. If Python has been missing for
-' {grace} seconds (`scoop uninstall python`, Scoop's folder deleted) it runs cleanup.ps1, which removes
-' everything claude-api-cost set up (and this job) with PowerShell alone.
-Option Explicit
-Const GRACE = {grace}
-Dim PYTHONW, LAUNCHER, MARKER, CLEANUP, sh, fso, Q
-PYTHONW = {pythonw}
-LAUNCHER = {launcher}
-MARKER = {marker}
-CLEANUP = {cleanup}
-Q = Chr(34)
-Set sh = CreateObject("WScript.Shell")
-Set fso = CreateObject("Scripting.FileSystemObject")
-If fso.FileExists(PYTHONW) Then
-    On Error Resume Next
-    If fso.FileExists(MARKER) Then fso.DeleteFile MARKER, True
-    On Error GoTo 0
-    WScript.Quit sh.Run(Q & PYTHONW & Q & " -I " & Q & LAUNCHER & Q, 0, True)
-End If
-On Error Resume Next
-If Not fso.FileExists(MARKER) Then
-    fso.CreateTextFile(MARKER, True).Close
-ElseIf DateDiff("s", fso.GetFile(MARKER).DateLastModified, Now) >= GRACE Then
-    sh.Run Q & sh.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe" & Q & _
-        " -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " & Q & CLEANUP & Q, 0, False
-End If
-"""
-
-
-def _vbs(text: str) -> str:
-    """A VBScript expression whose value is `text`. A path can't be written into a string literal
-    safely: VBScript ends one at U+201C and U+201D as well as at ", and there may be other quirks
-    like it. So only plain printable ASCII (but never ") goes into a literal; every other character
-    is built with ChrW, one UTF-16 unit at a time, which doesn't depend on the file's encoding either."""
-    parts: list[str] = []
-    literal = ""
-    data = text.encode("utf-16-le", errors="surrogatepass")
-    for i in range(0, len(data), 2):
-        unit = int.from_bytes(data[i:i + 2], "little")
-        if 0x20 <= unit < 0x7F and unit != 0x22:
-            literal += chr(unit)
-            continue
-        if literal:
-            parts.append(f'"{literal}"')
-            literal = ""
-        parts.append(f"ChrW({unit})")
-    if literal or not parts:
-        parts.append(f'"{literal}"')
-    return " & ".join(parts)
-
-
-def wrapper_source(pythonw: Path, launcher: Path, ddir: Path, grace: int = GRACE_SECONDS) -> str:
-    return _WRAPPER.format(pythonw=_vbs(str(pythonw)), launcher=_vbs(str(launcher)), marker=_vbs(str(ddir / PY_MARKER)),
-                           cleanup=_vbs(str(ddir / CLEANUP)), grace=int(grace))
 
 
 # PowerShell ends a single-quoted string at any of these, not just at ': U+2018, U+2019, U+201A and
@@ -474,7 +425,7 @@ def cleanup_script() -> str:
     """cleanup.ps1. It lives in the data folder, so the folder is its own ($PSScriptRoot) and no
     path is written into it: there is then nothing in it to quote wrongly."""
     return "\n".join(["# claude-api-cost: remove everything it set up, with PowerShell alone (no Python needed).",
-                      "# Written by `claude-api-cost start`; launcher.vbs runs it if Scoop's Python has gone.",
+                      "# Written by `claude-api-cost start`; the job program runs it if Scoop's Python has gone.",
                       "# It cleans up the folder it is in (the data folder).",
                       "$data = $PSScriptRoot",
                       "if (-not $data) { exit 1 }",
@@ -507,7 +458,7 @@ def uninstaller_script() -> list[str]:
 def _write(path: Path, text: str, encoding: str = "utf-8") -> bool:
     """Write the file if its content differs. Returns whether it changed. `encoding` other than
     UTF-8 is for the two scripts Windows' own interpreters read (a BOM tells them which)."""
-    from .dashboard import replace, write_atomic
+    from .files import replace, write_atomic
     if encoding == "utf-8":
         try:
             if path.read_text(encoding="utf-8") == text:
@@ -528,34 +479,44 @@ def _write(path: Path, text: str, encoding: str = "utf-8") -> bool:
     return True
 
 
-def wsh_enabled() -> bool:
-    """False if the Windows Script Host has been switched off (a policy some workplaces set): the
-    task then runs Python directly and has no Python-free clean-up of its own."""
-    w = _registry()
-    for root in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
-        try:
-            with w.OpenKey(getattr(w, root), r"Software\Microsoft\Windows Script Host\Settings") as k:
-                if int(w.QueryValueEx(k, "Enabled")[0]) == 0:
-                    return False
-        except (OSError, AttributeError, ValueError, TypeError):
-            pass
-    return True
+def _starts(exe: Path) -> bool:
+    """Whether this PC runs the job program (a policy or a virus scanner may refuse it)."""
+    try:
+        return subprocess.run([str(exe), "--version"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                              creationflags=NO_WINDOW).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def write_job_files(paths: dict[str, Path], ddir: Path) -> tuple[bool, list[str]]:
-    """The launcher and, if the Script Host is on, its wrapper and the Python-free clean-up.
-    Returns whether the task should run the wrapper, and the names of the files that changed."""
+    """The launcher and, if this PC runs it, the job program that starts it, with the Python-free
+    clean-up. Returns whether the task should run the job program, and the names of the files that
+    changed. A job program already in use is kept if the new one doesn't start."""
+    src, dst = paths["job"], ddir / JOB
+    changed = []
+    if src.is_file() and not (dst.is_file() and _sha256(src) == _sha256(dst)) and _starts(src) \
+            and sync_program(src, ddir, JOB):
+        changed.append(JOB)
+    has_job = dst.is_file()
     files = [(LAUNCHER, launcher_source(paths["run"], ddir), "utf-8")]
-    wrapped = wsh_enabled()
-    if wrapped:
-        files += [(WRAPPER, wrapper_source(paths["pythonw"], ddir / LAUNCHER, ddir), "utf-16"),
-                  (CLEANUP, cleanup_script(), "utf-8-sig")]
-    return wrapped, [name for name, text, enc in files if _write(ddir / name, text, enc)]
+    if has_job:
+        files.append((CLEANUP, cleanup_script(), "utf-8-sig"))
+    return has_job, [name for name, text, enc in files if _write(ddir / name, text, enc)] + changed
 
 
-def register_job(paths: dict[str, Path], ddir: Path) -> None:
-    wrapped, _changed = write_job_files(paths, ddir)
-    _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home(), ddir / WRAPPER if wrapped else None), ddir)
+def register_job(paths: dict[str, Path], ddir: Path) -> list[str]:
+    """Write the job's files and have Task Scheduler run them. Returns the names of the files that changed."""
+    had_job = (ddir / JOB).exists()
+    has_job, changed = write_job_files(paths, ddir)
+    try:
+        _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home(), ddir / JOB if has_job else None), ddir)
+    except Exception:
+        if not had_job:  # the old task stays: sync sees by this that it still has to be replaced
+            (ddir / JOB).unlink(missing_ok=True)
+        raise
+    with contextlib.suppress(OSError):
+        (ddir / OLD_WRAPPER).unlink(missing_ok=True)
+    return changed
 
 
 def _register_task(xml: str, ddir: Path) -> None:
@@ -608,15 +569,21 @@ def _remove_run_entry() -> bool:
     return found
 
 
+def _mine() -> list[str]:
+    """Only this user's processes: an administrator can see, and stop, other people's trays too."""
+    user = os.environ.get("USERNAME")
+    return ["/FI", f"USERNAME eq {user}"] if user else []
+
+
 def tray_running() -> bool:
-    r = _run("tasklist.exe", "/FI", f"IMAGENAME eq {TRAY}", "/FO", "CSV", "/NH")
+    r = _run("tasklist.exe", *_mine(), "/FI", f"IMAGENAME eq {TRAY}", "/FO", "CSV", "/NH")
     return TRAY.lower() in r.stdout.lower()
 
 
 def _stop_tray() -> bool:
     running = tray_running()
     if running:
-        _run("taskkill.exe", "/F", "/T", "/IM", TRAY)
+        _run("taskkill.exe", "/F", "/T", *_mine(), "/IM", TRAY)
         for _ in range(20):
             if not tray_running():
                 break
@@ -633,6 +600,21 @@ def _start_tray(exe: Path, ddir: Path) -> None:
             return
         except OSError:
             continue
+
+
+def open_report(ddir: Path) -> bool:
+    """Have the tray show its report window: it passes this on to the one running and ends, or else stays as the tray."""
+    for flags in (DETACHED | BREAKAWAY, DETACHED):
+        try:
+            p = subprocess.Popen([str(ddir / TRAY), "--report"], cwd=str(ddir), creationflags=flags, close_fds=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            continue
+        try:
+            return p.wait(timeout=5) == 0
+        except subprocess.TimeoutExpired:
+            return True  # it is the tray now
+    return False
 
 
 def _sha256(p: Path) -> str:
@@ -676,7 +658,7 @@ def _remove_old_tray_files(ddir: Path) -> None:
     """Earlier builds (moved aside; Windows refuses while one still runs) and copies left half
     written by a run that died. Never a fresh one: with the lock held there is none of ours, but
     a copy made by an older version of this program, which had no lock, may be in progress."""
-    for old in ddir.glob(f".{TRAY}.*.tmp"):
+    for old in [*ddir.glob(f".{TRAY}.*.tmp"), *ddir.glob(f".{JOB}.*.tmp")]:
         try:
             if old.stat().st_mtime > time.time() - STALE_TEMP_SECONDS and not _is_aside(old):
                 continue
@@ -691,16 +673,21 @@ def _is_aside(path: Path) -> bool:
 
 
 def sync_tray(src: Path, ddir: Path) -> bool:
-    """Copy the tray program into the data folder if it isn't the same build. A running tray is
-    moved aside (Windows allows renaming a running program) and restarts itself on the new one."""
-    dst = ddir / TRAY
+    """A running tray restarts itself on the new build."""
+    return sync_program(src, ddir, TRAY)
+
+
+def sync_program(src: Path, ddir: Path, name: str) -> bool:
+    """Copy the tray or job program into the data folder if it isn't the same build. A running one is
+    moved aside (Windows allows renaming a running program)."""
+    dst = ddir / name
     changed = False
     with _tray_lock(ddir):
         if src.is_file() and not (dst.is_file() and _sha256(src) == _sha256(dst)):
-            tmp = ddir / f".{TRAY}.{os.getpid()}.tmp"
+            tmp = ddir / f".{name}.{os.getpid()}.tmp"
             shutil.copyfile(src, tmp)
             if dst.exists():
-                os.replace(dst, ddir / f".{TRAY}.{time.time_ns()}.tmp")
+                os.replace(dst, ddir / f".{name}.{time.time_ns()}.tmp")
             os.replace(tmp, dst)
             changed = True
         _remove_old_tray_files(ddir)
@@ -801,14 +788,11 @@ def sync(install: dict | None, ddir: Path) -> list[str]:
     paths = program_paths(install)
     updated = []
     if (ddir / LAUNCHER).exists():
-        had_wrapper = (ddir / WRAPPER).exists()
-        wrapped, changed = write_job_files(paths, ddir)
-        if wrapped != had_wrapper or WRAPPER in changed:  # a job from before the wrapper, or its text changed
-            _register_task(task_xml(paths["pythonw"], ddir / LAUNCHER, Path.home(), ddir / WRAPPER if wrapped else None), ddir)
-            if not wrapped:  # the Script Host was switched off: the task no longer uses these
-                for name in (WRAPPER, CLEANUP):
-                    (ddir / name).unlink(missing_ok=True)
-        updated += changed
+        with background.with_job_env(background.launcher_env(ddir / LAUNCHER)):
+            if (ddir / OLD_WRAPPER).exists() or not (ddir / JOB).exists() and paths["job"].is_file() and _starts(paths["job"]):
+                updated += register_job(paths, ddir)  # a job from version 0.9.0 or earlier, or one that ran Python directly
+            else:
+                updated += write_job_files(paths, ddir)[1]
     if run_entry() is not None and tray_can_run_in(ddir) and sync_tray(paths["tray"], ddir):
         updated.append(TRAY)
     return updated

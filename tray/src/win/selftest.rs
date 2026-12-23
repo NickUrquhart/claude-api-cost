@@ -45,7 +45,7 @@ pub fn child(pipe: HANDLE, dir: &Path) -> i32 {
     let status = sandbox::status_dir(dir);
     check("can read its status folder",
           std::fs::read(status.join(PROBE)).map(|_| "yes".to_string()).map_err(|e| e.to_string()));
-    // Everything else in the data folder (usage history, settings, report) is out of reach. The
+    // Everything else in the data folder (usage history, settings) is out of reach. The
     // probe file the helper put there is a stand-in for them, and must exist for "not found" to
     // mean anything, so it is read, not just listed.
     check("cannot read the rest of the data folder", denied(std::fs::read(dir.join(PROBE))));
