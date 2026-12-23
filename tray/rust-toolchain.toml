@@ -3,7 +3,7 @@
 # (rustup reads this file for anything run inside tray/). Raise it deliberately, in a commit of
 # its own; the matching Cargo.lock keeps the dependencies fixed.
 [toolchain]
-channel = "1.99.0"
+channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]  # CI lints with the same compiler it builds with
 targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
