@@ -10,6 +10,7 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import re
 import os
 import subprocess
 import sys
@@ -278,7 +279,16 @@ def test_the_build_and_the_updater_share_one_template_and_the_bucket_matches_it(
     assert scoop_manifest.OWN_UNINSTALL_ENV == uninstall.OWN_UNINSTALL_ENV
     bucket = json.loads((REPO_ROOT / "bucket" / "claude-api-cost.json").read_text())
     rebuilt = scoop_manifest.manifest(bucket["version"], bucket["url"], bucket["hash"])
-    assert bucket == rebuilt   # a release's bucket file is exactly what the template makes
+    # A release's bucket file is what the template made (packaging/check-release.py compares it exactly at the
+    # release). Since then, only the list of this tool's own files may have grown.
+    def split(m):
+        script = m["uninstaller"]["script"]
+        own = [x for x in script if "$own = @(" in x]
+        assert len(own) == 1
+        names = set(re.findall(r"'([^']+)'", own[0]))
+        return {**m, "uninstaller": [x for x in script if x not in own]}, names
+    (was, had), (now, has) = split(bucket), split(rebuilt)
+    assert was == now and had <= has
 
 
 # ------------------------------------------------------------------ Windows: check, download, install

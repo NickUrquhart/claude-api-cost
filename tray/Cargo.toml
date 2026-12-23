@@ -10,6 +10,11 @@ description = "Windows notification-area icon for claude-api-cost. Runs in an Ap
 name = "claude-api-cost-tray"
 path = "src/main.rs"
 
+# What Task Scheduler runs (standard library only).
+[[bin]]
+name = "claude-api-cost-job"
+path = "src/job/main.rs"
+
 # The only dependency: Microsoft's own Windows API bindings (no code of their own beyond declarations).
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "=0.101.0"

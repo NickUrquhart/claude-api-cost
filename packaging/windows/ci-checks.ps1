@@ -9,7 +9,7 @@ function Show-Diagnostics {
     schtasks /Query /TN 'claude-api-cost refresh' /V /FO LIST 2>&1 | Out-Host
     $global:LASTEXITCODE = 0
     if (Test-Path $Data) { Get-ChildItem -Force $Data | Format-Table Mode, Length, LastWriteTime, Name | Out-Host } else { Write-Host "no $Data" }
-    Get-Process claude-api-cost-tray, pythonw, wscript -ErrorAction SilentlyContinue | Format-Table Id, ProcessName | Out-Host
+    Get-Process claude-api-cost-tray, claude-api-cost-job, pythonw -ErrorAction SilentlyContinue | Format-Table Id, ProcessName | Out-Host
     if (Test-Path (Join-Path $Data 'last_error.txt')) { Get-Content (Join-Path $Data 'last_error.txt') }
     Write-Host '--- end of diagnostics ---'
 }
@@ -29,7 +29,7 @@ function Wait-For([scriptblock]$Condition, [string]$What, [int]$Seconds = 90) {
 # would undo the edit. So pause the task and wait until nothing of the job is running.
 function Suspend-Job {
     schtasks /Change /TN 'claude-api-cost refresh' /DISABLE | Out-Null
-    Wait-For { -not @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='wscript.exe'" |
+    Wait-For { -not @(Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='claude-api-cost-job.exe'" |
                      Where-Object { $_.CommandLine -like '*claude-api-cost*' }).Count } 'the running refresh to finish' 120
 }
 function Resume-Job { schtasks /Change /TN 'claude-api-cost refresh' /ENABLE | Out-Null }
@@ -51,7 +51,10 @@ function Assert-Installed {
     Wait-For { (Get-Tray).Count -eq 2 } 'the tray helper and its sandboxed reader'
     if (-not (Test-OurStatusLine)) { throw 'status line not set' }
     if (-not (Test-Path (Join-Path $Data 'launcher.py'))) { throw 'no launcher' }
-    foreach ($f in 'launcher.vbs', 'cleanup.ps1') { if (-not (Test-Path (Join-Path $Data $f))) { throw "no $f" } }
+    foreach ($f in 'claude-api-cost-job.exe', 'cleanup.ps1') { if (-not (Test-Path (Join-Path $Data $f))) { throw "no $f" } }
+    if (Test-Path (Join-Path $Data 'launcher.vbs')) { throw 'the old VBScript launcher is still there' }
+    $run = (Get-ScheduledTask 'claude-api-cost refresh').Actions[0].Execute
+    if ($run -ne (Join-Path $Data 'claude-api-cost-job.exe')) { throw "the task runs $run" }
     Write-Host 'installed: task, sign-in entry, tray (2 processes), status line, launcher'
 }
 

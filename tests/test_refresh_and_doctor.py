@@ -215,7 +215,10 @@ def test_doctor_on_a_working_setup(env, monkeypatch, capsys):
     hist = pricing.load_history(ddir)
     hist["last_successful_check"] = datetime.now(timezone.utc).isoformat()
     pricing.save_history(ddir, hist)
-    background.connect_statusline(Path("/opt/x/bin/claude-api-cost"))
+    from claude_api_cost import windows
+    background.connect_statusline(
+        windows.statusline_command(Path("C:/scoop/apps/python/current/python.exe"), Path("C:/scoop/apps/claude-api-cost/current/run.py"))
+        if sys.platform == "win32" else Path("/opt/x/bin/claude-api-cost"))
     limits.record(ddir, {"five_hour": {"used_percentage": 5, "resets_at": time.time() + 60}})
     before = {p.name: p.stat().st_mtime_ns for p in ddir.iterdir()}
     assert cli.main(["--data-dir", str(ddir), "doctor"]) == 0

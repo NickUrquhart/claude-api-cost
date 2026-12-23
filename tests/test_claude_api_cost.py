@@ -839,7 +839,7 @@ def _scoop(tmp_path, bucket="claude-api-cost"):
     (version / "scoop-install.json").write_text(json.dumps({"bucket": bucket, "architecture": "64bit"}))
     install = windows.scoop_install(version / "claude_api_cost" / "windows.py")
     paths = windows.program_paths(install)
-    for f in (paths["python"], paths["pythonw"], paths["run"], paths["tray"]):
+    for f in (paths["python"], paths["pythonw"], paths["run"], paths["tray"], paths["job"]):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"x")
     return windows, install, paths
@@ -987,12 +987,12 @@ def test_windows_start_sets_everything_up(tmp_path, monkeypatch):
 
     monkeypatch.setattr(windows, "_run", fake_run)
     monkeypatch.setattr(windows, "_start_tray", lambda exe, ddir: started.append(exe))
+    monkeypatch.setattr(windows, "_starts", lambda exe: True)
     FakeRegistry.store = {}
     ddir = tmp_path / "claude-api-cost"  # the tray only runs from a folder with this name
     notes = windows.start(install, ddir)
     assert (ddir / windows.LAUNCHER).read_text().startswith("# claude-api-cost background job (Windows)")
-    assert str(ddir / windows.WRAPPER) in xml[0]  # the task runs the wrapper, which runs Scoop's Python
-    assert str(paths["pythonw"]) in (ddir / windows.WRAPPER).read_text(encoding="utf-16")
+    assert str(ddir / windows.JOB) in xml[0] and str(paths["pythonw"]) in xml[0]  # the job program runs Scoop's Python
     assert f"<WorkingDirectory>{ddir}</WorkingDirectory>" not in xml[0]  # never inside the data folder
     assert ("schtasks.exe", "/Run", "/TN", windows.TASK) in ran
     assert started == [ddir / windows.TRAY] and (ddir / windows.TRAY).exists()

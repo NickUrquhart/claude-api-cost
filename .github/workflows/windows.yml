@@ -213,6 +213,24 @@ jobs:
           Write-Host "PowerShell: $ps"
           if ($ps -notmatch '5h .*42%') { throw "PowerShell status line" }
 
+      - name: A job from 0.9.0 (VBScript) is moved over by its own next run
+        shell: pwsh
+        run: |
+          . packaging/windows/ci-checks.ps1
+          Suspend-Job
+          # The task and files as 0.9.0 left them, reduced to what matters: wscript runs launcher.vbs,
+          # which runs launcher.py with Scoop's Python.
+          $py = Join-Path $env:USERPROFILE 'scoop/apps/python/current/pythonw.exe'
+          $vbs = Join-Path $Data 'launcher.vbs'
+          $line = 'WScript.Quit CreateObject("WScript.Shell").Run("""{0}"" -I ""{1}""", 0, True)' -f $py, (Join-Path $Data 'launcher.py')
+          Set-Content $vbs $line -Encoding Unicode
+          Remove-Item (Join-Path $Data 'claude-api-cost-job.exe')
+          Set-ScheduledTask 'claude-api-cost refresh' -Action (New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$vbs`"") | Out-Null
+          Resume-Job
+          schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Wait-For { (Test-Path (Join-Path $Data 'claude-api-cost-job.exe')) -and -not (Test-Path $vbs) } 'the old job to replace itself'
+          Assert-Installed
+
       - name: scoop update leaves everything in place
         shell: pwsh
         run: |
@@ -364,15 +382,15 @@ jobs:
           Suspend-Job   # Scoop refuses to remove Python while the job's pythonw is running
           scoop uninstall python
           if (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/python/current')) { throw 'Python is still installed' }
-          # As if Python had been gone for longer than the grace period:
-          $w = Join-Path $Data 'launcher.vbs'
-          (Get-Content $w -Raw -Encoding Unicode) -replace '(?m)^Const GRACE = [^\r\n]*', 'Const GRACE = 0' |
-            Set-Content $w -NoNewline -Encoding Unicode
-          if ((Get-Content $w -Raw -Encoding Unicode) -notmatch '(?m)^Const GRACE = 0') { throw 'the edit to launcher.vbs did not take' }
+          # The first run notes that Python is missing.
+          $marker = Join-Path $Data 'python-missing-since'
           Resume-Job
-          # The first run notes that Python is missing, the second cleans up.
           schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
+          Wait-For { Test-Path $marker } 'the job to note that Python is missing'
           Start-Sleep 5
+          if (-not (Test-Path (Join-Path $Data 'launcher.py'))) { throw 'cleaned up too soon' }
+          # As if it had been gone for longer than the grace period:
+          (Get-Item $marker).LastWriteTime = (Get-Date).AddHours(-1)
           schtasks /Run /TN 'claude-api-cost refresh' | Out-Null
           Wait-For { -not (Test-Path $Data) } 'the job to clean up without Python' 150
           Assert-Removed -WithoutPython
