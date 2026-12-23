@@ -13,7 +13,6 @@ from pathlib import Path
 from . import __version__, config, files
 from .timeutil import parse_ts, to_iso, utcnow
 
-REPORT_NAME = config.REPORT_NAME
 ERROR_NAME = config.ERROR_NAME
 
 
@@ -33,10 +32,10 @@ class _Lazy:
         return getattr(self._load(), attr)
 
 
-(background, chat_export, claude_code, cycles, dashboard, db, limits, pricing, report, sources, uninstall,
+(background, chat_export, claude_code, cycles, dashboard, db, limits, live, pricing, report, sources, uninstall,
  updates) = _OURS = tuple(_Lazy(f".{name}", __package__) for name in (
-     "background", "chat_export", "claude_code", "cycles", "dashboard", "db", "limits", "pricing", "report",
-     "sources", "uninstall", "updates"))
+     "background", "chat_export", "claude_code", "cycles", "dashboard", "db", "limits", "live", "pricing",
+     "report", "sources", "uninstall", "updates"))
 sqlite3, subprocess, traceback, webbrowser = (_Lazy(n) for n in ("sqlite3", "subprocess", "traceback", "webbrowser"))
 
 
@@ -318,7 +317,7 @@ def _hours_since(iso: str | None) -> float:
 
 
 def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
-    """Write the single live report covering the kept cycles (replaced in place)."""
+    """Write the single live report covering the kept cycles (replaced in place), and the menu's summary."""
     now = utcnow()
     tz, wins = _windows(cfg, now)
     book = pricing.PriceBook(pricing.load_history(ddir))
@@ -328,10 +327,8 @@ def write_report(ddir: Path, cfg: dict, con, notes: list[str]) -> Path:
     if notice:
         notes = [update_text(notice), *notes]
     built = report.build_all(rows, book, day, tz)
-    page = dashboard.render(wins, built["model"], built["project"], book,
-                            cfg, now, tz, notes, int(cfg["refresh_seconds"]))
-    out = ddir / REPORT_NAME
-    files.write_atomic(out, page)
+    doc = dashboard.document(wins, built["model"], built["project"], book, cfg, now, tz, notes)
+    out = live.write(ddir, doc, int(cfg["refresh_seconds"]))
     summary = dashboard.current_summary(wins, built["model"], cfg, now)
     if notice:
         summary["update"] = notice
@@ -389,7 +386,7 @@ def _needs_full_read(con, sources, since: float) -> set[str]:
 
 
 def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
-    out = ddir / REPORT_NAME
+    out = live.path(ddir)
     changed = args.force or not out.exists() or db.get_meta(con, "report_inputs") != _report_inputs(ddir, cfg)
     # Prices: check at most daily; after a failed check, retry hourly.
     hist = pricing.load_history(ddir)
@@ -437,7 +434,8 @@ def _refresh_locked(args, ddir: Path, cfg: dict, con) -> int:
         load_everything()  # the rest of this refresh must not load files of the new version
         changed |= _auto_update(con)
     # Otherwise rewrite every 10 minutes anyway, so the projection and cycle roll-over stay current.
-    if not changed and time.time() - out.stat().st_mtime < 600:
+    out = live.path(ddir)  # again: the upkeep above can have changed whether an app shows it
+    if not changed and out.exists() and time.time() - out.stat().st_mtime < 600:
         return 0
     _prune(con, cfg)
     inputs = _report_inputs(ddir, cfg)  # before writing: an edit made meanwhile is seen next time
@@ -523,10 +521,15 @@ def cmd_update(args):
 
 def cmd_open(args):
     ddir = Path(args.data_dir).expanduser() if args.data_dir else config.data_dir()
-    out = ddir / REPORT_NAME
+    out = live.path(ddir)
     if not out.exists():
         args.force, args.verbose = True, False
         cmd_refresh(args)
+    if live.shown_by_app(ddir):
+        if live.open_in_app():
+            return 0
+        print("The app could not be opened. Try: claude-api-cost start, or see the figures with: claude-api-cost report")
+        return 1
     print(out)
     if not webbrowser.open(out.as_uri()):
         print("No browser could be started from here. Open that file yourself, or use: claude-api-cost report")

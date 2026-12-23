@@ -35,20 +35,21 @@ jobs:
           python -m pip install --quiet pytest
           python -m pytest -q tests
 
+      - name: The report window reads and draws what Python writes
+        run: |
+          swiftc -warnings-as-errors -target "$(uname -m)-apple-macos13.0" -o "$RUNNER_TEMP/report-test" \
+            menubar/Report.swift tests/swift/main.swift
+          "$RUNNER_TEMP/report-test" tests/data/report.json
+
       - name: Menu bar app builds, and its plists and signature are valid
         run: |
           # The same commands as Formula/claude-api-cost.rb, into a temporary folder.
-          plutil -lint menubar/Info.plist menubar/entitlements.plist menubar/open-report/Info.plist
+          plutil -lint menubar/Info.plist menubar/entitlements.plist
           app="$RUNNER_TEMP/Claude API Cost.app"
           mkdir -p "$app/Contents/MacOS"
           swiftc -O -target "$(uname -m)-apple-macos13.0" \
-            -o "$app/Contents/MacOS/claude-api-cost-menubar" menubar/main.swift
+            -o "$app/Contents/MacOS/claude-api-cost-menubar" menubar/*.swift
           sed 's/VERSION/0.0.0/' menubar/Info.plist > "$app/Contents/Info.plist"
-          helper="$app/Contents/Helpers/Open Report.app"
-          mkdir -p "$helper/Contents/MacOS"
-          install -m 755 menubar/open-report/open-report "$helper/Contents/MacOS/open-report"
-          sed 's/VERSION/0.0.0/' menubar/open-report/Info.plist > "$helper/Contents/Info.plist"
-          codesign --force --sign - "$helper"
           codesign --force --sign - --options runtime --entitlements menubar/entitlements.plist "$app"
           codesign --verify --strict --deep "$app"
           # Check the signed entitlements exactly, values included: App Sandbox on and nothing granted

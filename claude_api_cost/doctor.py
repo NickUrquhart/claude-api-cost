@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, background, config, limits, settings_edit
+from . import __version__, background, config, limits, live, settings_edit
 from .timeutil import parse_ts, utcnow
 
 STALE_MINUTES = 20  # the job rewrites the report at least every 10 minutes
@@ -68,7 +68,7 @@ def _transcripts(ddir: Path):
 
 def _report(ddir: Path):
     try:
-        age = time.time() - (ddir / config.REPORT_NAME).stat().st_mtime
+        age = time.time() - live.path(ddir).stat().st_mtime
     except OSError:
         return False, "not written yet. Run: claude-api-cost refresh --verbose"
     return age < STALE_MINUTES * 60, f"written {_ago(age)}"

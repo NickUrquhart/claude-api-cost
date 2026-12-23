@@ -1,0 +1,144 @@
+"""The live report's two forms: status/report.json for the app's window, report.html where there is no app."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+import pytest
+
+import make_report_fixture as fixture
+from claude_api_cost import background, cli, config, dashboard, doctor, limits, live, pricing, uninstall
+from claude_api_cost.timeutil import to_iso, utcnow
+
+
+@pytest.fixture
+def mac(tmp_path, monkeypatch):
+    """A Mac whose menu bar app shows the default data folder, and some usage to report."""
+    from test_claude_api_cost import _refresh_dir
+    _cli, ddir = _refresh_dir(tmp_path, monkeypatch)
+    # Prices were just checked: otherwise every refresh checks them, and rewrites the report for that alone.
+    pricing.save_history(ddir, {**pricing.load_history(ddir), "last_successful_check": to_iso(utcnow())})
+    monkeypatch.setattr(live, "shown_by_app", lambda d: d == ddir and app["on"])
+    app = {"on": True}
+    return ddir, app
+
+
+def _run(ddir, *args):
+    return cli.main(["--data-dir", str(ddir), *args])
+
+
+def test_the_app_gets_report_json_and_no_page_is_left(mac):
+    ddir, app = mac
+    app["on"] = False
+    assert _run(ddir, "refresh", "--force") == 0
+    page = (ddir / "report.html").read_text(encoding="utf-8")
+    app["on"] = True  # `claude-api-cost start`: the next refresh, forced or not, switches over
+    assert _run(ddir, "refresh") == 0
+    data = ddir / "status" / "report.json"
+    doc = json.loads(data.read_text(encoding="utf-8"))
+    assert doc["version"] == dashboard.DOCUMENT_VERSION and doc["hero"]["value"] in page
+    assert not (ddir / "report.html").exists()
+    assert sorted(p.name for p in (ddir / "status").iterdir()) == ["report.json", "summary.json"]
+    if sys.platform != "win32":
+        assert data.stat().st_mode & 0o077 == 0
+    app["on"] = False  # `start --no-menubar`, or stopped: back to the page
+    assert _run(ddir, "refresh") == 0
+    assert (ddir / "report.html").exists() and not data.exists()
+
+
+def test_an_idle_refresh_with_the_app_rewrites_nothing(mac):
+    ddir, _app = mac
+    assert _run(ddir, "refresh", "--force") == 0
+    data = ddir / "status" / "report.json"
+    before = data.stat().st_mtime_ns
+    assert _run(ddir, "refresh") == 0 and data.stat().st_mtime_ns == before
+    old = time.time() - 700
+    os.utime(data, (old, old))  # ten minutes on, the projection is brought up to date
+    assert _run(ddir, "refresh") == 0 and time.time() - data.stat().st_mtime < 60
+
+
+def test_open_brings_up_the_app_and_no_browser(mac, monkeypatch, capsys):
+    ddir, _app = mac
+    opened = []
+    monkeypatch.setattr(live, "open_in_app", lambda: opened.append(1) or True)
+    monkeypatch.setattr(cli.webbrowser._load(), "open", lambda url: pytest.fail("a browser was opened"))
+    assert _run(ddir, "open") == 0 and opened == [1]
+    assert (ddir / "status" / "report.json").exists()  # written first if there was none
+    monkeypatch.setattr(live, "open_in_app", lambda: False)
+    assert _run(ddir, "open") == 1 and "claude-api-cost start" in capsys.readouterr().out
+
+
+def test_open_asks_macos_to_open_the_installed_app(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(uninstall, "homebrew_install", lambda: {"prefix": tmp_path / "brew"})
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    assert live.open_in_app()
+    app = tmp_path / "brew" / "opt" / "claude-api-cost" / "libexec" / background.APP_NAME
+    assert calls == [["/usr/bin/open", "-a", str(app), "--args", "--report"]]
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1))
+    assert not live.open_in_app()
+
+
+def test_only_the_default_folder_with_the_app_set_up_is_shown_by_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    default = background.Path.home() / "Library" / "Application Support" / config.APP
+    assert not live.shown_by_app(default)  # no menu bar job: --no-menubar, stopped, or never started
+    plist = background.plist_path(background.MENUBAR_LABEL)
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(b"")
+    assert live.shown_by_app(default) and not live.shown_by_app(tmp_path / "other")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert not live.shown_by_app(default)
+
+
+def test_doctor_looks_at_the_report_the_app_shows(mac):
+    ddir, _app = mac
+    assert doctor._report(ddir)[0] is False
+    assert _run(ddir, "refresh", "--force") == 0
+    assert doctor._report(ddir) == (True, "written just now")
+
+
+def test_report_json_is_ours_to_remove(tmp_path):
+    ddir = tmp_path / "data"
+    limits.write_status(ddir, limits.SUMMARY, "{}\n")
+    (ddir / "status" / live.FILE).write_text("{}")
+    uninstall.check_data_folder(ddir)
+    uninstall.remove_data_folder(ddir)
+    assert not ddir.exists()
+
+
+# ------------------------------------------------------------------ what the apps read
+
+def test_the_shared_fixture_is_what_this_version_writes(tmp_path):
+    """The Swift and Rust tests read the committed copy. If this fails after a deliberate change to the
+    report, run: python tests/make_report_fixture.py"""
+    text = dashboard.document_json(fixture.document(tmp_path))
+    assert json.loads(fixture.FIXTURE.read_text(encoding="utf-8")) == json.loads(text)
+    doc = json.loads(text)
+    assert [bool(c["empty"]) for c in doc["cycles"]] == [False, False, True]
+    names = [r["cells"][0] for c in doc["cycles"] for t in c["tables"] for r in t["rows"]]
+    assert set(fixture.PROJECTS) <= set(names)
+
+
+def test_report_json_always_fits_what_the_apps_accept(tmp_path):
+    doc = fixture.document(tmp_path)
+    cycle = doc["cycles"][0]
+    assert len(json.loads(dashboard.document_json({**doc, "cycles": [cycle] * 40}))["cycles"]) == dashboard.MAX_CYCLES
+    # The worst there can be: far too many models and projects, all with very long names.
+    row = {"cells": ["\U0001f600" * 2000] + ["1,234,567"] * 6}
+    many = {**cycle, "tables": [{"title": "By model", "columns": ["x"] * 7, "rows": [row] * 5000}] * 2}
+    text = dashboard.document_json({**doc, "cycles": [many] * 5})
+    assert len(text.encode()) <= dashboard.MAX_DOCUMENT and len(json.loads(text)["cycles"]) >= 1
+
+
+def test_a_folder_name_that_is_not_text_does_not_stop_the_report(tmp_path):
+    doc = fixture.document(tmp_path)
+    doc["hero"]["label"] = "bad \udcff name"
+    dashboard.document_json(doc).encode("utf-8")
+
+
+def test_the_apps_and_the_writer_agree_on_the_limits():
+    swift = (background.Path(__file__).resolve().parents[1] / "menubar" / "Report.swift").read_text(encoding="utf-8")
+    assert f"maxBytes = {dashboard.MAX_DOCUMENT:_}" in swift and f"doc.version == {dashboard.DOCUMENT_VERSION}" in swift

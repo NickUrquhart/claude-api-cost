@@ -4,7 +4,8 @@ Claude Code passes `rate_limits.five_hour` and `rate_limits.seven_day` (percent
 used, 0-100, and the reset time in epoch seconds) to the status line command on
 stdin. That is the only source used: no login cookie, token or network request.
 Only those numbers are kept, in limits.json in the private data folder's status folder, the
-one folder the sandboxed menu bar app and tray are allowed to read (with summary.json beside it).
+one folder the sandboxed menu bar app and tray are allowed to read (with summary.json beside it, and
+report.json where the app shows the report).
 
 Several Claude Code sessions can run at once, and an idle one may report older
 figures. Within one limit window usage only goes up, so the highest figure for

@@ -1,12 +1,11 @@
 // Claude API Cost: menu bar view of your plan's usage limits and this cycle's API-price cost.
 //
-// It only reads two small JSON files in the data folder's status subfolder: limits.json
-// (written by `claude-api-cost statusline` from what Claude Code reports) and summary.json
-// (written by the background refresh). It has no network code, and it runs in the
+// It only reads three small JSON files in the data folder's status subfolder: limits.json
+// (written by `claude-api-cost statusline` from what Claude Code reports), summary.json and
+// report.json (written by the background refresh). It has no network code, and it runs in the
 // App Sandbox without the network entitlement, with read-only access to that subfolder
 // only, so macOS itself stops it from going online or reading anything else (the usage
-// history, settings and report beside it included). It can't open the report either, so "Open
-// Report" starts a tiny helper inside this app (open-report), which takes no input and only opens it.
+// history and settings beside it included). The report window is in Report.swift.
 
 import AppKit
 
@@ -51,6 +50,9 @@ enum Band {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let dataDir: URL
+    private lazy var report = ReportWindow(file: dataDir.appendingPathComponent("report.json")) { [weak self] in
+        self?.readJSON("summary.json").flatMap { self?.staleNote($0) }
+    }
     private var timer: Timer?
     private var shownTitle: NSAttributedString?
     /// When the Mac last woke (or this app started): the background job needs a moment after that.
@@ -74,11 +76,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         // The tolerance lets macOS do this together with other work instead of waking up for it.
-        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in self?.refresh() }
+        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
+            self?.refresh()
+            self?.report.refresh()
+        }
         t.tolerance = 10
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        if CommandLine.arguments.contains("--report") { report.show() }  // started by `claude-api-cost open`
     }
+
+    /// `claude-api-cost open`, or opening the app again, while it is running.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        report.show()
+        return false
+    }
+
+    /// Closing the report leaves the menu bar item running.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     @objc private func didWake() {
         lastWake = Date()
@@ -188,13 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 line += (line.isEmpty ? "" : " · ") + "\(times(ratio)) your \(plan) so far"
             }
             if !line.isEmpty { menu.addItem(info(line)) }
-            // The background job rewrites this at least every 10 minutes; much older means it stopped
-            // (unless the Mac has only just woken up, and the job hasn't had its turn yet).
-            if let generated = (s["generated_at"] as? NSNumber)?.doubleValue,
-               Date().timeIntervalSince1970 - generated > 20 * 60, Date().timeIntervalSince(lastWake) > 180 {
+            if let note = staleNote(s) {
                 menu.addItem(.separator())
-                let since = timeText(Date(timeIntervalSince1970: generated))
-                menu.addItem(info("⚠︎ Not updated since \(since). Run: claude-api-cost start", primary: true))
+                menu.addItem(info(note, primary: true))
             }
             // A newer release (the background job checks once a day; this app has no network access).
             if let u = s["update"] as? [String: Any], let v = u["version"] as? String,
@@ -215,13 +226,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quit)
     }
 
-    @objc private func openReport() {
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Open Report.app")
-        let options = NSWorkspace.OpenConfiguration()
-        options.addsToRecentItems = false
-        NSWorkspace.shared.openApplication(at: helper, configuration: options) { _, error in
-            if error != nil { NSSound.beep() }
-        }
+    @objc private func openReport() { report.show() }
+
+    /// The background job rewrites the summary at least every 10 minutes; much older means it stopped
+    /// (unless the Mac has only just woken up, and the job hasn't had its turn yet).
+    private func staleNote(_ s: [String: Any]) -> String? {
+        guard let generated = (s["generated_at"] as? NSNumber)?.doubleValue,
+              Date().timeIntervalSince1970 - generated > 20 * 60, Date().timeIntervalSince(lastWake) > 180 else { return nil }
+        return "⚠︎ Not updated since \(timeText(Date(timeIntervalSince1970: generated))). Run: claude-api-cost start"
     }
 
     // MARK: helpers

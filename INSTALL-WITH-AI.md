@@ -8,7 +8,7 @@ the guide for the computer's operating system, before you run anything.
 
 claude-api-cost works out what the person's Claude usage would cost at Anthropic's API
 prices, each billing cycle. It sets up:
-- a background job that keeps a live HTML report up to date;
+- a background job that keeps a live report up to date;
 - a menu bar item (macOS) or tray icon (Windows) showing their 5-hour and weekly usage
   limits (on Linux, Claude Code's status line shows them);
 - Claude Code's status line, which is where those limit figures come from.

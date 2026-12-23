@@ -1,4 +1,7 @@
-"""The live report: one self-contained HTML page covering the kept billing cycles.
+"""The live report: its content (`document`), and the HTML page made from it (`page`).
+
+The macOS app and the Windows tray draw the same content in a window of their own, from report.json. Where
+there is no app (Linux, a plain pip install, a custom data folder) it is one self-contained HTML page.
 
 The page is rewritten in place on every refresh (never one file per run) and
 reloads itself, so an open browser tab stays current. It runs no JavaScript and
@@ -9,6 +12,7 @@ remote resources, and every value taken from the data is HTML-escaped.
 from __future__ import annotations
 
 import html
+import json
 import math
 from datetime import date, datetime, timedelta
 
@@ -73,62 +77,41 @@ def _bar(x: float, y: float, w: float, h: float) -> str:
             f'H{x + w - r:.1f}A{r:.1f},{r:.1f} 0 0 1 {x + w:.1f},{y + r:.1f}V{y + h:.1f}Z"/>')
 
 
-def daily_chart(days: dict, first: date, n_days: int, today: date | None, label: str) -> str:
-    W, H, L, R, T, B = 720, 210, 52, 8, 22, 28
-    pw, ph = W - L - R, H - T - B
-    band = pw / n_days
-    bw = min(24.0, band - 4)
+# ------------------------------------------------------------------ the report's content
+
+def _chart(days: dict, first: date, n_days: int, today: date | None, label: str) -> dict:
+    """The daily chart and its table. `at` and `h` are fractions of the chart's height."""
     dates = [first + timedelta(i) for i in range(n_days)]
     vals = [days.get(d, {}).get("cost_low", 0.0) for d in dates]
     top, step = _nice_scale(max(vals, default=0))
-    out = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{_e(label)}">']
-    k = 0
+    axis, k = [], 0
     while k * step <= top + 1e-9:
-        yy = T + ph - (k * step / top) * ph
-        out.append(f'<line class="{"base" if k == 0 else "grid"}" x1="{L}" x2="{W - R}" y1="{yy:.1f}" y2="{yy:.1f}"/>')
-        out.append(f'<text class="tick" x="{L - 8}" y="{yy + 4:.1f}" text-anchor="end">{_e(_axis_usd(k * step))}</text>')
+        axis.append({"text": _axis_usd(k * step), "at": k * step / top})
         k += 1
     peak = max(range(n_days), key=lambda i: vals[i]) if any(vals) else None
+    bars, table = [], []
     for i, d in enumerate(dates):
-        info = days.get(d)
-        x0 = L + i * band
-        if today is not None and d > today:
-            tip = f"{d:%a} {_day_label(d)}: still to come"
-        elif not info:
-            tip = f"{d:%a} {_day_label(d)}: no usage"
-        else:
-            tip = f"{d:%a} {_day_label(d)}: {_usd_range(info['cost_low'], info['cost_high'])}, {info['requests']:,} requests"
-        out.append(f'<g class="day"><title>{_e(tip)}</title>'
-                   f'<rect class="hit" x="{x0:.1f}" y="{T}" width="{band:.1f}" height="{ph}"/>')
-        if vals[i] > 0:
-            h = max(ph * vals[i] / top, 1.0)
-            out.append(_bar(x0 + (band - bw) / 2, T + ph - h, bw, h))
-            if i == peak:
-                out.append(f'<text class="peak" x="{x0 + band / 2:.1f}" y="{T + ph - h - 6:.1f}" '
-                           f'text-anchor="middle">{_e(_usd(vals[i]))}</text>')
-        out.append("</g>")
-        if i == 0 or d.day == 1 or (d.day % 5 == 0 and d.day < 30 and i < n_days - 1):
-            text = _day_label(d) if (i == 0 or d.day == 1) else str(d.day)
-            cls = "tick today" if d == today else "tick"
-            out.append(f'<text class="{cls}" x="{x0 + band / 2:.1f}" y="{H - 8}" text-anchor="middle">{_e(text)}</text>')
-    out.append("</svg>")
-    return "".join(out)
-
-
-def _daily_table(days: dict, first: date, n_days: int, today: date | None) -> str:
-    rows = []
-    for i in range(n_days):
-        d = first + timedelta(i)
-        if today is not None and d > today:
-            break
-        info = days.get(d)
+        info, name = days.get(d), f"{d:%a} {_day_label(d)}"
+        to_come = today is not None and d > today
         cost = _usd_range(info["cost_low"], info["cost_high"]) if info else "–"
-        reqs = f"{info['requests']:,}" if info else "–"
-        rows.append(f'<tr><th scope="row">{_e(f"{d:%a} {_day_label(d)}")}</th>'
-                    f'<td class="num">{_e(reqs)}</td><td class="num">{_e(cost)}</td></tr>')
-    return ('<details><summary>Daily figures</summary><table class="data"><thead><tr><th scope="col">Day</th>'
-            '<th scope="col" class="num">Requests</th><th scope="col" class="num">Cost</th></tr></thead>'
-            f'<tbody>{"".join(rows)}</tbody></table></details>')
+        if to_come:
+            tip = f"{name}: still to come"
+        elif not info:
+            tip = f"{name}: no usage"
+        else:
+            tip = f"{name}: {cost}, {info['requests']:,} requests"
+        bar = {"tip": tip, "h": vals[i] / top}
+        if i == peak:
+            bar["peak"] = _usd(vals[i])
+        if i == 0 or d.day == 1 or (d.day % 5 == 0 and d.day < 30 and i < n_days - 1):
+            bar["tick"] = _day_label(d) if (i == 0 or d.day == 1) else str(d.day)
+            if d == today:
+                bar["today"] = True
+        bars.append(bar)
+        if not to_come:
+            table.append([name, f"{info['requests']:,}" if info else "–", cost])
+    return {"title": "Daily cost at API list prices", "label": label, "axis": axis, "bars": bars,
+            "table": {"title": "Daily figures", "columns": ["Day", "Requests", "Cost"], "rows": table}}
 
 
 def _name(line: dict, many_accounts: bool, mark_chat: bool = True) -> str:
@@ -138,7 +121,8 @@ def _name(line: dict, many_accounts: bool, mark_chat: bool = True) -> str:
     return f"{line['account']} · {name}" if many_accounts else name
 
 
-def _projects(lines: list[dict], many_accounts: bool) -> str:
+def _projects(lines: list[dict], many_accounts: bool) -> dict:
+    """`share` is each project's cost as a fraction of the largest one's."""
     lines = sorted(lines, key=lambda l: -l["cost_high"])
     shown, rest = lines[:TOP_PROJECTS], lines[TOP_PROJECTS:]
     rows = [(_name(l, many_accounts, mark_chat=False), l["cost_low"], l["cost_high"], l["requests"]) for l in shown]
@@ -146,41 +130,31 @@ def _projects(lines: list[dict], many_accounts: bool) -> str:
         rows.append((f"{len(rest)} other project{'s' if len(rest) > 1 else ''}", sum(l["cost_low"] for l in rest),
                      sum(l["cost_high"] for l in rest), sum(l["requests"] for l in rest)))
     peak = max((r[2] for r in rows), default=0) or 1
-    body = "".join(
-        f'<tr><th scope="row" title="{_e(n)}">{_e(n)}</th>'
-        f'<td class="meter-cell"><span class="meter"><span style="width:{max(hi / peak * 100, 0.5):.1f}%"></span></span></td>'
-        f'<td class="num">{_e(_usd_range(lo, hi))}</td><td class="num">{req:,}</td></tr>'
-        for n, lo, hi, req in rows)
-    return ('<table class="data projects"><thead><tr><th scope="col">Project</th><th scope="col"><span class="sr">Share</span></th>'
-            '<th scope="col" class="num">Cost</th><th scope="col" class="num">Requests</th></tr></thead>'
-            f'<tbody>{body}</tbody></table>')
+    return {"title": "By project", "columns": ["Project", "Cost", "Requests"],
+            "rows": [{"cells": [n, _usd_range(lo, hi), f"{req:,}"], "share": max(hi / peak, 0.005)} for n, lo, hi, req in rows]}
 
 
-def _models(lines: list[dict], many_accounts: bool) -> str:
-    body = "".join(
-        f'<tr><th scope="row">{_e(_name(l, many_accounts))}</th><td class="num">{l["requests"]:,}</td>'
-        f'<td class="num">{_compact(l["input_tokens"])}</td>'
-        f'<td class="num">{_compact(l["cache_write_5m"] + l["cache_write_1h"])}</td>'
-        f'<td class="num">{_compact(l["cache_read"])}</td><td class="num">{_compact(l["output_tokens"])}</td>'
-        f'<td class="num">{_e(_usd_range(l["cost_low"], l["cost_high"]))}'
-        + (f' <span class="flag">{l["unpriced"]:,} unpriced</span>' if l["unpriced"] else "")
-        + (f' <span class="flag" title="No price of its own: costed at the nearest known version of the same model family">'
-           f'{l["price_estimated"]:,} estimated</span>' if l.get("price_estimated") else "") + "</td></tr>"
-        for l in sorted(lines, key=lambda l: -l["cost_high"]))
-    return ('<table class="data"><thead><tr><th scope="col">Model</th><th scope="col" class="num">Requests</th>'
-            '<th scope="col" class="num">Input</th><th scope="col" class="num">Cache write</th>'
-            '<th scope="col" class="num">Cache read</th><th scope="col" class="num">Output</th>'
-            f'<th scope="col" class="num">Cost</th></tr></thead><tbody>{body}</tbody></table>')
+def _models(lines: list[dict], many_accounts: bool) -> dict:
+    rows = []
+    for l in sorted(lines, key=lambda l: -l["cost_high"]):
+        row = {"cells": [_name(l, many_accounts), f"{l['requests']:,}", _compact(l["input_tokens"]),
+                         _compact(l["cache_write_5m"] + l["cache_write_1h"]), _compact(l["cache_read"]),
+                         _compact(l["output_tokens"]), _usd_range(l["cost_low"], l["cost_high"])]}
+        flags = [f"{l['unpriced']:,} unpriced"] if l["unpriced"] else []
+        if l.get("price_estimated"):
+            flags.append(f"{l['price_estimated']:,} estimated")
+        if flags:
+            row["flags"] = flags
+        rows.append(row)
+    return {"title": "By model", "columns": ["Model", "Requests", "Input", "Cache write", "Cache read", "Output", "Cost"],
+            "rows": rows}
 
 
-def _tile(label: str, value: str, caption: str) -> str:
-    return (f'<div class="tile"><div class="tile-label">{_e(label)}</div>'
-            f'<div class="tile-value">{_e(value)}</div><div class="tile-caption">{_e(caption)}</div></div>')
+def document(windows, by_model, by_project, book, cfg: dict, now: datetime, tz, notes: list[str]) -> dict:
+    """Everything the report says, as display text and fractions, in the order it is shown. The HTML page, the
+    macOS app and the Windows tray all draw this, so they can't disagree.
 
-
-def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
-           notes: list[str], refresh_seconds: int = 60) -> str:
-    """windows: [(start, end)] newest first; by_model / by_project: report.build() output."""
+    windows: [(start, end)] newest first; by_model / by_project: report.build() output."""
     models = {c["start"]: c for c in by_model}
     projects = {c["start"]: c for c in by_project}
     local_now = now.astimezone(tz) if tz is not None else now.astimezone()
@@ -205,25 +179,6 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
                             day_no=int(elapsed // 86400) + 1, n_days=round(length / 86400)))
 
     cur = figures[0]
-    w = []
-    w.append(f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="refresh" content="{int(refresh_seconds)}">
-<title>{_e(f"Claude API cost · {_usd(cur['lo'])} this cycle")}</title>
-<style>{CSS}</style>
-</head>
-<body>
-<main class="viz-root">
-<header>
-<h1>Claude API cost</h1>
-<p class="sub">{_e(" · ".join(x for x in (sub.get("plan"), f"Updated {local_now.day} {local_now:%b %Y, %H:%M}", f"refreshes every {_every(refresh_seconds)}") if x))}</p>
-</header>
-""")
     projected = cur["proj_lo"] is not None
     p_lo, p_hi = (cur["proj_lo"], cur["proj_hi"]) if projected else (cur["lo"], cur["hi"])
     ratio = cycles.fmt_times((cur["proj_lo"] if projected else cur["lo"]) / price) if price else None
@@ -231,68 +186,206 @@ def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
     hero_sub = (f"Day {cur['day_no']} of {cur['n_days']} · "
                 + (f"projected {_usd_range(p_lo, p_hi)} for the cycle" if projected else soon)
                 + (f" · {ratio} what you pay for {plan}{'' if projected else ' so far'}" if price else ""))
-    notes_html = "".join(f'<div class="hero-sub flag">{_e(n)}</div>\n' for n in price_notes(models.get(cur["start"], {})))
-    w.append(f"""<section class="hero card">
-<div class="tile-label">This cycle at API list prices · {_e(_span(cur['start'], cur['end']))}</div>
-<div class="hero-value">{_e(_usd_range(cur['lo'], cur['hi']))}</div>
-<div class="hero-sub">{_e(hero_sub)}</div>
-{notes_html}</section>
-<section class="tiles">
-""")
-    w.append(_tile("Projected for this cycle", _usd_range(p_lo, p_hi) if projected else "Too early",
-                   f"straight-line projection, day {cur['day_no']} of {cur['n_days']}" if projected else soon))
+    tiles = [("Projected for this cycle", _usd_range(p_lo, p_hi) if projected else "Too early",
+              f"straight-line projection, day {cur['day_no']} of {cur['n_days']}" if projected else soon)]
     if price:
-        w.append(_tile(f"Value against {plan}", ratio,
-                       f"projected API price ÷ {_usd(price)} a month" if projected
-                       else f"API price so far ÷ {_usd(price)} a month"))
+        tiles.append((f"Value against {plan}", ratio, f"projected API price ÷ {_usd(price)} a month" if projected
+                      else f"API price so far ÷ {_usd(price)} a month"))
     if seat:
-        w.append(_tile("Enterprise, per person", _usd_range(seat + p_lo, seat + p_hi),
-                       f"{_usd(seat)} seat + usage at API rates, " + ("projected" if projected else "so far")))
+        tiles.append(("Enterprise, per person", _usd_range(seat + p_lo, seat + p_hi),
+                      f"{_usd(seat)} seat + usage at API rates, " + ("projected" if projected else "so far")))
     if len(figures) > 1:
         prev = figures[1]
-        w.append(_tile("Previous cycle", _usd_range(prev["lo"], prev["hi"]), _span(prev["start"], prev["end"])))
-    w.append("</section>\n")
+        tiles.append(("Previous cycle", _usd_range(prev["lo"], prev["hi"]), _span(prev["start"], prev["end"])))
 
     many = len(accounts) > 1
+    shown = []
     for fig in figures:
-        m, p = fig["m"], fig["p"]
-        first = fig["start"].date()
-        today = local_now.date() if fig["current"] else None
+        m = fig["m"]
+        span = _span(fig["start"], fig["end"])
         reqs = sum(l["requests"] for l in m["lines"])
-        status = f"current · day {fig['day_no']} of {fig['n_days']}" if fig["current"] else "complete"
         summary = f"{_usd_range(fig['lo'], fig['hi'])} at API list prices · {reqs:,} requests"
         if price:
             projected_now = fig["current"] and fig["proj_lo"] is not None
             basis = fig["proj_lo"] if projected_now else fig["lo"]
             summary += f" · {cycles.fmt_times(basis / price)} {plan}" + (
                 " (projected)" if projected_now else " (so far)" if fig["current"] else "")
-        w.append(f"""<section class="cycle">
-<h2>{_e(_span(fig['start'], fig['end']))} <span class="badge">{_e(status)}</span></h2>
-<p class="sub">{_e(summary)}</p>
-<div class="card"><h3>Daily cost at API list prices</h3>
-{daily_chart(m['days'], first, fig['n_days'], today, f"Daily cost, {_span(fig['start'], fig['end'])}")}
-{_daily_table(m['days'], first, fig['n_days'], today)}</div>
-""")
-        if m["lines"]:
-            w.append(f'<div class="card"><h3>By project</h3>{_projects(p["lines"], many)}</div>\n')
-            w.append(f'<div class="card"><h3>By model</h3>{_models(m["lines"], many)}</div>\n')
-        else:
-            w.append('<div class="card"><p class="sub">No usage recorded in this cycle.</p></div>\n')
-        for warn in m.get("warnings", []):
-            w.append(f'<p class="warn">Warning: {_e(warn)}</p>\n')
-        w.append("</section>\n")
+        shown.append({
+            "title": span, "badge": f"current · day {fig['day_no']} of {fig['n_days']}" if fig["current"] else "complete",
+            "sub": summary,
+            "chart": _chart(m["days"], fig["start"].date(), fig["n_days"], local_now.date() if fig["current"] else None,
+                            f"Daily cost, {span}"),
+            "tables": [_projects(fig["p"]["lines"], many), _models(m["lines"], many)] if m["lines"] else [],
+            "empty": "" if m["lines"] else "No usage recorded in this cycle.",
+            "warnings": [f"Warning: {w}" for w in m.get("warnings", [])],
+        })
 
     last = book.hist.get("last_successful_check")
-    foot = [
-        "Costs are what the same tokens would cost at Anthropic's API list prices, not what you pay. "
-        "Claude Code token counts are exact"
-        + (", Claude.ai chat counts are estimates." if has_chat else "; Claude.ai chat is not included (run import-chat)."),
-        f"Prices last confirmed against Anthropic's pricing pages: {last[:10] if last else 'never (built-in prices)'}.",
-        f"Only the last {len(windows)} billing cycles are kept; older usage is deleted automatically.",
-    ]
-    w.append('<footer>' + "".join(f"<p>{_e(t)}</p>" for t in foot)
-             + "".join(f'<p class="warn">{_e(n)}</p>' for n in notes) + "</footer>\n</main>\n</body>\n</html>\n")
+    return {
+        "version": DOCUMENT_VERSION, "generated_at": int(now.timestamp()),
+        "title": "Claude API cost", "tab": f"Claude API cost · {_usd(cur['lo'])} this cycle",
+        "sub": " · ".join(x for x in (sub.get("plan"), f"Updated {local_now.day} {local_now:%b %Y, %H:%M}") if x),
+        "hero": {"label": f"This cycle at API list prices · {_span(cur['start'], cur['end'])}",
+                 "value": _usd_range(cur["lo"], cur["hi"]), "sub": hero_sub,
+                 "notes": list(price_notes(models.get(cur["start"], {})))},
+        "tiles": [{"label": a, "value": b, "caption": c} for a, b, c in tiles],
+        "cycles": shown,
+        "footer": [
+            "Costs are what the same tokens would cost at Anthropic's API list prices, not what you pay. "
+            "Claude Code token counts are exact"
+            + (", Claude.ai chat counts are estimates." if has_chat else "; Claude.ai chat is not included (run import-chat)."),
+            f"Prices last confirmed against Anthropic's pricing pages: {last[:10] if last else 'never (built-in prices)'}.",
+            f"Only the last {len(windows)} billing cycles are kept; older usage is deleted automatically.",
+        ],
+        "warnings": list(notes),
+    }
+
+
+# What the readers accept (menubar/main.swift, tray/src/report.rs): a new version only for a change they can't ignore.
+DOCUMENT_VERSION = 1
+MAX_DOCUMENT = 500_000  # bytes; the apps refuse a larger file
+MAX_CYCLES = 12         # in an app's window; the page and `report` show every kept cycle
+MAX_ROWS, MAX_TEXT = 100, 300  # so that one cycle always fits, whatever the models and folders are called
+
+
+def document_json(doc: dict) -> str:
+    """report.json, for the apps, never over MAX_DOCUMENT: the oldest cycles are left out first."""
+    def short(v):
+        if isinstance(v, float):
+            return round(v, 4)
+        if isinstance(v, str):
+            # A lone surrogate (an undecodable folder name) can't be written as UTF-8.
+            v = v.encode("utf-8", "replace").decode("utf-8")
+            return v if len(v) <= MAX_TEXT else v[:MAX_TEXT - 1] + "…"
+        if isinstance(v, dict):
+            return {k: short(x) for k, x in v.items()}
+        return [short(x) for x in v[:MAX_ROWS]] if isinstance(v, list) else v
+    for n in range(min(len(doc["cycles"]), MAX_CYCLES), 0, -1):
+        text = json.dumps(short({**doc, "cycles": doc["cycles"][:n]}), ensure_ascii=False, separators=(",", ":")) + "\n"
+        if len(text.encode("utf-8")) <= MAX_DOCUMENT:
+            break
+    return text
+
+
+# ------------------------------------------------------------------ the HTML page
+
+def _svg(chart: dict) -> str:
+    W, H, L, R, T, B = 720, 210, 52, 8, 22, 28
+    pw, ph = W - L - R, H - T - B
+    band = pw / len(chart["bars"])
+    bw = min(24.0, band - 4)
+    out = [f'<svg class="chart" viewBox="0 0 {W} {H}" role="img" aria-label="{_e(chart["label"])}">']
+    for k, line in enumerate(chart["axis"]):
+        yy = T + ph - line["at"] * ph
+        out.append(f'<line class="{"base" if k == 0 else "grid"}" x1="{L}" x2="{W - R}" y1="{yy:.1f}" y2="{yy:.1f}"/>')
+        out.append(f'<text class="tick" x="{L - 8}" y="{yy + 4:.1f}" text-anchor="end">{_e(line["text"])}</text>')
+    for i, bar in enumerate(chart["bars"]):
+        x0 = L + i * band
+        out.append(f'<g class="day"><title>{_e(bar["tip"])}</title>'
+                   f'<rect class="hit" x="{x0:.1f}" y="{T}" width="{band:.1f}" height="{ph}"/>')
+        if bar["h"] > 0:
+            h = max(ph * bar["h"], 1.0)
+            out.append(_bar(x0 + (band - bw) / 2, T + ph - h, bw, h))
+            if "peak" in bar:
+                out.append(f'<text class="peak" x="{x0 + band / 2:.1f}" y="{T + ph - h - 6:.1f}" '
+                           f'text-anchor="middle">{_e(bar["peak"])}</text>')
+        out.append("</g>")
+        if "tick" in bar:
+            cls = "tick today" if bar.get("today") else "tick"
+            out.append(f'<text class="{cls}" x="{x0 + band / 2:.1f}" y="{H - 8}" text-anchor="middle">{_e(bar["tick"])}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _head(columns: list[str]) -> str:
+    return "".join(f'<th scope="col"{" class=" + chr(34) + "num" + chr(34) if i else ""}>{_e(c)}</th>' for i, c in enumerate(columns))
+
+
+def _daily_html(table: dict) -> str:
+    rows = "".join(f'<tr><th scope="row">{_e(a)}</th>' + "".join(f'<td class="num">{_e(c)}</td>' for c in rest) + "</tr>"
+                   for a, *rest in table["rows"])
+    return (f'<details><summary>{_e(table["title"])}</summary><table class="data"><thead><tr>{_head(table["columns"])}</tr></thead>'
+            f"<tbody>{rows}</tbody></table></details>")
+
+
+_FLAG_TITLE = ' title="No price of its own: costed at the nearest known version of the same model family"'
+
+
+def _table_html(table: dict) -> str:
+    meter = any("share" in r for r in table["rows"])
+    rows = []
+    for r in table["rows"]:
+        name, *cells = r["cells"]
+        if meter:
+            first = (f'<th scope="row" title="{_e(name)}">{_e(name)}</th><td class="meter-cell"><span class="meter">'
+                     f'<span style="width:{r["share"] * 100:.1f}%"></span></span></td>')
+        else:
+            first = f'<th scope="row">{_e(name)}</th>'
+        flags = "".join(f' <span class="flag"{_FLAG_TITLE if f.endswith(" estimated") else ""}>{_e(f)}</span>'
+                        for f in r.get("flags", ()))
+        rows.append(f"<tr>{first}" + "".join(f'<td class="num">{_e(c)}{flags if i == len(cells) - 1 else ""}</td>'
+                                             for i, c in enumerate(cells)) + "</tr>")
+    head = _head(table["columns"])
+    if meter:
+        head = head.replace("</th>", '</th><th scope="col"><span class="sr">Share</span></th>', 1)
+    return (f'<table class="data{" projects" if meter else ""}"><thead><tr>{head}</tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
+
+def _tile(t: dict) -> str:
+    return (f'<div class="tile"><div class="tile-label">{_e(t["label"])}</div>'
+            f'<div class="tile-value">{_e(t["value"])}</div><div class="tile-caption">{_e(t["caption"])}</div></div>')
+
+
+def page(doc: dict, refresh_seconds: int = 60) -> str:
+    """The document as one self-contained page."""
+    hero = doc["hero"]
+    notes_html = "".join(f'<div class="hero-sub flag">{_e(n)}</div>\n' for n in hero["notes"])
+    w = [f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="refresh" content="{int(refresh_seconds)}">
+<title>{_e(doc["tab"])}</title>
+<style>{CSS}</style>
+</head>
+<body>
+<main class="viz-root">
+<header>
+<h1>{_e(doc["title"])}</h1>
+<p class="sub">{_e(doc["sub"])} · refreshes every {_e(_every(refresh_seconds))}</p>
+</header>
+<section class="hero card">
+<div class="tile-label">{_e(hero["label"])}</div>
+<div class="hero-value">{_e(hero["value"])}</div>
+<div class="hero-sub">{_e(hero["sub"])}</div>
+{notes_html}</section>
+<section class="tiles">
+""", *(_tile(t) for t in doc["tiles"]), "</section>\n"]
+    for c in doc["cycles"]:
+        w.append(f"""<section class="cycle">
+<h2>{_e(c["title"])} <span class="badge">{_e(c["badge"])}</span></h2>
+<p class="sub">{_e(c["sub"])}</p>
+<div class="card"><h3>{_e(c["chart"]["title"])}</h3>
+{_svg(c["chart"])}
+{_daily_html(c["chart"]["table"])}</div>
+""")
+        w += [f'<div class="card"><h3>{_e(t["title"])}</h3>{_table_html(t)}</div>\n' for t in c["tables"]]
+        if c["empty"]:
+            w.append(f'<div class="card"><p class="sub">{_e(c["empty"])}</p></div>\n')
+        w += [f'<p class="warn">{_e(x)}</p>\n' for x in c["warnings"]]
+        w.append("</section>\n")
+    w.append("<footer>" + "".join(f"<p>{_e(t)}</p>" for t in doc["footer"])
+             + "".join(f'<p class="warn">{_e(n)}</p>' for n in doc["warnings"]) + "</footer>\n</main>\n</body>\n</html>\n")
     return "".join(w)
+
+
+def render(windows, by_model, by_project, book, cfg: dict, now: datetime, tz,
+           notes: list[str], refresh_seconds: int = 60) -> str:
+    return page(document(windows, by_model, by_project, book, cfg, now, tz, notes), refresh_seconds)
 
 
 def current_summary(windows, by_model, cfg: dict, now: datetime) -> dict:

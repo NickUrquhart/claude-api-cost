@@ -1,7 +1,7 @@
 """The status folder: the one part of the data folder the sandboxed readers (menu bar app, tray) may read.
 
-limits.json and summary.json live in <data>/status/ and nothing else does, so neither sandbox can
-reach the usage history, the settings or the report. Older versions kept the two files in the data
+limits.json, summary.json and (where an app shows the report) report.json live in <data>/status/ and nothing
+else does, so neither sandbox can reach the usage history or the settings. Older versions kept the two files in the data
 folder itself: an upgrade must not leave those behind or show their stale figures.
 """
 
@@ -119,18 +119,17 @@ def test_the_menu_bar_app_reads_the_status_folder():
     assert "ratio_so_far" in swift and "plan_usd" in swift
 
 
-def test_open_report_starts_a_helper_that_opens_only_the_report():
-    """The sandboxed app can't open a file it can't read (it did nothing in 0.9.0)."""
-    import plistlib
-    swift = (ROOT / "menubar" / "main.swift").read_text()
-    folder = ROOT / "menubar" / "open-report"
-    script = (folder / "open-report").read_text()
-    assert "Contents/Helpers/Open Report.app" in swift and 'appendingPathComponent("report.html")' not in swift
-    assert '$HOME/Library/Application Support/claude-api-cost/report.html"' in script
-    assert "$1" not in script and "$@" not in script  # it takes no input
-    assert plistlib.loads((folder / "Info.plist").read_bytes())["CFBundleExecutable"] == "open-report"
+def test_the_report_window_is_native_and_reads_only_the_status_folder():
+    main, window = ((ROOT / "menubar" / f).read_text() for f in ("main.swift", "Report.swift"))
+    assert 'dataDir.appendingPathComponent("report.json")' in main and "report.html" not in main + window
+    # No web view, nothing that starts another program or opens a link, and text is never interpreted.
+    for word in ("WebKit", "WKWebView", "Process(", "NSWorkspace.shared.open", "Link(", "URLSession", "AttributedString(markdown"):
+        assert word not in window, word
+    assert not re.search(r"Text\((?!verbatim:)", window)
+    assert not (ROOT / "menubar" / "open-report").exists()
     for rel in (".github/workflows/macos.yml", "Formula/claude-api-cost.rb"):
-        assert "menubar/open-report/open-report" in (ROOT / rel).read_text(), rel
+        text = (ROOT / rel).read_text()
+        assert "menubar/*.swift" in text and "Helpers" not in text, rel
 
 
 def test_the_windows_reader_reads_the_status_folder_and_is_granted_only_that():

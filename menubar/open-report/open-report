@@ -1,7 +1,0 @@
-#!/bin/sh
-# Opens the live report. The menu bar app's sandbox stops it reading the report, and macOS doesn't let
-# it open a file it can't read, so its "Open Report" starts this instead. It takes no input: macOS drops
-# any arguments a sandboxed app passes, and it always opens the same file.
-report="$HOME/Library/Application Support/claude-api-cost/report.html"
-[ -f "$report" ] && exec /usr/bin/open "$report"
-exit 1
