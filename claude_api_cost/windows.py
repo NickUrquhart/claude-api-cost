@@ -611,7 +611,7 @@ def open_report(ddir: Path) -> bool:
         except OSError:
             continue
         try:
-            return p.wait(timeout=10) == 0
+            return p.wait(timeout=3) == 0
         except subprocess.TimeoutExpired:
             return True  # it is the tray now
     return False

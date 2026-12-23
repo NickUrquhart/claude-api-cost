@@ -24,7 +24,7 @@ def shown_by_app(ddir: Path) -> bool:
         from . import windows
         entry = windows.run_entry()  # set by `start`, and cleared by `start --no-menubar` and `stop`
         exe = ddir / windows.TRAY
-        return bool(entry) and exe.is_file() and os.path.normcase(entry.strip('"')) == os.path.normcase(os.path.abspath(exe))
+        return bool(entry) and windows.tray_can_run_in(ddir) and exe.is_file() and os.path.normcase(entry.strip('"')) == os.path.normcase(os.path.abspath(exe))
     if sys.platform != "darwin":
         return False
     from . import background  # here, not above: a refresh runs every minute and most systems don't need it

@@ -7,9 +7,9 @@ API rates).
 
 What you get:
 
-- **A live report**, in the app's own window on macOS and Windows, and in your browser on Linux: this
-  cycle's cost and projection, the comparison
-  with your plan, a daily chart, and tables per model and per project.
+- **A live report**, in the app's own window on macOS and Windows, and in your browser on
+  Linux: this cycle's cost and projection, the comparison with your plan, a daily chart, and
+  tables per model and per project.
 - **Your usage limits at a glance:** the 5-hour and weekly limits in the macOS menu bar
   or the Windows tray, coloured green, yellow, orange or red as you use them up. On Linux
   the status line shows them.
@@ -181,15 +181,16 @@ request is involved. That also means:
   Code reply;
 - a limit that has reset drops off until Claude Code reports it again.
 
-**The report** covers the last `keep_cycles` billing cycles (default 2). On macOS and
-Windows the menu bar app or tray shows it in a window of its own (up to 12 cycles), drawn from
-`status/report.json`. Point at a day in the chart to see its figures; *Daily
-figures* lists them all (on Windows, the space bar opens it too). A screen reader can't
-read the Windows window; `claude-api-cost report` prints the same figures in a terminal. Without the app (Linux, `start --no-menubar`, or a
-data folder of your own choosing) it is a page, `report.html`, which opens in your browser and reloads itself every minute.
-There is only ever one of the two files. The background job rewrites it when a Claude Code transcript or a setting changes, and at
-least every 10 minutes. Nothing accumulates: the only other file it leaves is
-`last_error.txt`, which holds the most recent failure and is deleted after the next
+**The report** covers the last `keep_cycles` billing cycles (default 2). On macOS and Windows
+the menu bar app or tray shows it in a window of its own (up to 12 cycles), drawn from
+`status/report.json`. Point at a day in the chart to see its figures; *Daily figures* lists
+them all (on Windows, the space bar opens it too). A screen reader can't read the Windows
+window; `claude-api-cost report` prints the same figures in a terminal. Without the app
+(Linux, `start --no-menubar`, or a data folder of your own choosing) it is a page,
+`report.html`, which opens in your browser and reloads itself every minute. There is only ever
+one of the two files. The background job rewrites it when a Claude Code transcript or a
+setting changes, and at least every 10 minutes. Nothing accumulates: the only other file it
+leaves is `last_error.txt`, which holds the most recent failure and is deleted after the next
 successful run.
 
 **The status line** looks like this (the model and context come from Claude Code; each
