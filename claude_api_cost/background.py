@@ -410,6 +410,17 @@ def start(prefix: Path | None, ddir: Path, menubar: bool = True, replace_statusl
     return notes
 
 
+def run_menubar() -> None:
+    """Have launchd run the menu bar app if it isn't running (after Quit, say)."""
+    import time
+    service = f"{_domain()}/{MENUBAR_LABEL}"
+    if "state = running" in (_launchctl("print", service).stdout or ""):
+        return
+    if _launchctl("kickstart", service).returncode != 0:
+        _reload(MENUBAR_LABEL, plist_path(MENUBAR_LABEL))  # not loaded; loading it starts it
+    time.sleep(2)  # until macOS lists the app as running: `open` would start a second one before that
+
+
 def stop(ddir: Path | None = None) -> list[str]:
     notes = []
     if _remove(LEGACY_BREW_LABEL):

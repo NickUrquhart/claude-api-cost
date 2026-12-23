@@ -70,3 +70,38 @@ function Assert-Removed([switch]$WithoutPython) {
     if ($left) { throw "left behind: $($left -join '; ')" }
     Write-Host 'removed: task, sign-in entry, tray, status line, data folder, sandbox profile'
 }
+
+# A control for the self-test's icon check: whether this computer lets another program (this PowerShell)
+# add a notification-area icon, with the same Windows call. Tells a fault in the tray from a runner without one.
+function Test-NotifyIcon {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    if (-not ('CiIcon' -as [type])) {
+        Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class CiIcon {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct Data {
+    public int Size; public IntPtr Window; public uint Id, Flags, Message; public IntPtr Icon;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string Tip; public uint State, StateMask;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string Info; public uint Version;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=64)] public string InfoTitle; public uint InfoFlags; public Guid Item; public IntPtr BalloonIcon;
+  }
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode)] static extern bool Shell_NotifyIconW(uint message, ref Data data);
+  public static bool Try(IntPtr window, IntPtr icon) {
+    var d = new Data { Window = window, Id = 98, Flags = 6, Icon = icon, Tip = "control" };
+    d.Size = Marshal.SizeOf(typeof(Data));
+    bool added = Shell_NotifyIconW(0, ref d);
+    if (added) Shell_NotifyIconW(2, ref d);
+    return added;
+  }
+}
+"@
+    }
+    $form = New-Object System.Windows.Forms.Form
+    try {
+        foreach ($i in 1..5) {
+            if ([CiIcon]::Try($form.Handle, [System.Drawing.SystemIcons]::Application.Handle)) { return $true }
+            Start-Sleep 1
+        }
+        return $false
+    } finally { $form.Dispose() }
+}

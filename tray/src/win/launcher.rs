@@ -199,14 +199,16 @@ pub fn run(start: Start) -> i32 {
     if start == Start::Selftest {
         return run_selftest(&exe, &dir);
     }
-    if start == Start::Report && tray::ask_running_tray_for_report() {
-        return 0;
+    if start == Start::Report {
+        if let Some(shown) = tray::ask_running_tray_for_report() {
+            return i32::from(!shown);
+        }
     }
     // One tray per sign-in; the mutex lasts as long as this process.
     match take_single_instance() {
         Some(m) => tray::hold_single_instance(m),
         // Another tray was only just starting: ask that one.
-        None => return i32::from(start == Start::Report && !tray::ask_running_tray_for_report()),
+        None => return i32::from(start == Start::Report && tray::ask_running_tray_for_report() != Some(true)),
     }
     let Some(hwnd) = tray::create(&exe, &dir) else { return 1 };
     std::thread::spawn(move || supervise_always(exe, dir, hwnd));

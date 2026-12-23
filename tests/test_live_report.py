@@ -112,11 +112,33 @@ def test_open_asks_macos_to_open_the_installed_app(tmp_path, monkeypatch):
     monkeypatch.setattr(uninstall, "homebrew_install", lambda: {"prefix": tmp_path / "brew"})
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(background, "run_menubar", lambda: calls.append("launchd first"))
     assert live.open_in_app(tmp_path)
     app = tmp_path / "brew" / "opt" / "claude-api-cost" / "libexec" / background.APP_NAME
-    assert calls == [["/usr/bin/open", "-a", str(app), "--args", "--report"]]
+    assert calls == ["launchd first", ["/usr/bin/open", "-a", str(app), "--args", "--report"]]
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1))
     assert not live.open_in_app(tmp_path)
+
+
+def test_the_menu_bar_app_is_only_ever_run_by_its_own_job(monkeypatch):
+    """One that `open` started outside launchd would outlive `stop` and `uninstall`."""
+    calls, state = [], {"print": "state = running", "kickstart": 0}
+
+    def launchctl(verb, *args):
+        calls.append(verb)
+        return subprocess.CompletedProcess(verb, state["kickstart"] if verb == "kickstart" else 0, stdout=state["print"])
+
+    monkeypatch.setattr(background, "_launchctl", launchctl)
+    monkeypatch.setattr(background, "_reload", lambda label, p: calls.append(("reload", label)))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    background.run_menubar()
+    assert calls == ["print"]
+    calls.clear(); state["print"] = "state = not running"  # after Quit
+    background.run_menubar()
+    assert calls == ["print", "kickstart"]
+    calls.clear(); state["kickstart"] = 113  # not loaded
+    background.run_menubar()
+    assert calls == ["print", "kickstart", ("reload", background.MENUBAR_LABEL)]
 
 
 def test_only_the_default_folder_with_the_app_set_up_is_shown_by_it(tmp_path, monkeypatch):

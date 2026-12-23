@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, AllowSetForegroundWindow, DispatchMessageW, FindWindowW, GetWindowThreadProcessId, GetMenuItemCount, GetMessageW, InsertMenuItemW, KillTimer, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SMTO_ABORTIFHUNG, SetTimer, TrackPopupMenu,
     TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MENUITEMINFOW, MFS_DISABLED, MFS_ENABLED, MFT_STRING,
     MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MSG, SM_CXMENUCHECK,
     SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
@@ -56,8 +56,10 @@ const ICON_ID: u32 = 1;
 /// up to date. Used instead of acting at once wherever the window procedure might have been
 /// re-entered while the App is borrowed (Shell_NotifyIconW can pump messages).
 const WM_REFRESH: u32 = WM_APP + 3;
-/// Posted by `claude-api-cost-tray.exe --report`: show the report window.
+/// Sent by `claude-api-cost-tray.exe --report`: show the report window.
 const WM_REPORT: u32 = WM_APP + 4;
+/// The answer to it. (A window that doesn't know the message answers 0.)
+const SHOWN: LRESULT = 1;
 const CLASS: &str = "ClaudeApiCostTray";
 const UPDATE_TIMER: usize = 2;
 /// One-shot: look again shortly (after a failure, or once a scale or Explorer change has settled).
@@ -173,19 +175,22 @@ pub fn post_report(hwnd: isize, r: Report) {
     unsafe { PostMessageW(hwnd as HWND, WM_DISPLAY, 0, 0) };
 }
 
-/// Ask the tray that is running to show its report window. False if there is none.
-pub fn ask_running_tray_for_report() -> bool {
-    // SAFETY: finds our own window class and posts it a message that carries nothing. The tray may come to the
+/// Ask the tray that is running to show its report window: None if there is none, and Some(false) if it
+/// doesn't answer (a version from before it had one, about to be replaced, or one that is stuck).
+pub fn ask_running_tray_for_report() -> Option<bool> {
+    // SAFETY: finds our own window class and sends it a message that carries nothing. The tray may come to the
     // front only if the program the user is in (this one) allows it.
     unsafe {
         let hwnd = FindWindowW(wide(CLASS).as_ptr(), null());
         if hwnd.is_null() {
-            return false;
+            return None;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
         AllowSetForegroundWindow(pid);
-        PostMessageW(hwnd, WM_REPORT, 0, 0) != 0
+        let mut answer = 0;
+        let sent = SendMessageTimeoutW(hwnd, WM_REPORT, 0, 0, SMTO_ABORTIFHUNG, 3000, &mut answer);
+        Some(sent != 0 && answer == SHOWN as usize)
     }
 }
 
@@ -571,7 +576,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_REPORT => {
             window::show();
-            0
+            SHOWN
         }
         WM_TIMER if wparam == UPDATE_TIMER => {
             if with_app(|app| hand_over_if_updated(app)).unwrap_or(false) {

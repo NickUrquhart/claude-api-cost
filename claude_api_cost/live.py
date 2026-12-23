@@ -61,6 +61,7 @@ def open_in_app(ddir: Path) -> bool:
     hb = uninstall.homebrew_install()
     try:
         bundle = background.program_paths(hb["prefix"] if hb else None)[1].parent.parent.parent
+        background.run_menubar()  # by its own job, so that `stop` and `uninstall` stop it, and there is only ever one
         r = subprocess.run(["/usr/bin/open", "-a", str(bundle), "--args", "--report"], capture_output=True, timeout=30)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False

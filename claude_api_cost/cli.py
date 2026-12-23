@@ -528,7 +528,8 @@ def cmd_open(args):
     if live.shown_by_app(ddir):
         if live.open_in_app(ddir):
             return 0
-        print("The app could not be opened. Try: claude-api-cost start, or see the figures with: claude-api-cost report")
+        print("The app could not be opened. If it was updated just now, try again in a minute. To see the figures here:\n"
+              "claude-api-cost report. For a page in the browser instead of the app: claude-api-cost start --no-menubar")
         return 1
     print(out)
     if not webbrowser.open(out.as_uri()):

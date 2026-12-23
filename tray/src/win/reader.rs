@@ -44,13 +44,16 @@ pub fn run(pipe: HANDLE, dir: &Path) -> i32 {
         // The report, only when its file has changed.
         let stamp = std::fs::metadata(&report_file).ok().map(|m| (m.modified().ok(), m.len()));
         if stamp.is_some() && stamp != report_seen {
-            if let Some(r) = read_json_up_to(&report_file, report::MAX_REPORT as u64).as_ref().and_then(report::from_json) {
+            let json = read_json_up_to(&report_file, report::MAX_REPORT as u64);
+            if json.is_some() {
+                report_seen = stamp; // otherwise (a virus scanner has it open, say) try again next time
+            }
+            if let Some(r) = json.as_ref().and_then(report::from_json) {
                 let bytes = report::encode(&r);
                 if bytes.len() <= report::MAX_REPORT && !send(pipe, &bytes) {
                     return 0;
                 }
             }
-            report_seen = stamp;
         }
         let t = now();
         let s = model::state(read_json(&status.join("limits.json")).as_ref(), read_json(&status.join("summary.json")).as_ref(), t);

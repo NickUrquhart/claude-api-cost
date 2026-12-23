@@ -301,7 +301,13 @@ unsafe fn paint(hwnd: HWND) {
         let page = if w.page.ops.is_empty() {
             let text = w.view.stale.clone().unwrap_or_else(|| WAITING.into());
             let at = page::Rect { x: 0, y: 0, w: size.0, h: size.1 };
-            blank = Page { ops: vec![Op::Text { at, font: Font::Body, ink: page::Ink::Muted, align: Align::Centre, text }], ..Page::default() };
+            let below = page::Rect { y: 24 * w.view.dpi as i32 / 96, ..at };
+            let line = |at, text| Op::Text { at, font: Font::Body, ink: page::Ink::Muted, align: Align::Centre, text };
+            let mut ops = vec![line(at, text)];
+            if w.view.stale.is_some() {
+                ops.push(line(below, "For a page in the browser instead: claude-api-cost start --no-menubar".into()));
+            }
+            blank = Page { ops, ..Page::default() };
             &blank
         } else {
             &w.page

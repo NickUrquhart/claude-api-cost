@@ -88,6 +88,7 @@ jobs:
           . packaging/windows/ci-checks.ps1
           # The tray and its sandboxed reader: exactly two processes.
           Wait-For { @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Count -eq 2 } 'the tray and its sandboxed reader' 60
+          if (-not (Test-NotifyIcon)) { throw 'the icon control (used by the Arm64 job) does not work here' }
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           Add-Type @"
           using System; using System.Runtime.InteropServices;
@@ -185,8 +186,14 @@ jobs:
           $p = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--selftest' -Wait -PassThru `
                  -RedirectStandardOutput selftest.txt
           Get-Content selftest.txt
-          Get-Process explorer -ErrorAction SilentlyContinue | Format-Table Id, SessionId, StartTime, Responding
-          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
+          . packaging/windows/ci-checks.ps1
+          Get-Process explorer, pwsh -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, SessionId, StartTime
+          $control = Test-NotifyIcon
+          Write-Host "exit code $($p.ExitCode); another program can show an icon on this runner: $control"
+          # Where no program can show an icon, that one line may fail. Everything else must pass, everywhere.
+          $lines = Get-Content selftest.txt
+          $failed = @($lines | Where-Object { $_ -like 'FAIL *' -and ($control -or $_ -notlike 'FAIL the helper can show the icon*') })
+          if ($failed.Count -or @($lines | Where-Object { $_ -like 'PASS *' }).Count -lt 12) { throw "self-test: $($failed -join '; ')" }
 
   python:
     runs-on: windows-latest

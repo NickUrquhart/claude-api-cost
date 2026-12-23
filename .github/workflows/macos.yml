@@ -69,6 +69,52 @@ jobs:
                   sys.exit(f"unexpected entitlements in the {what}: {got}")
           PY
 
+      - name: "`open` shows the report in the one app launchd runs, and `stop` stops it"
+        run: |
+          cat > "$RUNNER_TEMP/windows.swift" <<'SWIFT'
+          // How many ordinary windows a process has on screen.
+          import CoreGraphics
+          let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+          print(all.filter { $0[kCGWindowOwnerPID as String] as? Int == Int(CommandLine.arguments[1]) && $0[kCGWindowLayer as String] as? Int == 0 }.count)
+          SWIFT
+          swiftc -o "$RUNNER_TEMP/windows" "$RUNNER_TEMP/windows.swift"
+          status="$HOME/Library/Application Support/claude-api-cost/status"
+          mkdir -p "$status" && cp tests/data/report.json "$status/"
+          python - "$RUNNER_TEMP" <<'PY'
+          import subprocess, sys, time
+          from pathlib import Path
+          sys.path.insert(0, ".")
+          from claude_api_cost import background as b, live
+          tmp = Path(sys.argv[1])
+          exe = tmp / b.APP_NAME / "Contents/MacOS" / b.EXECUTABLE
+          b.program_paths = lambda prefix: (Path("/usr/bin/true"), exe)
+          data = Path.home() / "Library/Application Support/claude-api-cost"
+          job = b.jobs(None, data)[b.MENUBAR_LABEL]
+          b._install(b.MENUBAR_LABEL, dict(job, RunAtLoad=False))  # set up but not running, as after Quit
+
+          def pids():
+              return subprocess.run(["pgrep", "-f", f"^{exe}"], capture_output=True, text=True).stdout.split()
+
+          def shown(want, what):
+              for _ in range(30):
+                  got = pids()
+                  windows = [int(subprocess.run([tmp / "windows", p], capture_output=True, text=True).stdout or 0) for p in got]
+                  if windows == want:
+                      print("ok:", what); return got
+                  time.sleep(1)
+              sys.exit(f"{what}: processes {got}, windows {windows}, wanted {want}")
+
+          shown([], "not running to begin with")
+          assert live.open_in_app(data)
+          first = shown([1], "one app, with the report window")
+          assert "state = running" in b._launchctl("print", f"{b._domain()}/{b.MENUBAR_LABEL}").stdout
+          assert live.open_in_app(data)
+          time.sleep(3)
+          assert shown([1], "still one app and one window") == first
+          print(b.stop(data))
+          shown([], "gone after stop")
+          PY
+
       - name: Formula syntax
         # `brew audit` and `brew style` are left out: they need the formula inside a tap, and the
         # tagged revision it pins is only fetchable after the release is made.
