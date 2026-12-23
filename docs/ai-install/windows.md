@@ -102,7 +102,7 @@ person the tray has no limit figures until this tool's is used, and use
   change its data and can't start programs.
 - `schtasks /Query /TN "claude-api-cost refresh" /V /FO LIST` shows the task.
 - A refresh runs, and nothing failed. Run `claude-api-cost refresh --force --verbose`: it
-  prints `Report updated: ...`. Then `report.html` and `status\summary.json` exist in
+  prints `Report updated: ...`. Then `status\report.json` and `status\summary.json` exist in
   `$env:LOCALAPPDATA\claude-api-cost` (`generated_at` in the latter is the time of that
   refresh, in Unix seconds), and there is no `last_error.txt`. The task runs every minute,
   but the report is only rewritten when something has changed or after 10 minutes, so
@@ -117,7 +117,7 @@ person the tray has no limit figures until this tool's is used, and use
 - `claude-api-cost update --check` answers.
 - Ask the person to turn the icon on under **Settings › Personalisation › Taskbar ›
   Other system tray icons › claude-api-cost-tray.exe**, and to say whether they see it.
-- `claude-api-cost open` shows the report.
+- `claude-api-cost open` shows the report in the tray's own window.
 - The download folder is gone.
 
 Then tell the person what INSTALL-WITH-AI.md asks you to.

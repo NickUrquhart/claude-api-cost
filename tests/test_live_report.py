@@ -62,23 +62,61 @@ def test_an_idle_refresh_with_the_app_rewrites_nothing(mac):
 def test_open_brings_up_the_app_and_no_browser(mac, monkeypatch, capsys):
     ddir, _app = mac
     opened = []
-    monkeypatch.setattr(live, "open_in_app", lambda: opened.append(1) or True)
+    monkeypatch.setattr(live, "open_in_app", lambda d: opened.append(1) or True)
     monkeypatch.setattr(cli.webbrowser._load(), "open", lambda url: pytest.fail("a browser was opened"))
     assert _run(ddir, "open") == 0 and opened == [1]
     assert (ddir / "status" / "report.json").exists()  # written first if there was none
-    monkeypatch.setattr(live, "open_in_app", lambda: False)
+    monkeypatch.setattr(live, "open_in_app", lambda d: False)
     assert _run(ddir, "open") == 1 and "claude-api-cost start" in capsys.readouterr().out
+
+
+def test_on_windows_the_tray_set_up_in_this_folder_shows_it(tmp_path, monkeypatch):
+    from claude_api_cost import windows
+    ddir = tmp_path / "claude-api-cost"
+    ddir.mkdir()
+    monkeypatch.setattr(sys, "platform", "win32")
+    entry = {"is": f'"{ddir / windows.TRAY}"'}
+    monkeypatch.setattr(windows, "run_entry", lambda: entry["is"])
+    assert not live.shown_by_app(ddir)  # the program is missing (quarantined, say): keep the page
+    (ddir / windows.TRAY).write_bytes(b"x")
+    assert live.shown_by_app(ddir) and not live.shown_by_app(tmp_path / "other")
+    entry["is"] = None  # --no-menubar, or stopped
+    assert not live.shown_by_app(ddir)
+
+
+def test_on_windows_open_runs_the_tray_with_report(tmp_path, monkeypatch):
+    from claude_api_cost import windows
+    calls = []
+
+    class Popen:
+        result = 0
+
+        def __init__(self, cmd, **kw):
+            calls.append(cmd)
+
+        def wait(self, timeout):
+            if self.result is None:
+                raise subprocess.TimeoutExpired("tray", timeout)
+            return self.result
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    assert windows.open_report(tmp_path) and calls == [[str(tmp_path / windows.TRAY), "--report"]]
+    Popen.result = None  # none was running: this one is the tray now
+    assert windows.open_report(tmp_path)
+    Popen.result = 2  # a tray program too old to know --report
+    assert not windows.open_report(tmp_path)
 
 
 def test_open_asks_macos_to_open_the_installed_app(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(uninstall, "homebrew_install", lambda: {"prefix": tmp_path / "brew"})
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
-    assert live.open_in_app()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert live.open_in_app(tmp_path)
     app = tmp_path / "brew" / "opt" / "claude-api-cost" / "libexec" / background.APP_NAME
     assert calls == [["/usr/bin/open", "-a", str(app), "--args", "--report"]]
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1))
-    assert not live.open_in_app()
+    assert not live.open_in_app(tmp_path)
 
 
 def test_only_the_default_folder_with_the_app_set_up_is_shown_by_it(tmp_path, monkeypatch):
@@ -142,3 +180,8 @@ def test_a_folder_name_that_is_not_text_does_not_stop_the_report(tmp_path):
 def test_the_apps_and_the_writer_agree_on_the_limits():
     swift = (background.Path(__file__).resolve().parents[1] / "menubar" / "Report.swift").read_text(encoding="utf-8")
     assert f"maxBytes = {dashboard.MAX_DOCUMENT:_}" in swift and f"doc.version == {dashboard.DOCUMENT_VERSION}" in swift
+    rust = (background.Path(__file__).resolve().parents[1] / "tray" / "src" / "report.rs").read_text(encoding="utf-8")
+    for name, value in (("MAX_REPORT: usize", f"{dashboard.MAX_DOCUMENT:_}"), ("VERSION: f64", f"{dashboard.DOCUMENT_VERSION}.0"),
+                        ("MAX_TEXT: usize", dashboard.MAX_TEXT), ("MAX_ROWS: usize", dashboard.MAX_ROWS),
+                        ("MAX_CYCLES: usize", dashboard.MAX_CYCLES)):
+        assert f"const {name} = {value};" in rust, name

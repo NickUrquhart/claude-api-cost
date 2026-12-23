@@ -7,7 +7,7 @@ API rates).
 
 What you get:
 
-- **A live report**, in the app's own window on macOS and in your browser elsewhere: this cycle's cost and projection, the comparison
+- **A live report**, in the app's own window on macOS and Windows, and in your browser on Linux: this cycle's cost and projection, the comparison
   with your plan, a daily chart, and tables per model and per project.
 - **Your usage limits at a glance:** the 5-hour and weekly limits in the macOS menu bar
   or the Windows tray, coloured green, yellow, orange or red as you use them up. On Linux
@@ -180,10 +180,11 @@ request is involved. That also means:
   Code reply;
 - a limit that has reset drops off until Claude Code reports it again.
 
-**The report** covers the last `keep_cycles` billing cycles (default 2). On macOS the menu bar
-app shows it in a window of its own (up to 12 cycles), drawn from `status/report.json`.
-Without the app (Windows, Linux, `start --no-menubar`, or a data folder of your own choosing)
-it is a page, `report.html`, which opens in your browser and reloads itself every minute.
+**The report** covers the last `keep_cycles` billing cycles (default 2). On macOS and
+Windows the menu bar app or tray shows it in a window of its own (up to 12 cycles), drawn from
+`status/report.json`. Point at a day in the chart to see its figures; *Daily
+figures* lists them all (on Windows, the space bar opens it too). Without the app (Linux, `start --no-menubar`, or a
+data folder of your own choosing) it is a page, `report.html`, which opens in your browser and reloads itself every minute.
 There is only ever one of the two files. The background job rewrites it when a Claude Code transcript or a setting changes, and at
 least every 10 minutes. Nothing accumulates: the only other file it leaves is
 `last_error.txt`, which holds the most recent failure and is deleted after the next
@@ -426,14 +427,14 @@ was expected, and unknown keys are kept.
 | | macOS | Windows | Linux |
 |---|---|---|---|
 | Program | `$(brew --prefix)/opt/claude-api-cost` | `~\scoop\apps\claude-api-cost` | `~/.local/lib/claude-api-cost`, command in `~/.local/bin` |
-| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray program) | `~/.local/share/claude-api-cost` |
+| Settings, usage data, report | `~/Library/Application Support/claude-api-cost` | `%LOCALAPPDATA%\claude-api-cost` (also holds the tray and background job programs) | `~/.local/share/claude-api-cost` |
 | Background job | `~/Library/LaunchAgents/local.claude-api-cost.refresh.plist` | Task Scheduler: `claude-api-cost refresh` (every minute, no window) | `~/.config/systemd/user/claude-api-cost-refresh.{service,timer}` |
 | Menu bar item / tray icon at login | `~/Library/LaunchAgents/local.claude-api-cost.menubar.plist` | Settings › Apps › Startup: `claude-api-cost` | none |
 | Sandbox | `~/Library/Containers/local.claude-api-cost.menubar` | `%LOCALAPPDATA%\Packages\claude-api-cost.tray` | none (no tray program) |
 | Status line | `statusLine` in Claude Code's `settings.json` | the same | the same |
 
-Inside the data folder, `status/` holds `limits.json`, `summary.json` and, on macOS with the
-menu bar app, `report.json`: the only files the menu bar app and tray can read. While the database is open you may also see
+Inside the data folder, `status/` holds `limits.json`, `summary.json` and, where the
+app shows the report, `report.json`: the only files the menu bar app and tray can read. While the database is open you may also see
 `usage.sqlite-wal` and `usage.sqlite-shm` beside it.
 
 To use another data folder, set `CLAUDE_API_COST_HOME` or pass `--data-dir` before the
@@ -470,7 +471,7 @@ you change it.
     receives the text.
 
   Nothing else is sent.
-- **The report is inert.** The macOS window is made of plain native controls, with no web view.
+- **The report is inert.** The app's window is drawn natively on macOS and Windows, with no web view.
   The HTML page runs no JavaScript and loads nothing from the network: a
   Content-Security-Policy blocks both. Every name taken from your data is shown as plain text.
 - **The menu bar item can't go online.** It runs in Apple's App Sandbox without the
@@ -481,12 +482,13 @@ you change it.
   `codesign -d --entitlements - "$(brew --prefix)/opt/claude-api-cost/libexec/Claude API Cost.app"`.
 - **The Windows tray reads your data in a sandbox.** Windows won't let a sandboxed
   program show a tray icon, so the tray is two processes:
-  - The part that reads `limits.json` and `summary.json` runs in an AppContainer with no
+  - The part that reads the three files in `status` (your limits, this cycle's summary and the
+    report) runs in an AppContainer with no
     capabilities, inside a job that stops it starting programs. It can read only the
     `status` folder inside the data folder. It can't go online, read anything else, or
     change that folder.
   - It sends only the text to display to a small helper outside the sandbox. The helper
-    checks every line, then shows the icon and menu. It reads no files and has no network
+    checks every line, then shows the icon, menu and report window. It reads no data files and has no network
     code.
 
   `claude-api-cost check-sandbox` tries each of those forbidden actions from inside the

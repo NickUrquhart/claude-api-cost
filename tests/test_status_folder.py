@@ -134,7 +134,12 @@ def test_the_report_window_is_native_and_reads_only_the_status_folder():
 
 def test_the_windows_reader_reads_the_status_folder_and_is_granted_only_that():
     win = ROOT / "tray" / "src" / "win"
-    assert 'status.join("limits.json")' in (win / "reader.rs").read_text()
+    reader = (win / "reader.rs").read_text()
+    assert 'status.join("limits.json")' in reader and 'status.join("report.json")' in reader
+    # The helper, outside the sandbox, reads no data file and opens nothing: it draws what the reader sends.
+    for name in ("tray.rs", "window.rs", "launcher.rs"):
+        code = (win / name).read_text().split("#[cfg(test)]")[0]
+        assert "read_json" not in code and "ShellExecute" not in code and "report.json" not in code and "fs::read" not in code, name
     sandbox = (win / "sandbox.rs").read_text()
     # The data folder itself is never granted, only revoked (an older version granted it).
     assert "grant_folder(&status, sid)" in sandbox and "revoke_folder(dir, sid)" in sandbox

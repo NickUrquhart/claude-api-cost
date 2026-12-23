@@ -1,5 +1,5 @@
 //! The helper, outside the sandbox. It sets the sandbox up, starts the reader inside it (and
-//! restarts it if it stops), shows what the reader sends, and opens the report when asked.
+//! restarts it if it stops), shows what the reader sends (the icon, its menu and the report window).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,8 @@ use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::Threading::{CreateMutexW, TerminateProcess, WaitForSingleObject, INFINITE};
 
 use super::util::{locations, wide};
-use super::{sandbox, selftest, tray};
-use crate::frame::{self, Display};
+use super::{sandbox, selftest, tray, window};
+use crate::frame::{self, Display, Update};
 
 /// After this many failures in a row the icon says so, rather than showing old figures.
 const QUIET_FAILURES: u32 = 6;
@@ -38,7 +38,10 @@ fn read_exact(pipe: HANDLE, mut buf: &mut [u8]) -> bool {
 /// Show each update from the reader. Returns when it stops or breaks the framing; an update
 /// with invalid content is skipped and the previous display stays (see frame::relay).
 fn relay(pipe: HANDLE, hwnd: isize) {
-    frame::relay(|buf| read_exact(pipe, buf), |d| tray::post(hwnd, d));
+    frame::relay(|buf| read_exact(pipe, buf), |u| match u {
+        Update::Display(d) => tray::post(hwnd, d),
+        Update::Report(r) => tray::post_report(hwnd, r),
+    });
 }
 
 fn close(child: &sandbox::Child) {
@@ -176,22 +179,40 @@ fn take_single_instance() -> Option<HANDLE> {
     None
 }
 
-pub fn run(selftest: bool) -> i32 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// At sign-in, and by `claude-api-cost start`.
+    Quiet,
+    /// `claude-api-cost open`: a running tray shows the report; otherwise this one starts and does.
+    Report,
+    /// By an older build handing over to this one, which had the report open.
+    TakeOver,
+    Selftest,
+}
+
+pub fn run(start: Start) -> i32 {
     let Some((exe, dir)) = locations() else {
         let _ = writeln!(std::io::stdout(),
                          "FAIL location: run this from claude-api-cost's data folder (`claude-api-cost start` puts it there)");
         return 2;
     };
-    if selftest {
+    if start == Start::Selftest {
         return run_selftest(&exe, &dir);
+    }
+    if start == Start::Report && tray::ask_running_tray_for_report() {
+        return 0;
     }
     // One tray per sign-in; the mutex lasts as long as this process.
     match take_single_instance() {
         Some(m) => tray::hold_single_instance(m),
-        None => return 0,
+        // Another tray was only just starting: ask that one.
+        None => return i32::from(start == Start::Report && !tray::ask_running_tray_for_report()),
     }
     let Some(hwnd) = tray::create(&exe, &dir) else { return 1 };
     std::thread::spawn(move || supervise_always(exe, dir, hwnd));
+    if start != Start::Quiet {
+        window::show();
+    }
     tray::run_loop()
 }
 

@@ -526,7 +526,7 @@ def cmd_open(args):
         args.force, args.verbose = True, False
         cmd_refresh(args)
     if live.shown_by_app(ddir):
-        if live.open_in_app():
+        if live.open_in_app(ddir):
             return 0
         print("The app could not be opened. Try: claude-api-cost start, or see the figures with: claude-api-cost report")
         return 1

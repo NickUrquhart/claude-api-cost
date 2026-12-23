@@ -1,6 +1,6 @@
 """Where the live report is: in the app's own window, or an HTML page where there is no app. Never both.
 
-The menu bar app draws status/report.json. Without the app (Linux, `start --no-menubar`, a data folder of
+The macOS menu bar app and the Windows tray draw status/report.json. Without them (Linux, `start --no-menubar`, a data folder of
 your own choosing, a plain pip install) the report is report.html, opened in a browser. Each is one file,
 replaced in place, and writing one removes the other.
 """
@@ -20,6 +20,11 @@ FILE = "report.json"
 
 def shown_by_app(ddir: Path) -> bool:
     """Is the app set up here, and is this the data folder it shows?"""
+    if sys.platform == "win32":
+        from . import windows
+        entry = windows.run_entry()  # set by `start`, and cleared by `start --no-menubar` and `stop`
+        exe = ddir / windows.TRAY
+        return bool(entry) and exe.is_file() and os.path.normcase(entry.strip('"')) == os.path.normcase(os.path.abspath(exe))
     if sys.platform != "darwin":
         return False
     from . import background  # here, not above: a refresh runs every minute and most systems don't need it
@@ -47,8 +52,11 @@ def write(ddir: Path, doc: dict, refresh_seconds: int) -> Path:
     return page
 
 
-def open_in_app() -> bool:
+def open_in_app(ddir: Path) -> bool:
     """Bring up the app's report window: a running app is asked to, and otherwise it starts with it open."""
+    if sys.platform == "win32":
+        from . import windows
+        return windows.open_report(ddir)
     from . import background, uninstall
     hb = uninstall.homebrew_install()
     try:

@@ -594,6 +594,21 @@ def _start_tray(exe: Path, ddir: Path) -> None:
             continue
 
 
+def open_report(ddir: Path) -> bool:
+    """Have the tray show its report window: it passes this on to the one running and ends, or else stays as the tray."""
+    for flags in (DETACHED | BREAKAWAY, DETACHED):
+        try:
+            p = subprocess.Popen([str(ddir / TRAY), "--report"], cwd=str(ddir), creationflags=flags, close_fds=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            continue
+        try:
+            return p.wait(timeout=10) == 0
+        except subprocess.TimeoutExpired:
+            return True  # it is the tray now
+    return False
+
+
 def _sha256(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 

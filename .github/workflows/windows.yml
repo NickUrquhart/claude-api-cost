@@ -30,6 +30,8 @@ jobs:
 
       - name: Unit tests, and icon previews
         working-directory: tray
+        env:
+          REPORT_PREVIEW: target   # the report page as Windows draws it, for the pictures step
         run: |
           cargo test --locked
           cargo test --locked -- --ignored preview
@@ -67,8 +69,9 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $dir 'status') | Out-Null
           Set-Content (Join-Path $dir 'status\limits.json') ('{"five_hour": {"used_percentage": 63.2, "resets_at": ' + ($now + 9000) + '}, "seven_day": {"used_percentage": 91.0, "resets_at": ' + ($now + 345600) + '}, "updated_at": ' + ($now - 120) + '}')
           Set-Content (Join-Path $dir 'status\summary.json') '{"cost": 1234.56, "projected": 2500.4, "ratio": 12.5, "plan": "Claude Max", "cycle": "1 – 30 Nov 2026"}'
-          Set-Content (Join-Path $dir 'report.html') '<!doctype html><title>report</title>'
-          $helper = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -PassThru
+          Copy-Item tests/data/report.json (Join-Path $dir 'status')
+          # As `claude-api-cost open` starts it when no tray is running: the tray, with the report open.
+          $helper = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--report' -PassThru
           . packaging/windows/ci-checks.ps1
           # The tray and its sandboxed reader: exactly two processes.
           Wait-For { @(Get-Process claude-api-cost-tray -ErrorAction SilentlyContinue).Count -eq 2 } 'the tray and its sandboxed reader' 60
@@ -78,6 +81,10 @@ jobs:
           public static class W {
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string n);
             [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+            public struct R { public int L, T, Right, B; }
           }
           "@
           function Shot($name) {
@@ -89,6 +96,30 @@ jobs:
             $g.CopyFromScreen($b.Width - $w, $b.Height - $h, 0, 0, $bmp.Size)
             $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
           }
+          function Get-Report { $r = [W]::FindWindowW('ClaudeApiCostReport', 'Claude API Cost'); if ($r -ne [IntPtr]::Zero -and [W]::IsWindowVisible($r)) { $r } }
+          # The window itself (not the desktop), and how much of it is in the bars' blue (light or dark).
+          function Get-Blue($name) {
+            $r = New-Object W+R; $win = Get-Report
+            if (-not $win) { return 0 }
+            [W]::GetWindowRect($win, [ref]$r) | Out-Null
+            $bmp = New-Object System.Drawing.Bitmap ($r.Right - $r.L), ($r.B - $r.T)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $dc = $g.GetHdc(); [W]::PrintWindow($win, $dc, 2) | Out-Null; $g.ReleaseHdc($dc)
+            $n = 0
+            for ($y = 0; $y -lt $bmp.Height; $y += 5) { for ($x = 0; $x -lt $bmp.Width; $x += 5) {
+              if (($bmp.GetPixel($x, $y).ToArgb() -band 0xffffff) -in 0x2563c9, 0x5b94ec) { $n++ } } }
+            $bmp.Save((Join-Path $env:GITHUB_WORKSPACE $name)); $g.Dispose(); $bmp.Dispose()
+            $n
+          }
+          Wait-For { (Get-Blue 'screen-report.png') -gt 50 } 'the report window to draw the report the sandboxed reader sent' 60
+          # Closed, and asked for again as `claude-api-cost open` does with a tray running: that tray shows it.
+          [W]::PostMessageW((Get-Report), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          Wait-For { -not (Get-Report) } 'the report window to close' 20
+          $again = Start-Process (Join-Path $dir 'claude-api-cost-tray.exe') -ArgumentList '--report' -PassThru -Wait
+          if ($again.ExitCode -ne 0) { throw "--report exited with $($again.ExitCode)" }
+          Wait-For { (Get-Blue 'screen-report.png') -gt 50 } 'the running tray to show the report again' 20
+          if ($helper.HasExited) { throw 'closing the report ended the tray' }
+          [W]::PostMessageW((Get-Report), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
           Shot 'screen-tray.png'
           $h = [W]::FindWindowW('ClaudeApiCostTray', 'Claude API Cost')
           if ($h -eq [IntPtr]::Zero) { Write-Host 'tray window not found'; exit 1 }
@@ -108,7 +139,7 @@ jobs:
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Drawing
-          $files = @('tray/target/icon-preview.bmp') + (Get-ChildItem screen-*.png -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $files = @('tray/target/icon-preview.bmp') + (Get-ChildItem tray/target/report-*.bmp -ErrorAction SilentlyContinue | ForEach-Object FullName) + (Get-ChildItem screen-*.png -ErrorAction SilentlyContinue | ForEach-Object FullName)
           foreach ($f in $files) {
             if (-not (Test-Path $f)) { continue }
             $img = [System.Drawing.Image]::FromFile((Resolve-Path $f))
@@ -195,7 +226,8 @@ jobs:
           Assert-Installed
           claude-api-cost check-sandbox
           if ($LASTEXITCODE -ne 0) { throw "sandbox check failed" }
-          Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
+          Wait-For { Test-Path (Join-Path $Data 'status\report.json') } 'the scheduled refresh to write the report for the tray' 150
+          if (Test-Path (Join-Path $Data 'report.html')) { throw 'the report was written twice' }
           if (Test-Path (Join-Path $Data 'last_error.txt')) { Get-Content (Join-Path $Data 'last_error.txt'); throw "refresh failed" }
 
       - name: Status line through Git Bash and PowerShell
@@ -244,7 +276,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "scoop update failed" }
           if (-not (Test-Path (Join-Path $env:USERPROFILE 'scoop/apps/claude-api-cost/99.0.0'))) { throw "not updated" }
           Assert-Installed
-          if (-not (Test-Path (Join-Path $Data 'report.html'))) { throw "the data folder was cleaned up by an update" }
+          if (-not (Test-Path (Join-Path $Data 'status\report.json'))) { throw "the data folder was cleaned up by an update" }
           Write-Host 'update: everything still in place'
 
       - name: The tray hands over to an updated build
@@ -286,7 +318,7 @@ jobs:
           if (-not (Test-Path "$apps/99.1.0")) { throw "not updated" }
           if (Test-Path "$apps/99.0.0") { throw "the old version was not cleaned up" }
           Assert-Installed
-          if (-not (Test-Path (Join-Path $Data 'report.html'))) { throw "the data folder was lost" }
+          if (-not (Test-Path (Join-Path $Data 'status\report.json'))) { throw "the data folder was lost" }
           Write-Host 'update: newer release installed, old version cleaned up, everything in place'
 
       - name: scoop uninstall removes everything
@@ -318,12 +350,13 @@ jobs:
           claude-api-cost init      # writes config.json
           claude-api-cost start
           Assert-Installed
-          Wait-For { Test-Path (Join-Path $Data 'report.html') } 'the scheduled refresh to write the report'
+          Wait-For { Test-Path (Join-Path $Data 'status\report.json') } 'the scheduled refresh to write the report for the tray' 150
+          if (Test-Path (Join-Path $Data 'report.html')) { throw 'the report was written twice' }
           # Its `scoop uninstall` step runs the manifest's hook, which must leave the data alone.
           claude-api-cost uninstall --yes --keep-data
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
           Write-Host "data folder after: $(if (Test-Path $Data) { (Get-ChildItem -Force $Data).Name -join ', ' } else { 'gone' })"
-          foreach ($f in 'config.json', 'report.html', 'status\summary.json') {
+          foreach ($f in 'config.json', 'status\report.json', 'status\summary.json') {
             if (-not (Test-Path (Join-Path $Data $f))) { throw "--keep-data lost $f" }
           }
           $left = @()

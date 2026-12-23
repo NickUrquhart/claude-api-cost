@@ -3,6 +3,7 @@
 //! dropped. Colours are never sent, only the band, which the helper turns into its own colours.
 
 use crate::model::{Band, Icon, Line};
+use crate::report::{self, Report};
 
 pub const MAX_FRAME: usize = 8 * 1024;
 const MAX_TEXT: usize = 120;
@@ -23,6 +24,13 @@ pub struct Display {
     pub meter: Option<(u32, Band)>,
     pub tip: Vec<String>,
     pub lines: Vec<Line>,
+}
+
+/// One update from the reader: the icon and menu's text, or the report.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Update {
+    Display(Display),
+    Report(Report),
 }
 
 fn band_code(b: Band) -> char {
@@ -157,22 +165,23 @@ pub fn decode(bytes: &[u8]) -> Option<Display> {
 /// broken the framing (a length over the limit, or a frame cut short): the stream can't be
 /// trusted after that. A frame that is complete but has invalid content is just skipped, so
 /// the previous display stays up; one bad update doesn't cost the reader its restart budget.
-pub fn relay(mut read: impl FnMut(&mut [u8]) -> bool, mut show: impl FnMut(Display)) {
+pub fn relay(mut read: impl FnMut(&mut [u8]) -> bool, mut show: impl FnMut(Update)) {
     loop {
         let mut len = [0u8; 4];
         if !read(&mut len) {
             return;
         }
         let n = u32::from_le_bytes(len) as usize;
-        if n > MAX_FRAME {
+        if n > report::MAX_REPORT {
             return;
         }
         let mut buf = vec![0u8; n];
         if !read(&mut buf) {
             return;
         }
-        if let Some(d) = decode(&buf) {
-            show(d);
+        let update = if report::is_report(&buf) { report::decode(&buf).map(Update::Report) } else { decode(&buf).map(Update::Display) };
+        if let Some(u) = update {
+            show(u);
         }
     }
 }
@@ -259,7 +268,10 @@ mod tests {
                 at += buf.len();
                 true
             },
-            |d| shown.push(d),
+            |u| match u {
+                Update::Display(d) => shown.push(d),
+                Update::Report(_) => panic!("no report was sent"),
+            },
         );
         shown
     }
@@ -293,7 +305,7 @@ mod tests {
         let good = encode(&icon, &tip, &lines);
         // A length over the limit: stop there, even though a valid frame follows.
         let mut stream = framed(&good);
-        stream.extend_from_slice(&((MAX_FRAME as u32) + 1).to_le_bytes());
+        stream.extend_from_slice(&((report::MAX_REPORT as u32) + 1).to_le_bytes());
         stream.extend(framed(&good));
         assert_eq!(run_relay(&stream).len(), 1);
         // A frame cut short, or a cut-short length, ends it too.
@@ -303,10 +315,29 @@ mod tests {
         assert_eq!(run_relay(&[1, 0]).len(), 0);
         assert_eq!(run_relay(&[]).len(), 0);
         // The largest allowed length is accepted as framing (its content is judged separately).
-        let mut stream = (MAX_FRAME as u32).to_le_bytes().to_vec();
-        stream.extend(vec![b'a'; MAX_FRAME]);
+        let mut stream = (report::MAX_REPORT as u32).to_le_bytes().to_vec();
+        stream.extend(vec![b'a'; report::MAX_REPORT]);
         stream.extend(framed(&good));
         assert_eq!(run_relay(&stream).len(), 1);
+    }
+
+    #[test]
+    fn reports_and_display_text_share_the_pipe() {
+        let (icon, tip, lines) = sample();
+        let sent = report::tests::sample();
+        let mut stream = framed(&encode(&icon, &tip, &lines));
+        stream.extend(framed(&report::encode(&sent)));
+        stream.extend(framed(b"r1\nnonsense")); // skipped, like any invalid content
+        stream.extend(framed(&encode(&icon, &tip, &lines)));
+        let (mut at, mut got) = (0, Vec::new());
+        relay(|buf| {
+            let Some(src) = stream.get(at..at + buf.len()) else { return false };
+            buf.copy_from_slice(src);
+            at += buf.len();
+            true
+        }, |u| got.push(u));
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1], Update::Report(sent));
     }
 
     #[test]
