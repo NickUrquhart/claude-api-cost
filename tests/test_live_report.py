@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -140,6 +142,14 @@ def test_the_menu_bar_app_is_only_ever_run_by_its_own_job(monkeypatch):
     calls.clear(); state["kickstart"] = 113  # not loaded
     background.run_menubar()
     assert calls == ["print", "kickstart", ("reload", background.MENUBAR_LABEL)]
+
+
+def test_the_mac_app_needs_no_compiler_plugin():
+    """Homebrew builds it with the Command Line Tools, which lack the plug-ins that SwiftUI's macros need."""
+    for p in sorted((Path(__file__).parents[1] / "menubar").glob("*.swift")):
+        code = "\n".join(l.split("//")[0] for l in p.read_text(encoding="utf-8").splitlines())
+        found = re.findall(r"@(?:State|Entry|Observable|Bindable|Previewable)\b|#Preview\b", code)
+        assert not found, f"{p.name}: {found}"
 
 
 def test_only_the_default_folder_with_the_app_set_up_is_shown_by_it(tmp_path, monkeypatch):

@@ -65,7 +65,9 @@ private struct Card<Content: View>: View {
 
 private struct ChartView: View {
     let chart: ReportDocument.Chart
-    @State private var hovered: Int?
+    // Not written `@State`: from the macOS 27 SDK that is a macro, whose compiler plug-in comes with Xcode
+    // but not with the Command Line Tools, which Homebrew builds with. SwiftUI treats this the same.
+    private let hovered = State<Int?>(initialValue: nil)
     private let height: CGFloat = 170, left: CGFloat = 54, top: CGFloat = 20, bottom: CGFloat = 22
 
     var body: some View {
@@ -97,12 +99,14 @@ private struct ChartView: View {
         let h = bar.h > 0 ? max(height * fraction(bar.h), 1) : 0
         return ZStack(alignment: .bottom) {
             Color.clear
-            UnevenBar(radius: 4).fill(accent.opacity(hovered == i ? 0.7 : 1))
+            UnevenBar(radius: 4).fill(accent.opacity(hovered.wrappedValue == i ? 0.7 : 1))
                 .frame(width: min(24, max(slot - 4, 1)), height: h)
         }
         .frame(width: slot, height: height)
         .contentShape(Rectangle())
-        .onHover { hovered = $0 ? i : (hovered == i ? nil : hovered) }
+        .onHover { inside in
+            if inside { hovered.wrappedValue = i } else if hovered.wrappedValue == i { hovered.wrappedValue = nil }
+        }
         .help(Text(verbatim: bar.tip))
         .accessibilityElement()
         .accessibilityLabel(Text(verbatim: bar.tip))
