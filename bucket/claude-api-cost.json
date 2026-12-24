@@ -1,11 +1,11 @@
 {
-    "version": "0.9.0",
+    "version": "0.10.0",
     "description": "What your Claude usage would cost at Anthropic API prices: a live report, a sandboxed tray icon and a Claude Code status line.",
     "homepage": "https://github.com/NickUrquhart/claude-api-cost",
     "license": "MIT",
     "depends": "main/python",
-    "url": "https://github.com/NickUrquhart/claude-api-cost/releases/download/v0.9.0/claude-api-cost-0.9.0-windows.zip",
-    "hash": "ce79e4ba04dbbaa1e2cc8161bb065a0adb568b5f9ca8038ce37a50451c07a6df",
+    "url": "https://github.com/NickUrquhart/claude-api-cost/releases/download/v0.10.0/claude-api-cost-0.10.0-windows.zip",
+    "hash": "376855982e4ab447dffb0a4bc442e42d98a809c396e53a36869a1546ac8d6994",
     "bin": "claude-api-cost.cmd",
     "uninstaller": {
         "script": [
@@ -33,7 +33,7 @@
             "                Add-Type -Namespace ClaudeApiCost -Name Userenv -MemberDefinition '[DllImport(\"userenv.dll\", CharSet = CharSet.Unicode)] public static extern int DeleteAppContainerProfile(string name);'",
             "                [void][ClaudeApiCost.Userenv]::DeleteAppContainerProfile('claude-api-cost.tray')",
             "            } catch { }",
-            "            $own = @('.limits.lock', '.refresh.lock', '.tray.lock', 'app', 'claude-api-cost-tray.exe', 'cleanup.ps1', 'config.json', 'last_error.txt', 'launcher.py', 'launcher.vbs', 'limits.json', 'price_history.json', 'price_history.tmp', 'program-missing-since', 'python-missing-since', 'replaced-statusline.json', 'report.html', 'selftest-probe.txt', 'selftest-write.tmp', 'status', 'summary.json', 'task.xml', 'usage.sqlite', 'usage.sqlite-journal', 'usage.sqlite-shm', 'usage.sqlite-wal')",
+            "            $own = @('.limits.lock', '.refresh.lock', '.tray.lock', 'app', 'claude-api-cost-job.exe', 'claude-api-cost-tray.exe', 'cleanup.ps1', 'config.json', 'last_error.txt', 'launcher.py', 'launcher.vbs', 'limits.json', 'price_history.json', 'price_history.tmp', 'program-missing-since', 'python-missing-since', 'replaced-statusline.json', 'report.html', 'selftest-probe.txt', 'selftest-write.tmp', 'status', 'summary.json', 'task.xml', 'usage.sqlite', 'usage.sqlite-journal', 'usage.sqlite-shm', 'usage.sqlite-wal')",
             "            if (Test-Path -LiteralPath $data -PathType Container) {",
             "                $foreign = @(Get-ChildItem -LiteralPath $data -Force | Where-Object {",
             "                    $n = $_.Name",
