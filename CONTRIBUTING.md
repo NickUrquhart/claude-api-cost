@@ -78,7 +78,8 @@ CI runs this on Windows (`.github/workflows/windows.yml`). Use the compiler vers
   with Scoop, then the Python tests.
 - `linux.yml`: a real install on Ubuntu with the system's Python and a systemd user timer.
 - `macos.yml`: the Python tests, the menu bar app build, its plists, signature and exact
-  entitlements, and the formula's syntax. Nothing installs or loads a job.
+  entitlements, and the formula's syntax. One step loads the app's real launchd job on the
+  runner, to check `open` and `stop`.
 
 The install jobs check start, the status line and the background job, an update, and the
 ways of removing it. The Homebrew formula is checked for syntax only (`ruby -c`): `brew audit`
