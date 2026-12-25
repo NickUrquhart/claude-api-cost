@@ -6,8 +6,8 @@ class ClaudeApiCost < Formula
   # must point to (the updater and packaging/check-release.py both check it is on main).
   url "https://github.com/NickUrquhart/claude-api-cost.git",
       using:    :git,
-      tag:      "v0.10.0",
-      revision: "2f283b2c9cacfba107185d2cdd4bcb5787462bb9"
+      tag:      "v0.10.1",
+      revision: "44889687a1ac5877b137308ad6960f1b407e6bb2"
   head "https://github.com/NickUrquhart/claude-api-cost.git", using: :git, branch: "main"
 
   depends_on "python@3.15"
